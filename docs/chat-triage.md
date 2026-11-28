@@ -27,6 +27,21 @@ the triage view and starts a run:
 | **No action — proposed delete** | nothing to do, nothing to keep | **Delete all** (two taps, no Undo; a mail thread's mails move to the Trash, other chats are erased for good — the armed button says which) |
 | **Not sorted** | no word yet, a failed sorting, or a message newer than the sorting | — (the next press sorts them) |
 
+**A section's heading closes and opens it**, and the view remembers which are
+closed on this device — close *Action suggested* and *proposed archive* once
+and the view opens on the deletes. A closed section keeps its count and shows
+neither its rows nor its section action: nothing is archived or deleted that
+is not on screen (closing a section disarms its *Delete all*).
+
+**Multi-select works here as on the tabs**: a long press on a row, or
+*Select*, starts it, and the bar acts on what is selected — whatever the
+sorting proposed for it, so rows of *proposed archive* can be deleted
+together (two taps, as ever). While selecting, each open section offers
+**Select all** (*Select none* once all are) in place of its own action, so
+the bar is the only thing that acts; a Shift-click range and the selection
+itself run over the rows of the open sections only. Deleting what the sorting
+proposed to archive teaches it nothing — that is what the feedback is for.
+
 Every row is the Chats list's own row: tapping opens the chat, the swipes and
 the tray (mark read, archive, mute, spam, delete) do what they do on the
 chat's tab. Under the row stands the sorting's one-line note ("Invoice from
@@ -283,6 +298,8 @@ follow-up writes only onto the entry of its own run.
 - Moving a row to another section by hand, and learning from it (feedback
   is said in words, not by moving rows).
 - Triage of the *Read* tab.
+- The list's filter (mode / participated / contacts) inside the view: triage
+  shows every chat it sorted.
 
 ## Tests
 

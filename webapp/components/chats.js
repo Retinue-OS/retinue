@@ -82,7 +82,9 @@
 // Mute, Restore / Unmute (Archived), Star / Unstar, Spam (only when every
 // selected chat is a mail thread) and Delete. Esc, Cancel, the back gesture
 // (the mode is a history entry) and a tab switch leave it; a selection is one
-// tab's, and a row that leaves the tab (a poll) leaves the selection. A bulk
+// tab's, and a row that leaves the tab (a poll) leaves the selection. The
+// triage view selects too (_triageHtml): over the rows of its open sections,
+// with each section's own button giving way to "Select all". A bulk
 // action is one request per chat (BULK_CONCURRENCY at a time, no bulk
 // endpoint) and ONE Undo for the batch ("Archived 7 · Undo") that writes
 // every chat's previous state back; chats whose request failed come back
@@ -90,6 +92,13 @@
 // — 2 failed"). A bulk Delete keeps the two taps (the bar's Delete arms:
 // "Delete 7 chats? Mails move to the Trash"); a bulk Spam is deferred like a
 // single one.
+//
+// **The filter.** Under the full page's tabs, one choice of four narrows the
+// tab (CHAT_FILTERS): the focus mode in force — named as the home names it,
+// and only set there — Participated, Contacts, or All. The server says per
+// chat which it passes; how many chats the choice hides is said under it,
+// with "Show all". The choice is this device's. Neither the dashboard card
+// nor the triage view is filtered.
 //
 // The full page's **＋** starts a new conversation: a short menu of what GET
 // /chats/compose offers (today *New e-mail*, where a mail gateway runs), each
@@ -127,6 +136,35 @@ const byActivity = (a, b) => activeAt(b) - activeAt(a);
 // the open view asks again this often.
 const TRIAGE_URL = '/chats/triage';
 const TRIAGE_POLL_MS = 2500;
+// The full page's filter under its tabs: one choice of four. `mode` shows
+// the chats the focus mode in force admits (the payload's `focus` names it;
+// it is set on the home, never here), `participated` those the user wrote
+// in — themselves or by an agent's send — `contacts` those with somebody in
+// the address book, `all` every chat. The server says each of the three per
+// chat (`in_focus`, `participated`, `in_contacts`); a chat it says nothing
+// about (null, an older gateway) is shown rather than hidden. The choice is
+// this device's (FILTER_KEY).
+export const CHAT_FILTERS = ['mode', 'participated', 'contacts', 'all'];
+const FILTER_KEY = 'retinue.chats.filter';
+const FILTER_TEST = {
+  mode: (c) => c.in_focus !== false,
+  participated: (c) => c.participated !== false,
+  contacts: (c) => c.in_contacts !== false,
+};
+// Triage's sections the user closed, on this device: ids of TRIAGE_SECTIONS.
+const TRIAGE_CLOSED_KEY = 'retinue.chats.triage.closed';
+const stored = (key) => {
+  try { return localStorage.getItem(key); } catch (_e) { return null; }  // private mode
+};
+const store = (key, value) => {
+  try { localStorage.setItem(key, value); } catch (_e) { /* private mode */ }
+};
+const storedClosed = () => {
+  try {
+    const ids = JSON.parse(stored(TRIAGE_CLOSED_KEY) || '[]');
+    return new Set(Array.isArray(ids) ? ids.filter((id) => typeof id === 'string') : []);
+  } catch (_e) { return new Set(); }
+};
 // The view's sections, in the order shown, with what each is called.
 export const TRIAGE_SECTIONS = [
   // "— see Ara" is added where follow-ups write her notes (_triageHtml).
@@ -600,6 +638,11 @@ class RetinueChats extends RetinueCard {
     this._triMsg = '';
     this._triArmed = '';
     this._triTimer = null;
+    // The sections the user closed (remembered on this device), and the
+    // list's filter (the same).
+    this._triClosed = storedClosed();
+    const kept = stored(FILTER_KEY);
+    this._filter = CHAT_FILTERS.includes(kept) ? kept : 'all';
     // The back gesture leaves selection mode and the triage view (each is a
     // history entry).
     this._onPop = () => {
@@ -681,7 +724,7 @@ class RetinueChats extends RetinueCard {
       if (epoch !== this._epoch) return;
       // Re-render only when the list actually changed — a rebuild would reset
       // the region's scroll and the filter wiring for nothing.
-      const sig = JSON.stringify([data.chats || [], data.counts || null]);
+      const sig = JSON.stringify([data.chats || [], data.counts || null, data.focus || null]);
       if (sig === this._sig) { this._data = data; this._dirty = false; return; }
       // A rebuild under a finger mid-swipe would drop the row it is dragging,
       // and one under the open ＋ menu the item about to be pressed; the
@@ -738,6 +781,30 @@ class RetinueChats extends RetinueCard {
         if (what === 'cancel') this._exitSelect();
         else if (what === 'start') this._enterSelect(null);
         else this._bulk(what);
+      }));
+    this.shadowRoot.querySelectorAll('[data-chat-filter]').forEach((el) => {
+      el.addEventListener('click', () => this._setFilter(el.getAttribute('data-chat-filter')));
+      // A radio group moves with the arrow keys, past a choice that is off.
+      el.addEventListener('keydown', (e) => {
+        const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+        if (!step) return;
+        e.preventDefault();
+        const open = CHAT_FILTERS.filter((f) => f !== 'mode' || this._modeFilter().on);
+        const to = open[(open.indexOf(this._activeFilter()) + step + open.length) % open.length];
+        this._setFilter(to);
+        const radio = this.shadowRoot.querySelector(`[data-chat-filter="${to}"]`);
+        if (radio) radio.focus();
+      });
+    });
+    this.shadowRoot.querySelectorAll('[data-tri-toggle]').forEach((el) =>
+      el.addEventListener('click', (e) => {
+        e.preventDefault();
+        this._toggleTriageSection(el.getAttribute('data-tri-toggle'));
+      }));
+    this.shadowRoot.querySelectorAll('[data-tri-pick]').forEach((el) =>
+      el.addEventListener('click', (e) => {
+        e.preventDefault();
+        this._pickTriageSection(el.getAttribute('data-tri-pick'));
       }));
     this.shadowRoot.querySelectorAll('[data-triage]').forEach((el) =>
       el.addEventListener('click', (e) => {
@@ -904,6 +971,71 @@ class RetinueChats extends RetinueCard {
     if (this._data) this.renderState({ state: 'ok', data: this._data });
   }
 
+  // The filter's mode choice: what it is called — the mode in force, as
+  // the home names it — and whether it can be chosen. Not with focus off
+  // (the one mode admits everything) nor where the list does not say which
+  // mode is in force; the title says which.
+  _modeFilter() {
+    const f = (this._data && this._data.focus) || null;
+    if (!f) return { on: false, label: 'Focus mode', title: 'The focus mode in force is not known right now' };
+    if (f.admits_all) {
+      return { on: false, label: f.label || f.name || 'Focus mode',
+        title: 'Focus modes are off on this instance: every chat is admitted' };
+    }
+    return { on: true, label: f.label || f.name || 'Focus mode',
+      title: `Only chats the mode in force admits — ${f.label || f.name}. The mode is set on the home.` };
+  }
+
+  // The filter that applies: the chosen one, but `all` while the chosen
+  // mode filter cannot apply — the choice is kept for when it can again.
+  _activeFilter() {
+    return this._filter === 'mode' && !this._modeFilter().on ? 'all' : this._filter;
+  }
+
+  _passes(c) {
+    const test = FILTER_TEST[this._activeFilter()];
+    return !test || test(c);
+  }
+
+  _setFilter(filter) {
+    if (!CHAT_FILTERS.includes(filter) || filter === this._activeFilter()) return;
+    if (filter === 'mode' && !this._modeFilter().on) return;
+    // A selection is of the rows shown: another filter ends it.
+    if (this._selecting) this._exitSelect(true, false);
+    this._filter = filter;
+    store(FILTER_KEY, filter);
+    this._swipe.reset();
+    this._rerender();
+  }
+
+  // The filter's row, under the tabs: a radio group of the four choices,
+  // and — while one of them hides chats of this tab — how many, with the
+  // way back to all of them.
+  _chatFilterHtml(hidden) {
+    if (!this._full) return '';
+    const active = this._activeFilter();
+    const mode = this._modeFilter();
+    const LABELS = { mode: mode.label, participated: 'Participated', contacts: 'Contacts', all: 'All' };
+    const TITLES = {
+      mode: mode.title,
+      participated: 'Only chats you wrote in — yourself, or by a message Ara sent for you',
+      contacts: 'Only chats with somebody in your contacts (a group: with any of its members)',
+      all: 'Every chat',
+    };
+    const radio = (f) => {
+      const on = active === f;
+      const off = f === 'mode' && !mode.on;
+      return `<button type="button" role="radio" class="cf-opt${on ? ' on' : ''}" aria-checked="${on}" ` +
+        `tabindex="${on ? '0' : '-1'}" data-chat-filter="${f}" title="${esc(TITLES[f])}"` +
+        `${off ? ' disabled' : ''}>${esc(LABELS[f])}</button>`;
+    };
+    const note = hidden > 0
+      ? `<p class="cf-note" role="status">${hidden} ${hidden === 1 ? 'chat' : 'chats'} hidden by the filter ` +
+        '<button type="button" class="cf-clear" data-chat-filter="all">Show all</button></p>'
+      : '';
+    return `<div class="chat-filter" role="radiogroup" aria-label="Show">${CHAT_FILTERS.map(radio).join('')}</div>${note}`;
+  }
+
   _chat(id) {
     return (this._data && this._data.chats || []).find((c) => c.id === id) || null;
   }
@@ -1026,7 +1158,9 @@ class RetinueChats extends RetinueCard {
   // companion: the view shows the lists at once and the notes as they land.
   // Every row is the list's own row — it opens the chat, swipes and has the
   // tray as on its tab — and the sections add "Archive all" and "Delete all"
-  // (two taps). A row leaves the view when it is archived or deleted; one
+  // (two taps). A section's heading closes and opens it (remembered on this
+  // device): closed, it keeps its count and offers nothing over rows that
+  // are not on screen. A row leaves the view when it is archived or deleted; one
   // spoken in since it was sorted waits under "Not sorted" for the next
   // press. The view is a history entry: back closes it.
   _openTriage() {
@@ -1071,6 +1205,8 @@ class RetinueChats extends RetinueCard {
   // gesture already did).
   _closeTriage(back = true) {
     if (!this._triage) return;
+    // A selection is the view's: it ends with it, its history entry first.
+    if (this._selecting) this._exitSelect(back, false);
     this._triage = false;
     this._triArmed = '';
     if (this._triTimer) clearTimeout(this._triTimer);
@@ -1327,14 +1463,32 @@ class RetinueChats extends RetinueCard {
     const shownIds = [];
     const all = [].concat(...TRIAGE_SECTIONS.map((sec) => secs[sec.id].map((it) => it.chat)));
     const accountsOf = accountsByName(all);
+    // A selection is of rows on screen: one in a closed section, or gone
+    // from the view (a poll, an archive), leaves it.
+    const open = this._triageShown(secs);
+    if (this._selecting) {
+      const here = new Set(open.map((c) => c.id));
+      for (const id of [...this._selected]) if (!here.has(id)) this._selected.delete(id);
+    }
     // An armed Delete all whose section is gone is disarmed too: a row that
     // leaves (an archive) and comes back (its Undo) must be armed for again.
     if (!secs.delete.length) this._triArmed = '';
     const body = TRIAGE_SECTIONS.map((sec) => {
       const items = secs[sec.id];
       if (!items.length) return '';
+      const closed = this._triClosed.has(sec.id);
       let bulk = '';
-      if (sec.id === 'archive') {
+      if (closed) {
+        // A closed section offers nothing over rows that are not on screen;
+        // an armed Delete all is disarmed with them.
+        if (sec.id === 'delete') this._triArmed = '';
+      } else if (this._selecting) {
+        // While selecting, the bar is the one place that acts: the section
+        // picks its rows instead ("Select all", or none once all are).
+        const every = items.every((it) => this._selected.has(it.chat.id));
+        bulk = `<button type="button" class="tri-all pick" data-tri-pick="${sec.id}">${
+          every ? 'Select none' : 'Select all'}</button>`;
+      } else if (sec.id === 'archive') {
         bulk = `<button type="button" class="tri-all archive" data-tri-all="archive">Archive all</button>`;
       } else if (sec.id === 'delete') {
         // Armed for the rows it was armed over: a poll that changed them
@@ -1349,23 +1503,60 @@ class RetinueChats extends RetinueCard {
       // "see Ara" only where her follow-ups write notes (CHAT_TRIAGE_FOLLOWUPS;
       // off by default): an action row opens on her pane only when it has one.
       const ara = sec.id === 'action' && items.some(araWrites);
-      const rows = items.map((it) => {
+      const rows = closed ? '' : items.map((it) => {
         shownIds.push(it.chat.id);
         const href = sec.id === 'action' && araWrites(it)
           ? `/chat.html?id=${encodeURIComponent(it.chat.id)}&pane=ara` : '';
         return this._rowHtml(it.chat, listGroup(it.chat), accountsOf,
           { note: this._triageNoteHtml(it), href });
       }).join('');
-      return `<section class="tri-sec ${sec.id}" aria-labelledby="tri-${sec.id}">` +
-        `<div class="tri-sec-head"><h3 id="tri-${sec.id}">${esc(sec.title)}${ara ? ' — see Ara' : ''} ` +
-        `<span class="tri-n">${items.length}</span></h3>${bulk}</div>` +
-        `<ul class="list">${rows}</ul></section>`;
+      // The heading is the section's own switch: closed, it keeps its count
+      // and shows no rows (remembered on this device).
+      return `<section class="tri-sec ${sec.id}${closed ? ' closed' : ''}" aria-labelledby="tri-${sec.id}">` +
+        `<div class="tri-sec-head"><h3 id="tri-${sec.id}">` +
+        `<button type="button" class="tri-toggle" data-tri-toggle="${sec.id}" aria-expanded="${!closed}" ` +
+        `aria-controls="tri-list-${sec.id}" title="${closed ? 'Show' : 'Hide'} these chats">` +
+        `<span class="tri-caret" aria-hidden="true">${closed ? '&#9656;' : '&#9662;'}</span>` +
+        `${esc(sec.title)}${ara ? ' — see Ara' : ''} ` +
+        `<span class="tri-n">${items.length}</span></button></h3>${bulk}</div>` +
+        (closed ? '' : `<ul class="list" id="tri-list-${sec.id}">${rows}</ul>`) + '</section>';
     }).join('');
     this._shownIds = shownIds;
     const empty = !shownIds.length
       ? `<p class="muted">${!this._tri && this._triRestoring ? 'Loading…'
         : sorting || !this._tri ? 'Sorting your unread chats…' : 'Nothing left to triage.'}</p>` : '';
-    return head + body + empty;
+    return head + (shownIds.length || this._selecting ? this._barHtml(open) : '') + body + empty;
+  }
+
+  // The view's chats that are on screen — those of the open sections, in
+  // the order shown: what a selection, its bar and a Shift-range run over.
+  _triageShown(secs = this._data ? this._triageSections(this._data) : null) {
+    if (!secs) return [];
+    return [].concat(...TRIAGE_SECTIONS.filter((sec) => !this._triClosed.has(sec.id))
+      .map((sec) => secs[sec.id].map((it) => it.chat)));
+  }
+
+  _toggleTriageSection(id) {
+    if (!TRIAGE_SECTIONS.some((sec) => sec.id === id)) return;
+    if (this._triClosed.has(id)) this._triClosed.delete(id);
+    else this._triClosed.add(id);
+    store(TRIAGE_CLOSED_KEY, JSON.stringify([...this._triClosed]));
+    this._bulkArmed = false;
+    this._swipe.reset();
+    this._rerender();
+  }
+
+  // A section's "Select all" while selecting: all of its rows, or — all of
+  // them selected already — none.
+  _pickTriageSection(id) {
+    if (!this._triage || !this._selecting || !this._data || this._triClosed.has(id)) return;
+    const ids = (this._triageSections(this._data)[id] || []).map((it) => it.chat.id);
+    if (!ids.length) return;
+    const every = ids.every((x) => this._selected.has(x));
+    ids.forEach((x) => (every ? this._selected.delete(x) : this._selected.add(x)));
+    this._anchor = null;
+    this._bulkArmed = false;
+    this._rerender();
   }
 
   // "Archive all" (one Undo for the section) and "Delete all" (two taps,
@@ -1409,9 +1600,11 @@ class RetinueChats extends RetinueCard {
   // them. Esc, Cancel, the back gesture and a tab switch end it; a row that
   // leaves the tab (a poll) leaves the selection.
   _enterSelect(id) {
-    // Triage's sections act on themselves ("Archive all"); no selection there.
-    if (!this._full || this._triage) return;
+    if (!this._full) return;
     if (!this._selecting) {
+      // In triage the bar takes over from the sections' own buttons, an
+      // armed "Delete all" with them.
+      this._triArmed = '';
       this._selecting = true;
       this._selected = new Set();
       try { history.pushState({ ...(history.state || {}), chatsSelect: true }, ''); } catch (_e) { /* none */ }
@@ -1472,7 +1665,12 @@ class RetinueChats extends RetinueCard {
   _bulkActions(chats) {
     const all = (f) => chats.length > 0 && chats.every(f);
     const out = [];
-    if (this._scope === 'archived') {
+    if (this._triage) {
+      // Triage's rows are unread or read, never archived: Mark read where
+      // every one selected is unread.
+      if (all((c) => listGroup(c) === 'unread')) out.push('read');
+      out.push('archive', 'mute');
+    } else if (this._scope === 'archived') {
       out.push('restore', all((c) => c.muted) ? 'unmute' : 'mute');
     } else {
       if (this._scope === 'unread') out.push('read');
@@ -1653,9 +1851,11 @@ class RetinueChats extends RetinueCard {
 
   // The chats of the tab showing, as body() lists them.
   _scopeChats() {
+    // In triage: the rows of its open sections.
+    if (this._triage) return this._triageShown();
     const all = (this._data && Array.isArray(this._data.chats) ? this._data.chats : [])
       .filter((c) => !this._pending.has(c.id));
-    return all.filter((c) => listGroup(c) === this._scope);
+    return all.filter((c) => listGroup(c) === this._scope && this._passes(c));
   }
 
   // Three actions over the same two flags, exactly as a conversation has:
@@ -1917,6 +2117,20 @@ class RetinueChats extends RetinueCard {
                    background: var(--accent, #6ea8fe); color: #0b0d12; font-size: .68rem;
                    font-weight: 700; display: inline-flex; align-items: center; justify-content: center; }
       .filter-tab.on .tab-count { background: #0b0d12; color: var(--accent, #6ea8fe); }
+      /* The filter under the tabs: one of four, and what it hides. */
+      .chat-filter { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; }
+      .cf-opt { border: 1px solid var(--line, rgba(231, 235, 242, .12)); border-radius: 999px;
+                background: transparent; color: var(--muted, #8b93a3); padding: 4px 11px; cursor: pointer;
+                font: inherit; font-size: .8rem; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+                white-space: nowrap; }
+      .cf-opt.on { background: rgba(110, 168, 254, .18); border-color: var(--accent, #6ea8fe);
+                   color: var(--fg, #e7ebf2); font-weight: 600; }
+      .cf-opt:disabled { opacity: .45; cursor: default; }
+      .cf-opt:focus-visible, .cf-clear:focus-visible, .tri-toggle:focus-visible {
+        outline: 2px solid var(--accent, #6ea8fe); outline-offset: 1px; }
+      .cf-note { margin: 0 2px 8px; font-size: .78rem; color: var(--muted, #8b93a3); }
+      .cf-clear { background: transparent; border: 0; padding: 0 0 0 4px; color: var(--accent, #6ea8fe);
+                  cursor: pointer; font: inherit; }
       /* The tabs and the ＋ share a row; the menu drops from the ＋. */
       .list-head { display: flex; align-items: flex-start; gap: 8px; }
       .list-head .filter { flex: 1; min-width: 0; }
@@ -1956,6 +2170,12 @@ class RetinueChats extends RetinueCard {
       .tri-sec-head h3 { flex: 1; margin: 0; font-size: .85rem; font-weight: 600; color: var(--fg, #e7ebf2); }
       .tri-sec.action .tri-sec-head h3 { color: var(--outbound, #f0b45e); }
       .tri-n { margin-left: 4px; font-weight: 400; color: var(--muted, #8b93a3); }
+      /* The heading is the section's switch: closed, only it is left. */
+      .tri-toggle { display: flex; align-items: baseline; gap: 6px; width: 100%; background: transparent;
+                    border: 0; padding: 4px 0; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+      .tri-caret { flex: none; width: 1em; color: var(--muted, #8b93a3); }
+      .tri-sec.closed { margin-bottom: 6px; }
+      .tri-all.pick { background: var(--card-2, #1c2230); color: var(--fg, #e7ebf2); }
       .tri-all { border: 0; border-radius: 8px; padding: 6px 10px; cursor: pointer; font: inherit;
                  font-size: .76rem; font-weight: 600; background: var(--card-2, #1c2230); color: var(--fg, #e7ebf2); }
       .tri-all.delete { background: #d0564f; color: #fff; }
@@ -2155,8 +2375,13 @@ class RetinueChats extends RetinueCard {
     // reachable — and where Restore puts them back.
     const scope = this._full ? this._scope : '';
     const inScope = (c) => (scope ? listGroup(c) === scope : listGroup(c) !== 'archived');
+    // The full page's filter narrows the tab; how many chats of it that
+    // hides is said under the filter, so none is hidden unsaid.
+    const ofTab = all.filter(inScope);
+    const kept = this._full ? ofTab.filter((c) => this._passes(c)) : ofTab;
+    const hidden = ofTab.length - kept.length;
     // Starred chats first, each group still by last activity.
-    const chats = starredFirst(all.filter(inScope));
+    const chats = starredFirst(kept);
     // A selected row that left the tab (a poll, a write) leaves the selection.
     if (this._selecting) {
       const here = new Set(chats.map((c) => c.id));
@@ -2171,13 +2396,14 @@ class RetinueChats extends RetinueCard {
         'title="Sort the unread chats: what needs you, what to archive, what to delete">Triage</button>'
       : '';
     const tabs = (plus || tri ? `<div class="list-head">${filter}${tri}${plus}</div>` : filter) +
-      this._barHtml(chats);
+      this._chatFilterHtml(hidden) + this._barHtml(chats);
     // The tabs' panel: what the selected tab shows, rows or its empty line.
     const panel = (inner) => (this._full
       ? `<div role="tabpanel" id="chats-panel" aria-labelledby="chats-tab-${scope}">${inner}</div>`
       : inner);
     if (!chats.length) {
-      return `${tabs}${panel(`<p class="muted">${this._emptyText(all.length > 0)}</p>`)}${this._footHtml()}`;
+      const none = hidden > 0 ? 'No chat here matches the filter.' : this._emptyText(all.length > 0);
+      return `${tabs}${panel(`<p class="muted">${none}</p>`)}${this._footHtml()}`;
     }
     const shown = (this._full || isWideFrame()) ? chats : chats.slice(0, MAX_CARD_CHATS);
     this._shownIds = shown.map((c) => c.id);

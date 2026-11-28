@@ -8804,6 +8804,8 @@ class _AddressBook:
         self._index: dict | None = None
         self._domains: list[tuple[str, dict]] = []
         self._covering: dict[str, dict | None] = {}
+        self._handles: set[tuple[str, str]] = set()
+        self._phones: set[str] = set()
 
     def _read(self) -> dict:
         if self._index is None:
@@ -8814,6 +8816,9 @@ class _AddressBook:
                         index.setdefault(str(email).lower(), record)
                     for spec in record.get("domains") or []:
                         self._domains.append((spec, record))
+                    for account in record.get("accounts") or []:
+                        self._handles.add(contacts_mod._match_key(*account))
+                    self._phones.update(record.get("all_phones") or [])
             except Exception as exc:  # noqa: BLE001 - see the docstring
                 print(f"[web-gateway] contacts: unreadable ({exc})", flush=True)
             self._index = index
@@ -8821,6 +8826,20 @@ class _AddressBook:
 
     def find(self, address) -> dict | None:
         return self._read().get(str(address or "").strip().lower())
+
+    def holds(self, channel: str, handle) -> bool:
+        """Whether somebody in the book holds this messenger handle — the
+        match ContactBook.find makes (an account by its canonical spelling,
+        an SMS peer by any phone number on file), over this request's one
+        read. A handle that is none is nobody's."""
+        self._read()
+        try:
+            channel, handle = contacts_mod.normalize_handle(channel, handle)
+            if channel == contacts_mod.SMS and handle in self._phones:
+                return True
+            return contacts_mod._match_key(channel, handle) in self._handles
+        except Exception:  # noqa: BLE001 - not a handle of that channel
+            return False
 
     def covering(self, address) -> dict | None:
         """The person whose filed domain covers this address most closely
@@ -9863,6 +9882,113 @@ def _chat_record_erased(chat_id: str, subject: str | None = None,
                 or (message_id and str(message_id) in stone[2]))
 
 
+# The chats an agent wrote in (Ara, a send the user asked for or approved):
+# with the user's own messages (_CHATS_REPLIED_SPARQL), what the Chats page's
+# *Participated* filter reads. A question of its own, not a wider reply-marks
+# query: an agent's message must never read a chat, so the two answers stay
+# apart. Asked rarely and outside the list's rebuild — a chat once written in
+# stays so, and one written in a moment ago is in the overlay.
+_CHATS_AGENT_WROTE_SPARQL = """
+PREFIX k: <%s>
+SELECT DISTINCT ?chat ?account WHERE {
+  ?m k:author "agent" ; k:chat ?chat ; k:sentAt ?ts .
+  OPTIONAL { ?m k:account ?acc0 }
+  BIND(COALESCE(?acc0, "") AS ?account)
+}
+""" % _KB
+
+CHAT_AGENT_WROTE_SECONDS = float(os.environ.get("CHAT_AGENT_WROTE_SECONDS", "300"))
+CHAT_AGENT_WROTE_TIMEOUT = float(os.environ.get("CHAT_AGENT_WROTE_TIMEOUT", "4"))
+_chats_agent_wrote_lock = threading.Lock()
+_chats_agent_wrote_cache: dict = {"at": 0.0, "pairs": frozenset()}
+
+
+def _chats_agent_wrote() -> frozenset:
+    """``{(chat key, account or "")}`` of the chats that hold a message an
+    agent sent, briefly cached. It refines one filter and must never cost
+    the list: a failed or slow answer keeps what was known (nothing, at
+    first) until the next window."""
+    now = time.monotonic()
+    with _chats_agent_wrote_lock:
+        cache = _chats_agent_wrote_cache
+        if cache["at"] and now - cache["at"] <= CHAT_AGENT_WROTE_SECONDS:
+            return cache["pairs"]
+        # Claimed before the store is asked: the polls that arrive meanwhile
+        # serve the last answer instead of each asking too.
+        cache["at"] = now
+        known = cache["pairs"]
+    try:
+        pairs = frozenset(
+            (_bval(b, "chat"), _bval(b, "account") or "")
+            for b in _sparql_bindings(_CHATS_AGENT_WROTE_SPARQL,
+                                      timeout=min(QLEVER_TIMEOUT, CHAT_AGENT_WROTE_TIMEOUT))
+            if _bval(b, "chat"))
+    except Exception as exc:  # noqa: BLE001 - see the docstring
+        print(f"[web-gateway] chat list: which chats an agent wrote in is unknown ({exc}); "
+              "keeping the last answer", flush=True)
+        return known
+    with _chats_agent_wrote_lock:
+        _chats_agent_wrote_cache["pairs"] = pairs
+    return pairs
+
+
+def _chat_in_contacts(doc: dict, channel: str, key: str, described: dict,
+                      book: _AddressBook, account: str | None) -> bool:
+    """Is this chat with somebody in the address book? — the Chats page's
+    *Contacts* filter. A chat with one peer: its contact card, or the book's
+    own word on the peer (the holder of the handle or the address, or the
+    person whose e-mail domain covers it). A group has no one peer, so it
+    counts when **any** of its people is in the book: a mail thread's
+    participants (but the mailbox's own address, which is the user), a
+    messenger group's members as far as they have spoken (its roster)."""
+    if attention_store.chat_card(described, doc):
+        return True
+    if _is_mail(channel):
+        if attention_store.mail_peer_person(described.get("peer")):
+            return True
+        if not described.get("group"):
+            return False
+        own = str(account or "").strip().lower()
+        for party in doc.get("participants") or []:
+            clean = chat_state_mod.clean_party(party)
+            if clean is None or clean["address"].lower() == own:
+                continue
+            if book.find(clean["address"]) or book.covering(clean["address"]):
+                return True
+        return False
+    if not described.get("group"):
+        return book.holds(channel, key)
+    return any(book.holds(channel, handle) for handle in (doc.get("roster") or {}))
+
+
+def _chats_focus() -> tuple[dict | None, dict | None]:
+    """The focus mode in force and the profile its admission reads, for the
+    Chats page's mode filter — ``(None, None)`` where they cannot be read:
+    the list is then served without the filter rather than not at all."""
+    try:
+        return (attention_policy.mode_at(_ATTENTION.focus(), _attention_now()),
+                _ATTENTION.profile())
+    except Exception as exc:  # noqa: BLE001 - see the docstring
+        print(f"[web-gateway] chat list: the focus mode is unreadable ({exc})", flush=True)
+        return None, None
+
+
+def _chat_in_focus(summary: dict, doc: dict, mode: dict | None, profile: dict | None) -> bool | None:
+    """Does the mode in force admit this chat? — the rule the home list
+    folds by (attention_policy.admitted), asked of the chat as its item:
+    its sender's spheres or the latest judged message's, a VIP everywhere.
+    None where that cannot be said."""
+    if mode is None:
+        return None
+    try:
+        return bool(attention_policy.admitted(
+            attention_store.chat_item(summary, doc, profile), mode, profile))
+    except Exception as exc:  # noqa: BLE001 - one chat's item must not cost the list
+        print(f"[web-gateway] chat list: no focus verdict for {summary.get('id')} ({exc})",
+              flush=True)
+        return None
+
+
 def _chats_payload() -> dict:
     """The GET /chats body: store skeleton ∪ overlay, merged with chat state.
 
@@ -9894,6 +10020,9 @@ def _chats_payload() -> dict:
     # messages now and show there once the store has caught up. (An id that
     # is a chat again — it has a document — is not in this map.)
     merged_away = _CHAT_STATE.merged_away()
+    # What the page's filters read (docs/dashboard.md, "The Chats filter").
+    agent_wrote = _chats_agent_wrote()
+    focus_mode, focus_profile = _chats_focus()
     # A mail chat that exists only as a queued send — a new mail waiting for
     # approval — is in no ledger and was never on the rail; its state, which
     # holds the copy of that send, is all that lists it.
@@ -9906,6 +10035,7 @@ def _chats_payload() -> dict:
         if parts is None:
             continue
         channel, key = parts
+        parts_account = (chat_state_mod.split_chat_ref(chat_id) or (None, None, None))[1]
         mail = _is_mail(channel)
         doc = docs.get(chat_id) or _CHAT_STATE.get(chat_id)
         roster = doc.get("roster") or {}
@@ -9946,8 +10076,15 @@ def _chats_payload() -> dict:
         replied = (row or {}).get("replied") or ""
         store_ts = row["ts"] if row is not None else ""
         store_mid = row.get("mid") if row is not None else None
+        # Whether the user took part: a message of theirs, or one an agent
+        # sent for them — in the ledger (the reply mark, the agents' chats,
+        # an outbound head) or, below, not indexed yet.
+        wrote = bool(replied or (row is not None and row["direction"] == "out")
+                     or (key, parts_account or "") in agent_wrote)
         for entry in overlay_by_chat.get(chat_id, []):  # ascending by (ts, id)
             ts = entry.get("ts") or ""
+            if entry.get("direction") != "in":
+                wrote = True
             if ts < store_ts:
                 continue  # certainly indexed (and counted) by the store already
             # Count only overlay inbound the store has not counted. On an exact
@@ -10024,7 +10161,7 @@ def _chats_payload() -> dict:
         if _chat_is_nameless(doc, channel, key):
             nameless.append(chat_id)
         group = _chat_group(doc, channel, key)
-        account = (chat_state_mod.split_chat_ref(chat_id) or (None, None, None))[1]
+        account = parts_account
         # A mail thread's people — who it is with, since its name does not
         # say — and whether it can be written to; nothing for any other
         # chat.
@@ -10032,7 +10169,7 @@ def _chats_payload() -> dict:
         # What the card and the stranger test are asked about: the chat as
         # this row describes it (attention_store.chat_card).
         described = {"channel": channel, "group": bool(group), "peer": people.get("peer")}
-        chats.append({
+        summary = {
             "id": chat_id,
             "channel": channel,
             # Which of the channel's accounts this conversation belongs to, or
@@ -10102,8 +10239,19 @@ def _chats_payload() -> dict:
             # says what the row previews and when that was.
             "active": max(_utc_stamp(last.get("ts") or ""),
                           _companion_active(doc.get("companion"))) or (last.get("ts") or ""),
+            # What the page's filter reads — stated here so no client
+            # derives it. `participated`: the user wrote in the chat, or an
+            # agent sent a message for them (a send that only waits for
+            # approval is not one). `in_contacts`: it is with somebody in
+            # the address book (_chat_in_contacts; a group by any member).
+            "participated": wrote,
+            "in_contacts": _chat_in_contacts(doc, channel, key, described, book, account),
             **people,
-        })
+        }
+        # `in_focus`: the mode in force admits it (null: not known). Asked
+        # of the finished row, which is what the attention item is built of.
+        summary["in_focus"] = _chat_in_focus(summary, doc, focus_mode, focus_profile)
+        chats.append(summary)
     chats.sort(key=lambda c: c["active"], reverse=True)
     _schedule_chat_name_backfill(nameless)
     _schedule_pending_sync()
@@ -10115,6 +10263,14 @@ def _chats_payload() -> dict:
         "chats": chats,
         # Chats per group, for the page's tabs.
         "counts": counts,
+        # The focus mode in force, as the filter names it ("Focused on
+        # customers") — null where it could not be read. `admits_all`: the
+        # mode holds nothing back (focus off), so filtering by it is moot.
+        "focus": None if focus_mode is None else {
+            "id": focus_mode["id"], "name": focus_mode["name"],
+            "label": attention_policy.mode_label(focus_mode),
+            "admits_all": bool(focus_mode.get("admit_all")),
+        },
     }
 
 

@@ -15,7 +15,13 @@ fetch of tests/test_webapp_chat_list.py. Pins:
     the sorting is done;
   * Archive all archives every row of its section with one Undo that puts
     them all back; Delete all takes two taps and deletes every row;
-  * no multi-select inside the view; Close (and back) returns to the tabs.
+  * a section closes on its heading — count kept, rows and its section
+    button gone — and stays closed on this device;
+  * multi-select works inside the view: the bar acts on the rows selected
+    (a row proposed for archive can be deleted), each section offers Select
+    all in place of its own button, and a closed section's rows are in no
+    selection or range;
+  * Close (and back) returns to the tabs, ending a selection with it.
 
 Standalone like the rest of the suite. Needs `node` on PATH; without it the
 test reports a skip and passes.
@@ -210,7 +216,7 @@ await ok('without a follow-up an action row opens on its messages, and the headi
   const action = sectionOf(html(el), 'action');
   assert.ok(action.includes('href="/chat.html?id=u1"'), action);
   assert.ok(!action.includes('pane=ara'));
-  assert.ok(/<h3 id="tri-action">Action suggested <span/.test(action), action);
+  assert.ok(/<h3 id="tri-action"><button [^>]*data-tri-toggle="action"[^>]*>.*?<\/span>Action suggested <span/.test(action), action);
   assert.ok(!action.includes('Ara is looking') && !action.includes('<b>Ara:</b>'));
   // With a follow-up: the pane, and "see Ara".
   const el2 = await mount(payload(LIST));
@@ -490,12 +496,107 @@ await ok('opened cold on #triage: closing drops the hash in place instead of lea
   }
 });
 
-await ok('no multi-select in the view; Close and back return to the tabs', async () => {
+const barOf = (h) => {
+  const m = /<div class="select-bar"[\s\S]*?data-bulk="cancel"/.exec(h);
+  return m ? m[0] : '';
+};
+const closedHead = (h, sec) => {
+  const start = h.indexOf(`<section class="tri-sec ${sec} closed"`);
+  return start < 0 ? '' : h.slice(start, h.indexOf('</section>', start));
+};
+
+// Two rows proposed for archive (u2, u5), one for delete (u3), one action
+// (u1); u4 and r1 are not sorted.
+const LIST2 = [...LIST, chat('u5', { unread: 1, list_group: 'unread', inbound_seq: 1,
+  last: { ts: '2026-11-17T09:00:00Z', direction: 'in', text: 'old receipt' } })];
+const DONE2 = { ...DONE, entries: { ...DONE.entries, u5: { bucket: 'archive', note: 'Old receipt.', seq: 1, run: 'r' } } };
+
+await ok('a section closes on its heading: count kept, rows and its button gone, remembered', async () => {
+  history.stack = [null];
+  stored.delete('retinue.chats.triage.closed');
+  const el = await mount(payload(LIST2));
+  await openTriage(el, DONE2);
+  let h = html(el);
+  assert.ok(sectionOf(h, 'archive').includes('aria-expanded="true"'), sectionOf(h, 'archive'));
+  el._toggleTriageSection('action');
+  el._toggleTriageSection('archive');
+  h = html(el);
+  // Closed: the heading with its count, no row, no Archive all.
+  const closed = closedHead(h, 'archive');
+  assert.ok(closed.includes('aria-expanded="false"') && closed.includes('<span class="tri-n">2</span>'), closed);
+  assert.ok(!closed.includes('data-tri-all') && !closed.includes('<ul'), closed);
+  assert.deepEqual(ids(h), ['u3', 'r1', 'u4'], 'only the open sections show rows');
+  assert.ok(sectionOf(h, 'delete').includes('data-tri-all="delete"'));
+  // Remembered on this device: the next mount opens the view as it was left.
+  assert.deepEqual(JSON.parse(stored.get('retinue.chats.triage.closed')).sort(), ['action', 'archive']);
+  history.stack = [null];
+  const two = await mount(payload(LIST2));
+  await openTriage(two, DONE2);
+  assert.deepEqual(ids(html(two)), ['u3', 'r1', 'u4']);
+  two._toggleTriageSection('archive');
+  assert.deepEqual(ids(html(two)), ['u2', 'u5', 'u3', 'r1', 'u4']);
+  // An armed Delete all is disarmed by closing its section.
+  await two._triageAll('delete');
+  assert.equal(two._triArmed, 'delete');
+  two._toggleTriageSection('delete');
+  html(two);
+  assert.equal(two._triArmed, '');
+  stored.delete('retinue.chats.triage.closed');
+});
+
+await ok('multi-select in the view: the bar acts on what is selected, sections offer Select all', async () => {
+  history.stack = [null];
+  stored.delete('retinue.chats.triage.closed');
+  const el = await mount(payload(LIST2));
+  await openTriage(el, DONE2);
+  assert.ok(html(el).includes('data-bulk="start"'), 'a Select button in the view');
+  await el._triageAll('delete');  // armed …
+  el._swipe._onLongPress('u2');
+  assert.equal(el._selecting, true);
+  assert.equal(el._triArmed, '', '… and disarmed by the selection');
+  assert.equal(history.state.chatsSelect && history.state.chatsTriage, true, 'an entry above the view');
+  let h = html(el);
+  assert.ok(barOf(h).includes('1 selected'), barOf(h));
+  // The sections' own buttons give way to Select all.
+  assert.ok(!h.includes('data-tri-all='), 'no Archive all / Delete all while selecting');
+  assert.ok(sectionOf(h, 'archive').includes('data-tri-pick="archive"'));
+  assert.ok(sectionOf(h, 'archive').includes('Select all'));
+  el._pickTriageSection('archive');
+  assert.deepEqual([...el._selected].sort(), ['u2', 'u5']);
+  h = html(el);
+  assert.ok(sectionOf(h, 'archive').includes('Select none'));
+  assert.deepEqual([...barOf(h).matchAll(/data-bulk="([a-z]+)"/g)].map((m) => m[1]),
+    ['read', 'archive', 'mute', 'star', 'delete', 'cancel'], 'what the tray offers');
+  // A read row among them: no Mark read.
+  el._swipe._onSelect('r1', null, {});
+  assert.ok(!barOf(html(el)).includes('data-bulk="read"'));
+  el._swipe._onSelect('r1', null, {});
+  // A closed section's rows leave the selection, and a pick of it does nothing.
+  el._swipe._onSelect('u3', null, {});
+  el._toggleTriageSection('delete');
+  html(el);
+  assert.deepEqual([...el._selected].sort(), ['u2', 'u5']);
+  el._pickTriageSection('delete');
+  assert.deepEqual([...el._selected].sort(), ['u2', 'u5']);
+  // Delete, on rows the sorting proposed to archive: two taps, those rows only.
+  await el._bulk('delete');
+  assert.ok(barOf(html(el)).includes('class="bulk delete confirm"'), barOf(html(el)));
+  assert.deepEqual(wire.filter((w) => w.method !== 'GET'), []);
+  const done = el._bulk('delete');
+  await settle();
+  const sent = wire.filter((w) => w.method !== 'GET');
+  assert.deepEqual(sent.map((w) => w.url).sort(), ['/chats/u2/delete', '/chats/u5/delete'], JSON.stringify(sent.map((w) => [w.method, w.url])));
+  for (const w of sent) { wire.splice(wire.indexOf(w), 1); w.answer({ ok: true }); }
+  await done;
+  assert.equal(el._selecting, false);
+  assert.equal(el._triage, true, 'still in the view');
+  stored.delete('retinue.chats.triage.closed');
+});
+
+await ok('Close and back return to the tabs, ending a selection with the view', async () => {
   history.stack = [null];  // the earlier checks' views were never closed
   const el = await mount(payload(LIST));
   await openTriage(el, DONE);
-  el._enterSelect('u1');
-  assert.equal(el._selecting, false);
   assert.equal(history.state && history.state.chatsTriage, true, 'the view is a history entry');
   el._closeTriage();
   assert.equal(el._triage, false);
@@ -503,6 +604,16 @@ await ok('no multi-select in the view; Close and back return to the tabs', async
   await openTriage(el, DONE);
   history.back();
   assert.equal(el._triage, false, 'the back gesture closes it');
+  // Back while selecting leaves the selection first, then the view.
+  await openTriage(el, DONE);
+  el._enterSelect('u1');
+  history.back();
+  assert.equal(el._selecting, false);
+  assert.equal(el._triage, true);
+  el._enterSelect('u1');
+  el._closeTriage();
+  assert.equal(el._selecting, false);
+  assert.equal(el._triage, false);
 });
 
 console.log(`${passed} checks passed`);

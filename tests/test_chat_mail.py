@@ -980,11 +980,12 @@ def test_list_contract(base, wg):
                 "cannot_send_reason"} & set(s), sorted(s)
     assert "removed" not in s["last"] and s["name"] == "Sig Nal"
     # The list's discipline: the same lean queries as ever — heads, records,
-    # reply marks, unread — and no further one for the mail fields.
+    # reply marks, unread — and no further one for the mail fields. (Which
+    # chats an agent wrote in is asked beside them, once in a while.)
     shapes = sorted({"heads" if "MAX(?ts0)" in q else "records" if "VALUES ?m {" in q
                      else "replied" if "VALUES ?author" in q
                      else "unread" if "VALUES (?chat ?account ?cut)" in q else q
-                     for q in STATE["queries"]})
+                     for q in STATE["queries"] if 'k:author "agent"' not in q})
     assert shapes == ["heads", "records", "replied", "unread"], shapes
     heads = next(q for q in STATE["queries"] if "MAX(?ts0)" in q)
     assert "subject" not in heads and "removedAt" not in heads and "senderName" not in heads

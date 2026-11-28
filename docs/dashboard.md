@@ -1153,7 +1153,36 @@ from a follow-up in its companion — [chat-triage.md](chat-triage.md).
   tab's actions for every selected chat — Spam only when all are mail — with
   one request per chat, one Undo for the batch, failures counted and each
   failed row saying why, and a bulk Delete in two taps. Esc, Cancel, the
-  back gesture or a tab switch end it.
+  back gesture or a tab switch end it. The triage view selects the same way
+  ([chat-triage.md](chat-triage.md)).
+- **The Chats filter**: under the tabs, one choice of four narrows the tab.
+  **The mode in force** — the choice carries its name, "Chores" or "Focused
+  on customers", and is changed on the home, never here — shows the chats
+  that mode admits, by the home list's own rule (`attention.admitted`: the
+  sender's spheres or the latest judged message's, a VIP everywhere, the
+  project a Focused scope names). **Participated** shows the chats the user
+  wrote in, themselves or by a message an agent sent for them (a send that
+  only waits for approval is not one). **Contacts** shows the chats with
+  somebody in the address book — the chat's card, the holder of the peer's
+  handle or address, the person whose e-mail domain covers it; a group by
+  *any* of its people (a mail thread's participants but the mailbox's own
+  address, a messenger group's members as far as they have spoken). **All**
+  is every chat. `GET /chats` says each per chat (`in_focus`,
+  `participated`, `in_contacts`) and names the mode (`focus`); the page
+  derives nothing. What to know about it:
+  - a filter never hides unsaid: the line under it counts the chats of the
+    tab it hides, with *Show all*; the tabs' own counts stay unfiltered;
+  - the mode choice is off while the mode admits everything (focus switched
+    off on the instance) or is not known, and the list is then unfiltered;
+    a mode that admits little (Rest) shows little, and when the schedule
+    changes the mode the list follows on the next poll;
+  - a sender nobody placed is in the default sphere (a stranger in
+    `unknown`), so a customer not yet filed is not shown under *Focused on
+    customers* — file the contact, or correct the sphere on the home;
+  - participation is what the ledger holds: a mailbox or messenger mirrored
+    only from some day on knows nothing of what was written before;
+  - the choice is remembered per device; the dashboard card and the triage
+    view are not filtered.
 - **Spam** (`POST /chats/<id>/spam`, mail only) moves the thread's inbound
   mails to the mailbox's Junk folder (`MAIL_JUNK_FOLDER`), and only then mutes
   and archives the chat. Restore or Unmute bring it back like any muted
