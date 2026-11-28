@@ -825,8 +825,8 @@ The API, as the components consume it:
   (docs/dashboard.md, "The Chats filter"): `participated` — the user wrote
   in the chat, or an agent sent a message for them (the agents' chats are
   asked of the ledgers in a query of their own, cached for
-  `CHAT_AGENT_WROTE_SECONDS`, 300; a store that cannot say keeps the last
-  answer); `in_contacts` — the chat is with somebody in the address book, a
+  `CHAT_AGENT_WROTE_SECONDS`, 300, with the sends the gateway itself saw
+  pass known at once; a store that cannot say keeps the last answer); `in_contacts` — the chat is with somebody in the address book, a
   group by any of its people; `in_focus` — the mode in force admits it, or
   null where that cannot be said (a client then shows the chat). `last` is
   the preview `{ts, direction, author?, sender_name?, text, kind}`, `draft`

@@ -683,6 +683,27 @@ def test_chat_list_filter_facts(base, wg):
     finally:
         STATE["fail"] = False
 
+    # A send of an agent's that passes here is known at once: the cached
+    # answer of the store, asked before the message existed, does not hide it.
+    wg._chats_cache_clear()
+    _http(base, "GET", "/chats")  # the cache holds the store's answer: CHAT2 only
+    asked = len([q for q in STATE["queries"] if 'k:author "agent"' in q])
+    wg._chat_overlay_insert({"chat_id": CHAT1, "direction": "out", "author": "user",
+                             "message_id": "own-1", "ts": TS0, "text": "x"})
+    with wg._chats_agent_wrote_lock:
+        assert not wg._chats_agent_wrote_seen, "the user's own message is not an agent's"
+        pairs = wg._chats_agent_wrote_known(frozenset(), 0.0)
+    assert (MARA, "") not in pairs
+    wg._chat_overlay_insert({"chat_id": CHAT1, "direction": "out", "author": "agent",
+                             "message_id": "agent-1", "ts": TS0, "text": "x"})
+    try:
+        assert (MARA, "") in wg._chats_agent_wrote()
+        assert len([q for q in STATE["queries"] if 'k:author "agent"' in q]) == asked, "no new asking"
+    finally:
+        wg._CHAT_OVERLAY.forget_messages(CHAT1, ["own-1", "agent-1"])
+        with wg._chats_agent_wrote_lock:
+            wg._chats_agent_wrote_seen.clear()
+
     # In contacts: the peer's handle is somebody's — card or no card on the chat.
     (Path(wg._CONTACTS.chambers_dir) / "private").mkdir(parents=True, exist_ok=True)
     mara = wg._CONTACTS.create("private", "Mara Filter", [("signal", MARA), ("email", "mara@example.org")])

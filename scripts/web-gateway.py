@@ -9901,6 +9901,33 @@ CHAT_AGENT_WROTE_SECONDS = float(os.environ.get("CHAT_AGENT_WROTE_SECONDS", "300
 CHAT_AGENT_WROTE_TIMEOUT = float(os.environ.get("CHAT_AGENT_WROTE_TIMEOUT", "4"))
 _chats_agent_wrote_lock = threading.Lock()
 _chats_agent_wrote_cache: dict = {"at": 0.0, "pairs": frozenset()}
+# The agents' sends this process saw pass ({pair: when}): known at once, and
+# kept beside the store's answer for as long as an answer asked before the
+# store had indexed the message may still be the cached one.
+_chats_agent_wrote_seen: dict[tuple[str, str], float] = {}
+
+
+def _chat_overlay_insert(entry: dict) -> None:
+    """Put a message in the overlay — and, where an agent sent it, note that
+    its chat is one an agent wrote in, so the Participated filter does not
+    wait for the next asking of the store (_chats_agent_wrote)."""
+    _CHAT_OVERLAY.insert(entry)
+    if entry.get("direction") == "in" or entry.get("author") != "agent":
+        return
+    ref = chat_state_mod.split_chat_ref(entry.get("chat_id") or "")
+    if ref is not None:
+        with _chats_agent_wrote_lock:
+            _chats_agent_wrote_seen[(ref[2], ref[1] or "")] = time.monotonic()
+
+
+def _chats_agent_wrote_known(pairs: frozenset, now: float) -> frozenset:
+    """The store's answer with what this process saw sent since (call with
+    the lock held)."""
+    keep = 2 * CHAT_AGENT_WROTE_SECONDS + 60
+    for pair, at in list(_chats_agent_wrote_seen.items()):
+        if now - at > keep:
+            del _chats_agent_wrote_seen[pair]
+    return pairs | frozenset(_chats_agent_wrote_seen)
 
 
 def _chats_agent_wrote() -> frozenset:
@@ -9912,11 +9939,11 @@ def _chats_agent_wrote() -> frozenset:
     with _chats_agent_wrote_lock:
         cache = _chats_agent_wrote_cache
         if cache["at"] and now - cache["at"] <= CHAT_AGENT_WROTE_SECONDS:
-            return cache["pairs"]
+            return _chats_agent_wrote_known(cache["pairs"], now)
         # Claimed before the store is asked: the polls that arrive meanwhile
         # serve the last answer instead of each asking too.
         cache["at"] = now
-        known = cache["pairs"]
+        known = _chats_agent_wrote_known(cache["pairs"], now)
     try:
         pairs = frozenset(
             (_bval(b, "chat"), _bval(b, "account") or "")
@@ -9929,7 +9956,7 @@ def _chats_agent_wrote() -> frozenset:
         return known
     with _chats_agent_wrote_lock:
         _chats_agent_wrote_cache["pairs"] = pairs
-    return pairs
+        return _chats_agent_wrote_known(pairs, now)
 
 
 def _chat_in_contacts(doc: dict, channel: str, key: str, described: dict,
@@ -21193,7 +21220,7 @@ class Handler(BaseHTTPRequestHandler):
             # what arrived since. The draft goes only where it still holds
             # this mail's words (_clear_pressed_draft).
             if _CHAT_OVERLAY.first_seen(chat_id, message_id) is None:
-                _CHAT_OVERLAY.insert(entry)
+                _chat_overlay_insert(entry)
             _clear_pressed_draft(chat_id, text, repeat)
             _chats_cache_invalidate()
             print(f"[web-gateway] chat send to {chat_id} via {slug}: a repeat of a press "
@@ -21217,7 +21244,7 @@ class Handler(BaseHTTPRequestHandler):
         # The visible effect is the one-time hand-over described in chat_state —
         # the unattributed history stays readable, and the conversation carries
         # on under the account that actually holds it.
-        _CHAT_OVERLAY.insert({**entry, "unconfirmed": unconfirmed,
+        _chat_overlay_insert({**entry, "unconfirmed": unconfirmed,
                               "since": since if unconfirmed else None})
         # (A messenger's draft: cleared, as ever. A mail's: as on a repeat,
         # where an earlier request of this press was made — _press_known.)
@@ -21618,9 +21645,9 @@ class Handler(BaseHTTPRequestHandler):
             # the chat is shown it, and nothing else is noted (the rail has
             # announced that mail, or will; its fuller word of it stands).
             if _CHAT_OVERLAY.first_seen(chat_id, message_id) is None:
-                _CHAT_OVERLAY.insert(entry)
+                _chat_overlay_insert(entry)
         else:
-            _CHAT_OVERLAY.insert(entry)
+            _chat_overlay_insert(entry)
             # The gateway announces this mail on the rail in a moment; there
             # is no thread yet for the mailbox to be told a reply of.
             _mailbox_reply_noted(chat_id, message_id)
@@ -21816,7 +21843,7 @@ class Handler(BaseHTTPRequestHandler):
             # message that is being announced now. A backfilled mail is
             # announced to nobody, and a mailbox's worth of them would push
             # the live entries out of it.
-            _CHAT_OVERLAY.insert(entry)
+            _chat_overlay_insert(entry)
         group = payload.get("group")
         # Which account this arrived on, resolved from the account the gateway
         # reports (see _rail_gateway_slug). This is the ONLY writer of a chat's gateway
