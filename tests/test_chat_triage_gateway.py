@@ -280,6 +280,31 @@ def main() -> int:
             assert len(CALLS) == calls_before + (1 if len(unread) > 1 else 0)
             wait_for(lambda: not mail._http(base, "GET", "/chats/triage")[1]["busy"], "idle")
 
+            # A chat the list does not show at this press is not gone: after
+            # a restart the life store may serve an older index for minutes,
+            # and a word an arrival turn gave meanwhile must survive the
+            # press. Only a chat with no state document any more (deleted)
+            # or one merged away has its entry pruned.
+            lagging = f"email:~{mail.ACCOUNT}:not-indexed-yet@example.org"
+            wg._CHAT_STATE.note_message(lagging, name="Not indexed yet")
+            assert wg._CHAT_STATE.exists(lagging)
+            gone = "email:deleted-already@example.org"
+            word = {"bucket": "delete", "note": "per the sender's rule", "reply": False,
+                    "seq": 1, "at": "2026-01-01T00:00:00Z", "run": "arrival",
+                    "source": "arrival"}
+            wg._TRIAGE_STORE.put(lagging, dict(word))
+            wg._TRIAGE_STORE.put(gone, dict(word))
+            assert lagging not in mail._chats(base)
+            wait_for(lambda: not mail._http(base, "GET", "/chats/triage")[1]["busy"], "idle")
+            status, doc = mail._http(base, "POST", "/chats/triage", {})
+            assert status in (200, 202), (status, doc)
+            wg._TRIAGE.join(15)
+            entries = mail._http(base, "GET", "/chats/triage")[1]["entries"]
+            assert entries.get(lagging) == word, entries.get(lagging)
+            assert gone not in entries, entries.get(gone)
+            wait_for(lambda: not mail._http(base, "GET", "/chats/triage")[1]["busy"], "idle")
+            wg._CHAT_STATE.delete(lagging)
+
             # Off is off.
             wg.CHAT_TRIAGE = False
             status, doc = mail._http(base, "POST", "/chats/triage", {})

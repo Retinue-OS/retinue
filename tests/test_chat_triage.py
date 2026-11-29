@@ -103,6 +103,9 @@ def test_store_survives_a_restart_and_marks_the_dead_run():
         assert snap["entries"]["a"]["followup"]["state"] == "interrupted"
         again.prune({"a"})
         assert set(ct.TriageStore(path).snapshot()["entries"]) == {"a"}
+        again.put("c", {"bucket": "delete", "seq": 1, "run": "arrival"})
+        again.prune(lambda cid: cid == "c")  # a test, run under the lock
+        assert set(ct.TriageStore(path).snapshot()["entries"]) == {"c"}
         path.write_text("{not json")
         assert ct.TriageStore(path).snapshot() == {"entries": {}, "run": None, "notes": []}
 

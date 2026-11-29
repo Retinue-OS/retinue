@@ -15847,7 +15847,19 @@ def _triage_start(again: bool, feedback=None) -> tuple[int, dict]:
             return 400, {"error": str(exc)}
         again = True
     if not _TRIAGE.running:
-        _TRIAGE_STORE.prune({c["id"] for c in chats})
+        # Only the entries of chats that are really gone: deleted (no state
+        # document any more) or merged into another. A chat that is missing
+        # from this one list is not gone — the life store may be serving an
+        # older index for minutes after a restart (a resumed blue-green
+        # slot), and pruning by the list alone then erased every arrival
+        # turn's word for the chats that index did not have yet, so the next
+        # press judged them again and overruled the turn. The test runs under
+        # the store's lock, so an arrival's word written meanwhile is judged
+        # too (exists() is a stat and takes no lock of its own).
+        merged_away = _CHAT_STATE.merged_away()
+        listed = {c["id"] for c in chats}
+        _TRIAGE_STORE.prune(lambda cid: cid in listed or (
+            cid not in merged_away and _CHAT_STATE.exists(cid)))
     scope = [{"id": c["id"], "seq": c.get("inbound_seq"), "replied": _triage_replied(c)}
              for c in chats if c.get("list_group") == "unread"]
     started = _TRIAGE.start(scope, again=again)

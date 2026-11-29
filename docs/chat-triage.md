@@ -250,7 +250,10 @@ failed, interrupted; `total`, `sorted`, `failed`, times) per chat
 `{bucket, note, reply, seq, at, run, error?, followup?: {state, text?}}`,
 and the feedback notes `[{id, text, at}]`.
 Atomic writes; a run or follow-up a dead process left running reads as
-interrupted; entries of chats that are gone are pruned on the next press. A
+interrupted; entries of chats that are gone — deleted (no state document)
+or merged into another — are pruned on the next press. A chat merely missing
+from that press's list is not gone (the life store may still serve an older
+index after a restart), and its entry, an arrival turn's word included, stays. A
 follow-up writes only onto the entry of its own run.
 
 ## API
