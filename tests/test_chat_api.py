@@ -166,6 +166,10 @@ class _MockSparql(BaseHTTPRequestHandler):
             bindings = self._unread(query)
         elif "VALUES ?author" in query:
             bindings = self._replied(query)
+        elif 'k:author "agent"' in query:
+            # The chats an agent wrote in (the Participated filter).
+            bindings = [_lit_row(chat=key, account=acct)
+                        for key, acct in STATE.get("agent_rows") or []]
         elif "MAX(?ts0)" in query:
             bindings = self._chat_heads()
         elif "VALUES ?m {" in query:
@@ -626,6 +630,121 @@ def test_chat_list_contract(base, wg):
     assert replied_qs and 'VALUES ?author { "user" "device" }' in replied_qs[-1], replied_qs[-1:]
     assert '"agent"' not in replied_qs[-1]
     print("PASS test_chat_list_contract")
+
+
+def test_chat_list_filter_facts(base, wg):
+    """What the Chats page's filter reads, said per chat by GET /chats:
+    `participated`, `in_contacts`, `in_focus`, and the mode in force."""
+    def chats():
+        wg._chats_cache_clear()
+        with wg._chats_agent_wrote_lock:
+            wg._chats_agent_wrote_cache["at"] = 0.0
+        status, body = _http(base, "GET", "/chats")
+        assert status == 200, body
+        return body, {c["id"]: c for c in body["chats"]}
+
+    # Two chats nobody answered, with nobody in the address book.
+    body, rows = chats()
+    for cid in (CHAT1, CHAT2):
+        assert rows[cid]["participated"] is False and rows[cid]["in_contacts"] is False, rows[cid]
+        assert isinstance(rows[cid]["in_focus"], bool), rows[cid]
+    assert {"id", "name", "label", "admits_all"} <= set(body["focus"]), body["focus"]
+    assert body["focus"]["admits_all"] is False
+
+    # Participated: the user's own message (the reply mark), or one an agent
+    # sent — asked in a query of its own, which leaves the reply marks alone.
+    STATE["replied_rows"] = [(MARA, "", TS0)]
+    STATE["agent_rows"] = [(WA_KEY, "")]
+    try:
+        _body, rows = chats()
+        assert rows[CHAT1]["participated"] is True and rows[CHAT2]["participated"] is True, rows
+        # An agent's message is still no reply: the chat stays unread.
+        assert rows[CHAT2]["list_group"] == "unread", rows[CHAT2]
+        agent_qs = [q for q in STATE["queries"] if 'k:author "agent"' in q]
+        assert agent_qs and "VALUES ?author" not in agent_qs[-1]
+        # Cached: the next list does not ask again.
+        asked = len(agent_qs)
+        wg._chats_cache_clear()
+        _http(base, "GET", "/chats")
+        assert len([q for q in STATE["queries"] if 'k:author "agent"' in q]) == asked
+    finally:
+        STATE["replied_rows"] = []
+        STATE["agent_rows"] = []
+
+    # A store that cannot say keeps the last answer and costs the list nothing.
+    with wg._chats_agent_wrote_lock:
+        wg._chats_agent_wrote_cache["at"] = 0.0
+    STATE["fail"] = 'k:author "agent"'
+    try:
+        wg._chats_cache_clear()
+        status, body = _http(base, "GET", "/chats")
+        assert status == 200
+        assert next(c for c in body["chats"] if c["id"] == CHAT2)["participated"] is True
+    finally:
+        STATE["fail"] = False
+
+    # A send of an agent's that passes here is known at once: the cached
+    # answer of the store, asked before the message existed, does not hide it.
+    wg._chats_cache_clear()
+    _http(base, "GET", "/chats")  # the cache holds the store's answer: CHAT2 only
+    asked = len([q for q in STATE["queries"] if 'k:author "agent"' in q])
+    wg._chat_overlay_insert({"chat_id": CHAT1, "direction": "out", "author": "user",
+                             "message_id": "own-1", "ts": TS0, "text": "x"})
+    with wg._chats_agent_wrote_lock:
+        assert not wg._chats_agent_wrote_seen, "the user's own message is not an agent's"
+        pairs = wg._chats_agent_wrote_known(frozenset(), 0.0)
+    assert (MARA, "") not in pairs
+    wg._chat_overlay_insert({"chat_id": CHAT1, "direction": "out", "author": "agent",
+                             "message_id": "agent-1", "ts": TS0, "text": "x"})
+    try:
+        assert (MARA, "") in wg._chats_agent_wrote()
+        assert len([q for q in STATE["queries"] if 'k:author "agent"' in q]) == asked, "no new asking"
+    finally:
+        wg._CHAT_OVERLAY.forget_messages(CHAT1, ["own-1", "agent-1"])
+        with wg._chats_agent_wrote_lock:
+            wg._chats_agent_wrote_seen.clear()
+
+    # In contacts: the peer's handle is somebody's — card or no card on the chat.
+    (Path(wg._CONTACTS.chambers_dir) / "private").mkdir(parents=True, exist_ok=True)
+    mara = wg._CONTACTS.create("private", "Mara Filter", [("signal", MARA), ("email", "mara@example.org")])
+    try:
+        _body, rows = chats()
+        assert rows[CHAT1]["in_contacts"] is True and rows[CHAT2]["in_contacts"] is False, rows
+        # A group counts by any member: a messenger group's roster, a mail
+        # thread's participants — but not the mailbox's own address.
+        book = wg._AddressBook()
+        group = {"channel": "signal", "group": True, "peer": None}
+        assert wg._chat_in_contacts({"roster": {"+41790000001": "X", MARA: "Mara"}}, "signal", "g1", group, book, None)
+        assert not wg._chat_in_contacts({"roster": {"+41790000001": "X"}}, "signal", "g1", group, book, None)
+        thread = {"channel": "email", "group": True, "peer": {"address": "x@nowhere.example", "name": "X", "contact": None}}
+        people = [{"address": "x@nowhere.example", "name": "X"}, {"address": "mara@example.org", "name": ""}]
+        assert wg._chat_in_contacts({"participants": people}, "email", "t1", thread, book, "me@example.org")
+        assert not wg._chat_in_contacts({"participants": people}, "email", "t1", thread, book, "mara@example.org")
+        assert not wg._chat_in_contacts({"participants": people[:1]}, "email", "t1", thread, book, "me@example.org")
+        # One-to-one with a stranger: the other people of no thread count.
+        alone = dict(thread, group=False)
+        assert not wg._chat_in_contacts({"participants": people}, "email", "t1", alone, book, "me@example.org")
+    finally:
+        wg._CONTACTS.delete(mara["key"])
+
+    # In focus: the home's admission rule, for the mode in force.
+    status, _ = _http(base, "POST", "/attention/mode", {"mode": "focused", "subject": "customers"})
+    assert status == 200
+    profile = wg._ATTENTION.profile()
+    before = dict(profile.get("spheres") or {})
+    try:
+        profile.setdefault("spheres", {})[MARA] = "customers"
+        wg._ATTENTION.save_profile(profile)
+        body, rows = chats()
+        assert body["focus"]["id"] == "focused" and body["focus"]["label"] == "Focused on customers", body["focus"]
+        assert rows[CHAT1]["in_focus"] is True and rows[CHAT2]["in_focus"] is False, rows
+    finally:
+        profile = wg._ATTENTION.profile()
+        profile["spheres"] = before
+        wg._ATTENTION.save_profile(profile)
+        _http(base, "POST", "/attention/mode", {"mode": None})
+        wg._chats_cache_clear()
+    print("PASS test_chat_list_filter_facts")
 
 
 def test_contact_chats(base, wg):
@@ -2802,6 +2921,7 @@ def main():
         assert att.get("type") == "image/jpeg" and att.get("size") == 717
         assert att.get("width") == 320 and att.get("height") == 420
         test_chat_list_shows_media_preview(base, wg)
+        test_chat_list_filter_facts(base, wg)
         test_contact_chats(base, wg)
         test_chat_messages_contract(base, wg)
         test_messages_before_paging(base, wg)

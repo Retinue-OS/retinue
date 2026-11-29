@@ -36,6 +36,12 @@ and pins:
     15 s window, Undo sends nothing, the window's end sends it, a page hidden
     sends it with keepalive, a failure brings the row back with the reason;
     a Spam the chat page handed over is taken up with the same Undo;
+  * the filter under the tabs — one of the focus mode in force (named by
+    the payload's `focus`, not selectable while it admits everything or is
+    unknown), Participated, Contacts and All — narrows the tab by what the
+    server says per chat, says how many chats it hides with a way back,
+    shows a chat the server says nothing about, is remembered on this
+    device, ends a selection, and follows a change of the mode;
   * multi-select: a long press enters it with the row selected, a tap
     toggles, Shift-click selects a range on a wide screen, the bar offers
     the tab's actions (Spam only when every chat is a mail), each bulk action
@@ -120,6 +126,12 @@ globalThis.history = {
   get state() { return this.stack[this.stack.length - 1]; },
   pushState(st) { this.stack.push(st); },
   back() { if (this.stack.length > 1) { this.stack.pop(); fireWin('popstate'); } },
+  // One traversal of n entries: one popstate, as a browser fires it.
+  go(n) {
+    if (n >= 0 || this.stack.length + n < 1) return;
+    this.stack.length += n;
+    fireWin('popstate');
+  },
 };
 let wide = false;
 globalThis.matchMedia = () => ({ matches: wide, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
@@ -869,6 +881,110 @@ await ok('a poll that drops a selected row drops it from the selection', async (
   assert.deepEqual([...el._selected], ['u1']);
   assert.ok(barOf(html(el)).includes('1 selected'));
   el._exitSelect();
+});
+
+// ── The filter ───────────────────────────────────────────────────────────────
+const filterOf = (h) => (/<div class="chat-filter"[\s\S]*?<\/div>/.exec(h) || [''])[0];
+const optOf = (h, f) => (new RegExp(`<button [^>]*data-chat-filter="${f}"[^>]*>[^<]*</button>`).exec(filterOf(h)) || [''])[0];
+const FOCUS = { id: 'focused', name: 'Focused', label: 'Focused on customers', admits_all: false };
+const FILTERED = [
+  chat('f1', { unread: 1, list_group: 'unread', in_focus: true, participated: true, in_contacts: true,
+    last: { ts: '2026-11-21T09:00:00Z', direction: 'in', text: 'a' } }),
+  chat('f2', { unread: 1, list_group: 'unread', in_focus: false, participated: true, in_contacts: false,
+    last: { ts: '2026-11-20T09:00:00Z', direction: 'in', text: 'b' } }),
+  chat('f3', { unread: 1, list_group: 'unread', in_focus: false, participated: false, in_contacts: true,
+    last: { ts: '2026-11-19T09:00:00Z', direction: 'in', text: 'c' } }),
+  // Nothing said about it (an older gateway, an item that could not be built): shown.
+  chat('f4', { unread: 1, list_group: 'unread', in_focus: null,
+    last: { ts: '2026-11-18T09:00:00Z', direction: 'in', text: 'd' } }),
+  chat('f5', { unread: 0, list_group: 'read', in_focus: true, participated: false, in_contacts: false }),
+];
+const withFocus = (chats, focus) => ({ ...payload(chats), focus });
+
+await ok('the filter: four choices, the mode by its name; each narrows the tab and says what it hides', async () => {
+  stored.delete('retinue.chats.filter');
+  const el = await mount(withFocus(FILTERED, FOCUS));
+  let h = html(el);
+  assert.deepEqual([...filterOf(h).matchAll(/data-chat-filter="([a-z]+)"/g)].map((m) => m[1]),
+    ['mode', 'participated', 'contacts', 'all']);
+  assert.ok(filterOf(h).includes('role="radiogroup"'));
+  assert.ok(optOf(h, 'mode').includes('>Focused on customers<'), optOf(h, 'mode'));
+  assert.ok(optOf(h, 'all').includes('aria-checked="true"'), 'All by default');
+  assert.deepEqual(rowIds(h), ['f1', 'f2', 'f3', 'f4']);
+  assert.ok(!h.includes('class="cf-note"'), 'nothing hidden, nothing said');
+
+  el._setFilter('mode');
+  h = html(el);
+  assert.deepEqual(rowIds(h), ['f1', 'f4']);
+  assert.ok(optOf(h, 'mode').includes('aria-checked="true"'));
+  assert.ok(/2 chats hidden by the filter/.test(h), h);
+  assert.ok(/class="cf-clear" data-chat-filter="all"/.test(h));
+  assert.equal(stored.get('retinue.chats.filter'), 'mode', 'remembered on this device');
+
+  el._setFilter('participated');
+  assert.deepEqual(rowIds(html(el)), ['f1', 'f2', 'f4']);
+  assert.ok(/1 chat hidden by the filter/.test(html(el)));
+  el._setFilter('contacts');
+  assert.deepEqual(rowIds(html(el)), ['f1', 'f3', 'f4']);
+  // The filter narrows whichever tab shows; an emptied tab says why.
+  tab(el, 'read');
+  assert.deepEqual(rowIds(html(el)), []);
+  assert.ok(html(el).includes('No chat here matches the filter.'));
+  el._setFilter('all');
+  assert.deepEqual(rowIds(html(el)), ['f5']);
+  stored.delete('retinue.chats.filter');
+});
+
+await ok('the filter is kept across mounts, ends a selection, and the bar acts on shown rows only', async () => {
+  stored.set('retinue.chats.filter', 'contacts');
+  const el = await mount(withFocus(FILTERED, FOCUS));
+  assert.deepEqual(rowIds(html(el)), ['f1', 'f3', 'f4']);
+  el._swipe._onLongPress('f1');
+  el._swipe._onSelect('f3', null, {});
+  assert.deepEqual(el._scopeChats().map((c) => c.id).sort(), ['f1', 'f3', 'f4'], 'hidden rows are in no bulk action');
+  el._setFilter('participated');
+  assert.equal(el._selecting, false, 'another filter ends the selection');
+  assert.deepEqual(rowIds(html(el)), ['f1', 'f2', 'f4']);
+  stored.delete('retinue.chats.filter');
+});
+
+await ok('the mode choice is off where the mode admits everything or is unknown, and follows a change', async () => {
+  stored.set('retinue.chats.filter', 'mode');
+  // Focus off: the choice is there, disabled, and the list is unfiltered —
+  // the choice itself is kept.
+  const el = await mount(withFocus(FILTERED, { id: 'focus-off', name: 'Focus off', label: 'Focus off', admits_all: true }));
+  let h = html(el);
+  assert.ok(optOf(h, 'mode').includes('disabled') && optOf(h, 'mode').includes('>Focus off<'), optOf(h, 'mode'));
+  assert.ok(optOf(h, 'all').includes('aria-checked="true"'));
+  assert.deepEqual(rowIds(h), ['f1', 'f2', 'f3', 'f4']);
+  el._setFilter('mode');
+  assert.deepEqual(rowIds(html(el)), ['f1', 'f2', 'f3', 'f4'], 'not selectable');
+  // The mode changes (on the home, by the schedule): the next list says so,
+  // and the kept choice applies again — the rows are as before, the mode is not.
+  const poll = el.load();
+  takeList().answer(withFocus(FILTERED, { id: 'social', name: 'Social', label: 'Social', admits_all: false }));
+  await poll;
+  h = html(el);
+  assert.ok(optOf(h, 'mode').includes('>Social<') && optOf(h, 'mode').includes('aria-checked="true"'), optOf(h, 'mode'));
+  assert.deepEqual(rowIds(h), ['f1', 'f4']);
+  // No word on the mode at all (an older gateway): off, unfiltered.
+  const old = await mount(payload(FILTERED));
+  assert.ok(optOf(html(old), 'mode').includes('disabled'));
+  assert.deepEqual(rowIds(html(old)), ['f1', 'f2', 'f3', 'f4']);
+  stored.delete('retinue.chats.filter');
+});
+
+await ok('the dashboard card carries no filter', async () => {
+  stored.set('retinue.chats.filter', 'contacts');
+  wire.length = 0;
+  const card = new List();
+  card.connectedCallback();
+  clearInterval(card._timer);
+  takeList().answer(withFocus(FILTERED, FOCUS));
+  await settle();
+  assert.ok(!html(card).includes('class="chat-filter"'));
+  assert.ok(html(card).includes('Nf2'), 'the card shows what the filter would hide');
+  stored.delete('retinue.chats.filter');
 });
 
 console.log(`${passed} checks passed`);

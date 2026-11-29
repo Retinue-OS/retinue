@@ -304,6 +304,14 @@ docstring). Pieces:
   Delete and Spam a Retry in its opened tray; a 503 on Delete reads "Delete
   not set up").
 
+  **The filter**: under the tabs a radio group of four — the focus mode in
+  force (by its `focus.label`; disabled while `focus` is null or
+  `admits_all`), *Participated*, *Contacts*, *All* — narrows the tab by the
+  summary's `in_focus` / `participated` / `in_contacts` (a value that is not
+  `false` passes), says how many chats of the tab it hides with *Show all*,
+  and is kept in localStorage (`retinue.chats.filter`). Changing it ends a
+  selection.
+
   **Multi-select**: a long press on a row (or the list's *Select*) starts
   selection mode with that row selected — the long press no longer opens
   the tray. A tap (Space on a focused row) toggles a row, Shift-click on a
@@ -355,8 +363,11 @@ docstring). Pieces:
   The view lives at `chats.html#triage`: back from a chat opened in it (or a
   reload) restores it from `GET /chats/triage`, sorting nothing anew.
   The view polls `GET /chats/triage` while a run sorts or a note is on its
-  way, and is a history entry (back closes it); there is no multi-select
-  inside it. A chat archived or deleted leaves the view.
+  way, and is a history entry (back closes it). A section's heading closes
+  and opens it (`retinue.chats.triage.closed` in localStorage); a closed
+  section shows its count only. Multi-select works inside it over the rows
+  of the open sections, each section offering *Select all* in place of its
+  own button while selecting. A chat archived or deleted leaves the view.
 - `chat.html?id=<chat id>` (`components/chat-page.js`) — one chat: bubbles
   with day separators and a "new" waterline (before the first message that
   was unread when the chat was opened — the last `unread` inbound messages of
@@ -776,7 +787,9 @@ The API, as the components consume it:
   tab holds. A `ChatSummary` is `{id, channel, account, key, name, group,
   members?, unread, list_group, last_read, inbound_seq, archived, muted,
   starred, contact, unknown_sender, companion, instructed, last, draft,
-  messages}`.
+  participated, in_contacts, in_focus, messages}`. Beside them `focus` —
+  `{id, name, label, admits_all}`, the focus mode in force as the page's
+  filter names it, or null where it could not be read.
 
   A chat is one peer **on one account**, and `id` names both:
   `<channel>:~<account>:<chat-key>`, or `<channel>:<chat-key>` for history
@@ -807,7 +820,15 @@ The API, as the components consume it:
   meeting a payload without `list_group` derives it by that same rule.
   `contact` is the address-book card the chat is linked to (or null), and
   `unknown_sender` whether its peer is a stranger: nothing on the rail
-  vouched for the last sender, and no card names them. `last` is
+  vouched for the last sender, and no card names them. The page's filter
+  reads three more, stated here so no client derives them
+  (docs/dashboard.md, "The Chats filter"): `participated` — the user wrote
+  in the chat, or an agent sent a message for them (the agents' chats are
+  asked of the ledgers in a query of their own, cached for
+  `CHAT_AGENT_WROTE_SECONDS`, 300, with the sends the gateway itself saw
+  pass known at once; a store that cannot say keeps the last answer); `in_contacts` — the chat is with somebody in the address book, a
+  group by any of its people; `in_focus` — the mode in force admits it, or
+  null where that cannot be said (a client then shows the chat). `last` is
   the preview `{ts, direction, author?, sender_name?, text, kind}`, `draft`
   is the shared draft `{text, author, agent?, ts, version}` or null, and
   `companion` is the conversation id of this chat's companion thread (null
