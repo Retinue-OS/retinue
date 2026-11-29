@@ -72,7 +72,10 @@ default for new installs), the stack ships one:
   repository of its own, has a commit and has **no remote at all** a private
   repository `retinue/<chamber>` in Forgejo, adds it as `origin` and pushes.
   It runs in the background and waits for forgejo-init's token, so it never
-  delays start; its log is `/root/.retinue/forgejo-chambers.log`.
+  delays start; its log is `/root/.retinue/forgejo-chambers.log`. If
+  `retinue/<chamber>` already exists (an earlier first push failed), it is
+  reused only while it is private, owned by `retinue` and still empty;
+  otherwise the chamber is left without a remote and the log says why.
 - The agents push as Forgejo's `retinue` account with a token
   (`/run/forgejo/token`, stored as the git credential for
   `http://forgejo-git:3000`, which bypasses the egress proxy). The account is no

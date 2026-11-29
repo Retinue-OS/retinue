@@ -85,10 +85,12 @@ def needs_remote(chamber: Path, linked: set | None = None) -> bool:
     return remotes.returncode == 0 and not remotes.stdout.strip()
 
 
-def _api(method: str, path: str, token: str, body: dict | None = None) -> int:
-    """The HTTP status, or 0 when Forgejo cannot be reached at all (refused,
-    not resolvable yet, timed out): on a restart the token is already there
-    while Forgejo is still starting, and that must read as "not ready"."""
+def _api_json(method: str, path: str, token: str,
+              body: dict | None = None) -> tuple:
+    """(HTTP status, decoded JSON body or None). The status is 0 when Forgejo
+    cannot be reached at all (refused, not resolvable yet, timed out): on a
+    restart the token is already there while Forgejo is still starting, and
+    that must read as "not ready"."""
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(f"{FORGEJO_URL}/api/v1{path}", data=data, method=method)
     req.add_header("Authorization", f"token {token}")
@@ -97,11 +99,44 @@ def _api(method: str, path: str, token: str, body: dict | None = None) -> int:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(req, timeout=30) as resp:
-            return resp.status
+            raw = resp.read()
+            status = resp.status
     except urllib.error.HTTPError as exc:
-        return exc.code
+        return exc.code, None
     except (urllib.error.URLError, OSError):
-        return 0
+        return 0, None
+    try:
+        return status, json.loads(raw) if raw else None
+    except ValueError:
+        return status, None
+
+
+def _api(method: str, path: str, token: str, body: dict | None = None) -> int:
+    """The HTTP status alone (see _api_json)."""
+    return _api_json(method, path, token, body)[0]
+
+
+def reusable(name: str, token: str) -> tuple:
+    """(ok, reason) for pushing a chamber into an already existing
+    `retinue/<name>`.
+
+    The repository may predate this run for a harmless reason (an earlier
+    first push failed, the remote was taken back off), but it may also have
+    been made public since, or hold someone else's history. A chamber is
+    pushed there only if the repository is private, owned by the agents'
+    account and still empty; anything else is left for the user to sort out.
+    """
+    status, repo = _api_json("GET", f"/repos/{BOT_USER}/{name}", token)
+    if status != 200 or not isinstance(repo, dict):
+        return False, f"cannot inspect the existing repository (HTTP {status})"
+    owner = (repo.get("owner") or {}).get("login", "")
+    if owner != BOT_USER:
+        return False, f"the existing repository belongs to {owner or 'someone else'!r}"
+    if repo.get("private") is not True:
+        return False, "the existing repository is not private"
+    if repo.get("empty") is not True:
+        return False, "the existing repository already has content"
+    return True, ""
 
 
 def configure_git(token: str) -> None:
@@ -128,6 +163,12 @@ def attach(chamber: Path, token: str) -> bool:
     if status not in (201, 409):
         log(f"{name}: creating the repository failed (HTTP {status}).")
         return False
+    if status == 409:
+        ok, why = reusable(name, token)
+        if not ok:
+            log(f"{name}: not attached: {why}. Delete {BOT_USER}/{name} in "
+                f"Forgejo, or add a remote to the chamber by hand.")
+            return False
     url = f"{FORGEJO_URL}/{BOT_USER}/{name}.git"
     res = _git(chamber, "remote", "add", "origin", url)
     if res.returncode != 0:

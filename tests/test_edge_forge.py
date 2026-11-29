@@ -251,6 +251,42 @@ def test_failed_first_push_removes_remote():
     print("ok: a failed first push takes the remote back off")
 
 
+def test_existing_repository_reused_only_when_safe():
+    """A 409 (retinue/<name> exists) is pushed to only if that repository is
+    private, owned by `retinue` and empty."""
+    if not shutil.which("git"):
+        print("skip: no git")
+        return
+    fc = _load_forgejo_chambers()
+    fc._api = lambda *a, **k: 409
+    fc.FORGEJO_URL = "http://127.0.0.1:9"
+    good = {"owner": {"login": "retinue"}, "private": True, "empty": True}
+    cases = [
+        ((404, None), False),
+        ((200, dict(good, private=False)), False),
+        ((200, dict(good, owner={"login": "owner"})), False),
+        ((200, dict(good, empty=False)), False),
+        ((200, good), True),
+    ]
+    for answer, ok in cases:
+        fc._api_json = lambda *a, _r=answer, **k: _r
+        assert fc.reusable("c", "t")[0] is ok, answer
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "c"
+        p.mkdir()
+        _git(p, "init", "-q")
+        (p / "f.txt").write_text("x")
+        _git(p, "add", "f.txt")
+        _git(p, "commit", "-q", "-m", "c")
+        fc.LETTERBOX_DIR = Path(d) / "inbox"
+        fc._api_json = lambda *a, **k: (200, dict(good, private=False))
+        assert not fc.attach(p, "t")
+        remotes = subprocess.run(["git", "-C", str(p), "remote"],
+                                 capture_output=True, text=True).stdout
+        assert not remotes.strip(), "a refused reuse must not add the remote"
+    print("ok: an existing repository is reused only when private, ours and empty")
+
+
 def main():
     test_render()
     test_render_refuses_bad_domain()
@@ -259,6 +295,7 @@ def main():
     test_needs_remote()
     test_unreachable_forgejo_is_not_ready()
     test_failed_first_push_removes_remote()
+    test_existing_repository_reused_only_when_safe()
     print("\nAll edge and Forgejo checks passed.")
 
 
