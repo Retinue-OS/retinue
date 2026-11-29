@@ -712,8 +712,17 @@ class RetinueAttention extends HTMLElement {
     const toast = u
       ? `<div class="toast" role="status"><span class="t">Marked done${u.title ? ` · ${esc(u.title)}` : ''}</span>` +
         `<button data-act="undo">Undo</button></div>` : '';
+    // Every render replaces the list, its scroller included, so the list
+    // keeps where it was scrolled to: a row swiped done far down must leave
+    // the finger over the next row, not throw the list back to its top (and
+    // the poll, a section toggled open, the Undo toast lapsing likewise).
+    // Only rest() — the Home press — returns it to the top, on purpose.
+    const prev = root.querySelector('.list');
+    const scrollTop = prev ? prev.scrollTop : 0;
     root.innerHTML = `<style>${CSS}</style><section class="card" aria-label="${esc(this.heading)}">${head}<div class="content">${body}${foot}</div></section>` +
       toast + (this._menu && this._data && this._data.focus_enabled !== false ? this._menuHtml() : '');
+    const list = scrollTop && root.querySelector('.list');
+    if (list) list.scrollTop = scrollTop;
   }
 }
 

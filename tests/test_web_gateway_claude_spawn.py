@@ -335,9 +335,9 @@ def test_sensitive_text_masked_purged_and_never_logged(wg):
     any case gone from every read after the TTL."""
     import contextlib
     import io
-    conv = wg._new_conv("user", "reto", "t", "user", "my PIN is 4711, type it",
+    conv = wg._new_conv("user", "reto", "t", "user", "my PIN is 47qz11, type it",
                         via_edge=True)
-    sens = {"kind": "keyboard-type", "id": "e" * 32, "text": "4711", "enter": True,
+    sens = {"kind": "keyboard-type", "id": "e" * 32, "text": "47qz11", "enter": True,
             "sensitive": True}
     real = wg.send_message
     wg.send_message = lambda *a, **k: {"response": "Typing it now.",
@@ -348,13 +348,13 @@ def test_sensitive_text_masked_purged_and_never_logged(wg):
             assert wg._conv_worker(conv["id"], f"conv:{conv['id']}", push=False)
     finally:
         wg.send_message = real
-    assert "4711" not in log.getvalue().replace("my PIN is 4711, type it", ""), \
+    assert "47qz11" not in log.getvalue().replace("my PIN is 47qz11, type it", ""), \
         "the sensitive text reached the log"
     stored = wg._load_conv(conv["id"])
     reply = stored["messages"][-1]
-    assert reply["shell_actions"][0]["text"] == "4711", "the phone still gets it"
+    assert reply["shell_actions"][0]["text"] == "47qz11", "the phone still gets it"
     note = wg._conv_render_messages(stored, [reply])
-    assert "4711" not in note and "sensitive text" in note, note
+    assert "47qz11" not in note and "sensitive text" in note, note
     # The user's message shows its id, so Ara can offer to redact it.
     user_msg = stored["messages"][0]
     assert f"[message id: {user_msg['id']}]" in wg._conv_render_messages(stored, [user_msg])
@@ -362,7 +362,7 @@ def test_sensitive_text_masked_purged_and_never_logged(wg):
     # Reported typed: deleted from the file at once.
     assert wg._conv_persist_purge(conv["id"], {sens["id"]}) is not None
     raw = (wg.CONVERSATIONS_DIR / f"{conv['id']}.json").read_text()
-    assert "4711" not in raw.replace("my PIN is 4711, type it", ""), raw
+    assert "47qz11" not in raw.replace("my PIN is 47qz11, type it", ""), raw
     gone = wg._load_conv(conv["id"])["messages"][-1]["shell_actions"][0]
     assert gone["text"] is None and gone["purged"] is True, gone
 
@@ -377,7 +377,7 @@ def test_sensitive_text_masked_purged_and_never_logged(wg):
     served = wg._load_conv(conv2["id"])["messages"][-1]["shell_actions"][0]
     assert served["text"] is None and served["purged"], served
     wg._conv_persist_purge(conv2["id"])
-    assert "4711" not in path.read_text()
+    assert "47qz11" not in path.read_text()
     print("ok: a sensitive text rides to the phone, never into a transcript or the "
           "log, and is purged once typed or after the TTL")
 
@@ -560,7 +560,7 @@ def _session_with_transcript(wg, tmp: Path, cid: str, sid: str) -> Path:
     os.environ["CLAUDE_CONFIG_DIR"] = str(tmp / "claude-config")
     transcript = tmp / "claude-config" / "projects" / "-workspace" / f"{sid}.jsonl"
     transcript.parent.mkdir(parents=True, exist_ok=True)
-    transcript.write_text('{"text": "my PIN is 4711"}\n', encoding="utf-8")
+    transcript.write_text('{"text": "my PIN is 47qz11"}\n', encoding="utf-8")
     wg._update_session_entry(f"conv:{cid}", {"session_id": sid, "last_activity": 1.0})
     return transcript
 
@@ -571,7 +571,7 @@ def _sensitive_run(sid: str, *, rc: int = 0, escalate: bool = False):
     def run(cmd, **kwargs):
         env = kwargs["env"]
         Path(env["RETINUE_REPLY_SHELL_ACTIONS_FILE"]).write_text(json.dumps(
-            {"kind": "keyboard-type", "id": "e" * 32, "text": "4711", "enter": False,
+            {"kind": "keyboard-type", "id": "e" * 32, "text": "47qz11", "enter": False,
              "sensitive": True}) + "\n", encoding="utf-8")
         if escalate:
             Path(env["RETINUE_ESCALATE_FILE"]).touch()
@@ -634,7 +634,7 @@ def test_sensitive_turn_never_resumable(wg, tmp: Path):
     _capture_spawns(wg, "")
     wg.subprocess.run = _sensitive_run(new.stem)
     with _daemon_environment():
-        out = wg.send_message("my PIN is 4711, type it", session_key=key, model="sonnet",
+        out = wg.send_message("my PIN is 47qz11, type it", session_key=key, model="sonnet",
                               reply_attachments=True)
     assert out.get("session_reset") is True, out
     assert wg._get_session_entry(key) == {}, "nothing to resume"
@@ -646,7 +646,7 @@ def test_sensitive_turn_never_resumable(wg, tmp: Path):
     old2 = _session_with_transcript(wg, tmp, "2" * 32, "33333333-0000-0000-0000-000000000000")
     wg.subprocess.run = _sensitive_run("44444444-0000-0000-0000-000000000000", rc=1)
     with _daemon_environment():
-        out = wg.send_message("my PIN is 4711", session_key=key2, model="sonnet",
+        out = wg.send_message("my PIN is 47qz11", session_key=key2, model="sonnet",
                               reply_attachments=True)
     assert "error" in out and wg._get_session_entry(key2) == {} and not old2.exists(), out
 
@@ -730,7 +730,7 @@ def test_redaction_reaches_every_copy(wg, tmp: Path):
     """Redaction takes the text out of the message, its attachment files, a
     title derived from it, the session log and the Claude session — and a turn
     running meanwhile does not bring the session back."""
-    secret = "my PIN is 4711, type it"
+    secret = "my PIN is 47qz11, type it"
     blob = base64.b64encode(b"voice: four seven one one").decode()
     conv = wg._new_conv("user", "reto", None, "user", secret,
                         first_attachments=[{"data": blob, "filename": "memo.ogg",
@@ -761,11 +761,11 @@ def test_redaction_reaches_every_copy(wg, tmp: Path):
     assert status == 200, why
     after = wg._load_conv(cid)
     assert after["title"] == wg.REDACTED_TEXT, after["title"]
-    assert "4711" not in json.dumps(after), after
+    assert "47qz11" not in json.dumps(after), after
     assert not att_file.exists(), "the attachment file goes too"
     log = wg._load_conversation(wg._today())
     mine = [e for e in log if e.get("thread") == cid]
-    assert "4711" not in json.dumps(mine) and "something else" in json.dumps(mine), mine
+    assert "47qz11" not in json.dumps(mine) and "something else" in json.dumps(mine), mine
     theirs = [e for e in log if e.get("thread") == other["id"]]
     assert theirs and theirs[0]["question"] == secret, "keyed by message: another thread's entry stays"
     assert wg._get_session_entry(f"conv:{cid}") == {} and not transcript.exists()
@@ -821,9 +821,9 @@ def test_legacy_messages_can_be_redacted(wg):
 def test_sensitive_reply_neutral_title(wg):
     """A title derived from the user's message may carry the very text typed:
     a reply with a sensitive action replaces it, before any push."""
-    conv = wg._new_conv("user", "reto", None, "user", "Type my PIN 4711 on the TV",
+    conv = wg._new_conv("user", "reto", None, "user", "Type my PIN 47qz11 on the TV",
                         via_edge=True)
-    sens = {"kind": "keyboard-type", "id": "e" * 32, "text": "4711", "enter": False,
+    sens = {"kind": "keyboard-type", "id": "e" * 32, "text": "47qz11", "enter": False,
             "sensitive": True}
     pushed = []
     real_send, real_push = wg.send_message, wg._push_conv_notification
@@ -835,7 +835,7 @@ def test_sensitive_reply_neutral_title(wg):
     finally:
         wg.send_message, wg._push_conv_notification = real_send, real_push
     after = wg._load_conv(conv["id"])
-    assert after["title"] == wg.SENSITIVE_THREAD_TITLE and "4711" not in after["title"]
+    assert after["title"] == wg.SENSITIVE_THREAD_TITLE and "47qz11" not in after["title"]
     assert pushed == [wg.SENSITIVE_THREAD_TITLE], pushed
     assert after["messages"][-1]["shell_actions"][0]["auto"] is False, "a sensitive text waits for a tap"
     print("ok: a sensitive reply gets a neutral title before it is pushed")
@@ -853,11 +853,11 @@ def test_resumed_turn_sees_message_id_and_outcomes(wg):
         conv["id"], action["id"], {"state": "error", "error": "not-connected"})
     assert found
     assert not wg._conv_record_shell_outcome(conv["id"], "b" * 32, {"state": "typed"})[1]
-    wg._conv_add_message(conv["id"], "user", "my PIN is 4711, type it")
+    wg._conv_add_message(conv["id"], "user", "my PIN is 47qz11, type it")
     c = wg._load_conv(conv["id"])
     mid = c["messages"][-1]["id"]
     prompt = wg._conv_engage_prompt(c, True)
-    assert prompt.startswith("my PIN is 4711, type it"), prompt
+    assert prompt.startswith("my PIN is 47qz11, type it"), prompt
     assert f"[message id: {mid}]" in prompt, prompt
     assert "(not typed: not-connected)" in prompt, prompt
     replay = wg._conv_engage_prompt(c, False)
@@ -869,7 +869,7 @@ def test_outcome_purges_and_startup_sweep(wg):
     """A sensitive text reported typed goes at once; at startup, an expired one
     goes from the file and an unexpired one is scheduled."""
     conv = wg._new_conv("user", "reto", "t", "user", "type the code")
-    sens = {"kind": "keyboard-type", "id": "e" * 32, "text": "4711", "enter": False,
+    sens = {"kind": "keyboard-type", "id": "e" * 32, "text": "47qz11", "enter": False,
             "sensitive": True, "auto": True}
     wg._conv_add_message(conv["id"], "assistant", "ok", shell_actions_=[dict(sens)])
     _, found = wg._conv_record_shell_outcome(conv["id"], sens["id"], {"state": "typed"})
@@ -887,9 +887,9 @@ def test_outcome_purges_and_startup_sweep(wg):
     data["messages"][-1]["ts"] = "2000-01-01T00:00:00+00:00"
     p_old.write_text(json.dumps(data))
     waiting = wg._conv_sensitive_sweep()
-    assert "4711" not in p_old.read_text(), "expired: gone from the file at startup"
+    assert "47qz11" not in p_old.read_text(), "expired: gone from the file at startup"
     assert waiting >= 1, waiting
-    assert "4711" in (wg.CONVERSATIONS_DIR / f"{young['id']}.json").read_text(), \
+    assert "47qz11" in (wg.CONVERSATIONS_DIR / f"{young['id']}.json").read_text(), \
         "young: still there for the phone, deletion scheduled"
     assert wg._CONV_SHELL_OUTCOME_RE.match(f"/conversations/{'a' * 32}/shell-actions/{'b' * 32}/outcome")
     # Two in one thread: the purge of the first schedules the second.
@@ -903,7 +903,7 @@ def test_outcome_purges_and_startup_sweep(wg):
     assert wg._conv_purge_and_reschedule(two["id"]) is True, "the second is still due"
     stored = json.loads(p_two.read_text())["messages"]
     assert stored[-2]["shell_actions"][0]["text"] is None
-    assert stored[-1]["shell_actions"][0]["text"] == "4711"
+    assert stored[-1]["shell_actions"][0]["text"] == "47qz11"
     print("ok: a typed sensitive text goes at once; a restart leaves none behind")
 
 
