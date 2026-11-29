@@ -1,0 +1,20 @@
+# Shipped Traefik: the Ask-Ara MCP connector (rendered when ARA_MCP_ENABLED is
+# set). The connector has no authentication of its own; these middlewares are
+# the boundary. Give its client a user of its own, scoped to this host:
+#   GATEWAY_BASIC_AUTH_SCOPES=ara-mcp:ara.<RETINUE_DOMAIN>
+http:
+  routers:
+    ara-mcp:
+      rule: "Host(`ara.@RETINUE_DOMAIN@`)"
+      entryPoints: [websecure]
+      middlewares: [client-cert, edge-auth]
+      service: ara-mcp
+      tls:
+        certResolver: retinue
+        options: "@TLS_OPTIONS@"
+
+  services:
+    ara-mcp:
+      loadBalancer:
+        servers:
+          - url: "http://retinue:8110"

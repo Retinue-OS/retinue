@@ -1,0 +1,29 @@
+# forgejo-git: the agents' way to the shipped Forgejo (the `forge` profile).
+#
+# Forgejo signs a request in from the X-WEBAUTH-USER header, whoever sends it.
+# This proxy is what a container on `agents` reaches as http://forgejo-git:3000:
+# it passes every request on unchanged, except that the sign-in headers are
+# removed first. The agents authenticate with the `retinue` account's token,
+# as any git client would. Never drop the middleware: without it, anything on
+# `agents` could name itself Forgejo's administrator.
+http:
+  routers:
+    forgejo:
+      rule: "PathPrefix(`/`)"
+      entryPoints: [git]
+      middlewares: [forgejo-strip-sign-in]
+      service: forgejo
+
+  middlewares:
+    forgejo-strip-sign-in:
+      headers:
+        customRequestHeaders:
+          X-WEBAUTH-USER: ""
+          X-WEBAUTH-EMAIL: ""
+          X-WEBAUTH-FULLNAME: ""
+
+  services:
+    forgejo:
+      loadBalancer:
+        servers:
+          - url: "http://forgejo:3000"

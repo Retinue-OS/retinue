@@ -98,8 +98,16 @@ git config --global http.sslCAInfo "$EGRESS_CERT_DIR/egress-ca-cert.pem"
 
 if [[ -n "${GITHUB_TOKEN:-}" ]]; then
   git config --global credential.helper store
-  echo "https://x-access-token:${GITHUB_TOKEN}@github.com" > ~/.git-credentials
+  # Replace the github.com entry only: the file also holds the shipped
+  # Forgejo's credential (scripts/forgejo-chambers.py), which must survive a
+  # restart during which Forgejo is not up to hand it out again.
+  touch ~/.git-credentials
   chmod 600 ~/.git-credentials
+  { grep -v '@github\.com$' ~/.git-credentials || true
+    echo "https://x-access-token:${GITHUB_TOKEN}@github.com"
+  } > ~/.git-credentials.tmp
+  chmod 600 ~/.git-credentials.tmp
+  mv ~/.git-credentials.tmp ~/.git-credentials
   echo "[git] Credential helper configured."
 fi
 
@@ -473,6 +481,20 @@ _remote_control_reachable() {
   [[ -z "${ANTHROPIC_BASE_URL:-}" ]] && return 0
   [[ "$(_url_host "$ANTHROPIC_BASE_URL")" == "api.anthropic.com" ]]
 }
+
+# ── Forgejo remotes for chambers without one (background) ───────────
+# With the `forge` compose profile on, every chamber that is a repository of
+# its own but has no remote gets a private repository in the shipped Forgejo
+# as `origin` (scripts/forgejo-chambers.py). Chambers with a remote of their
+# own are left alone. Waits for forgejo-init's token, so it never blocks start.
+case ",${RETINUE_PROFILES:-}," in
+  *",forge,"*)
+    echo "[forgejo] Attaching chambers without a remote (background) ..."
+    python3 /workspace/scripts/forgejo-chambers.py \
+      >>/root/.retinue/forgejo-chambers.log 2>&1 &
+    disown
+    ;;
+esac
 
 # ── Refresh external data sources (background, non-blocking) ────────
 # Any chamber may declare refreshable sources in its .refresh.json.
