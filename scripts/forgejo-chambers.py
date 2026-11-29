@@ -67,6 +67,9 @@ def needs_remote(chamber: Path) -> bool:
 
 
 def _api(method: str, path: str, token: str, body: dict | None = None) -> int:
+    """The HTTP status, or 0 when Forgejo cannot be reached at all (refused,
+    not resolvable yet, timed out): on a restart the token is already there
+    while Forgejo is still starting, and that must read as "not ready"."""
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(f"{FORGEJO_URL}/api/v1{path}", data=data, method=method)
     req.add_header("Authorization", f"token {token}")
@@ -78,6 +81,8 @@ def _api(method: str, path: str, token: str, body: dict | None = None) -> int:
             return resp.status
     except urllib.error.HTTPError as exc:
         return exc.code
+    except (urllib.error.URLError, OSError):
+        return 0
 
 
 def configure_git(token: str) -> None:
@@ -109,10 +114,20 @@ def attach(chamber: Path, token: str) -> bool:
     if res.returncode != 0:
         log(f"{name}: adding the remote failed: {res.stderr.strip()}")
         return False
-    res = _git(chamber, "push", "-u", "origin", "HEAD", timeout=600)
-    if res.returncode != 0:
-        log(f"{name}: first push failed, the remote stays and later pushes retry: "
-            f"{res.stderr.strip()[-300:]}")
+    try:
+        res = _git(chamber, "push", "-u", "origin", "HEAD", timeout=600)
+        pushed = res.returncode == 0
+        detail = res.stderr.strip()[-300:]
+    except subprocess.TimeoutExpired:
+        pushed, detail = False, "timed out"
+    if not pushed:
+        # Take the remote back off: with it in place needs_remote() would skip
+        # the chamber on every later run, and the attachment would never be
+        # retried. Without it the next start attaches again (the repository
+        # already exists then, a 409, which is fine).
+        _git(chamber, "remote", "remove", "origin")
+        log(f"{name}: first push failed, remote removed again; the next start "
+            f"retries: {detail}")
         return False
     log(f"{name}: now pushes to {url}.")
     return True

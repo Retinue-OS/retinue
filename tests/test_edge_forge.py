@@ -176,12 +176,42 @@ def test_needs_remote():
     print("ok: only own repositories with a commit and no remote get Forgejo")
 
 
+def test_unreachable_forgejo_is_not_ready():
+    """A refused connection reads as "not ready" (0), not as an exception."""
+    fc = _load_forgejo_chambers()
+    fc.FORGEJO_URL = "http://127.0.0.1:9"  # discard port: nothing listens
+    assert fc._api("GET", "/user", "t") == 0
+    print("ok: an unreachable Forgejo reads as not ready")
+
+
+def test_failed_first_push_removes_remote():
+    if not shutil.which("git"):
+        print("skip: no git")
+        return
+    fc = _load_forgejo_chambers()
+    fc._api = lambda *a, **k: 201  # the repository "exists"
+    fc.FORGEJO_URL = "http://127.0.0.1:9"  # but the push cannot reach it
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "c"
+        p.mkdir()
+        _git(p, "init", "-q")
+        (p / "f.txt").write_text("x")
+        _git(p, "add", "f.txt")
+        _git(p, "commit", "-q", "-m", "c")
+        fc.LETTERBOX_DIR = Path(d) / "inbox"
+        assert not fc.attach(p, "t")
+        assert fc.needs_remote(p), "the chamber must be attached again next time"
+    print("ok: a failed first push takes the remote back off")
+
+
 def main():
     test_render()
     test_render_refuses_bad_domain()
     test_forgejo_router_strips_then_copies()
     test_compose_invariants()
     test_needs_remote()
+    test_unreachable_forgejo_is_not_ready()
+    test_failed_first_push_removes_remote()
     print("\nAll edge and Forgejo checks passed.")
 
 
