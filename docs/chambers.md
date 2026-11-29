@@ -75,9 +75,11 @@ default for new installs), the stack ships one:
   delays start; its log is `/root/.retinue/forgejo-chambers.log`.
 - The agents push as Forgejo's `retinue` account with a token
   (`/run/forgejo/token`, stored as the git credential for
-  `http://forgejo:3000`, which bypasses the egress proxy). The account is no
+  `http://forgejo-git:3000`, which bypasses the egress proxy). The account is no
   administrator, so its token can neither act as anyone else nor change
-  Forgejo's settings.
+  Forgejo's settings. `forgejo-git` is a proxy in front of Forgejo that
+  removes the header Forgejo signs its owner in from; Forgejo itself is not
+  on the agents' network.
 - Chambers with a remote of their own (GitHub, Codeberg, …) keep it and are
   never touched; so are linked chambers (`path` entries), the letterbox and
   `_generated/`.

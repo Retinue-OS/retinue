@@ -1,9 +1,10 @@
 # Shipped Traefik: Forgejo at git.<domain> (rendered with the `forge` profile).
 #
 # Forgejo signs the user in from the X-WEBAUTH-USER header
-# (ENABLE_REVERSE_PROXY_AUTHENTICATION), and trusts it only from this Traefik's
-# fixed address on the `edge` network. The header's value must come from the
-# gateway's /auth and from nowhere else:
+# (ENABLE_REVERSE_PROXY_AUTHENTICATION), whoever sends it: it is reachable on
+# the `forge` network only, from this Traefik and from forgejo-git, and both
+# remove a caller's copy. The header's value must come from the gateway's
+# /auth and from nowhere else:
 #   1. `forgejo-strip-user` removes any X-WEBAUTH-USER the client sent, before
 #      anything else runs. Never reorder or drop it: without it, anyone who
 #      passes the login for another host could name themselves the owner.
@@ -13,12 +14,15 @@
 #      a scoped credential with no header at all.
 #   3. authResponseHeaders copies that header from /auth's answer onto the
 #      request Forgejo receives.
+#   4. `forgejo-strip-credential` then removes the Authorization header: the
+#      dashboard's password has done its work at /auth and is not Forgejo's
+#      to see (it would try it as a Forgejo password on every request).
 http:
   routers:
     forgejo:
       rule: "Host(`git.@RETINUE_DOMAIN@`)"
       entryPoints: [websecure]
-      middlewares: [forgejo-strip-user, client-cert, forgejo-auth]
+      middlewares: [forgejo-strip-user, client-cert, forgejo-auth, forgejo-strip-credential]
       service: forgejo
       tls:
         certResolver: retinue
@@ -29,6 +33,12 @@ http:
       headers:
         customRequestHeaders:
           X-WEBAUTH-USER: ""
+          X-WEBAUTH-EMAIL: ""
+          X-WEBAUTH-FULLNAME: ""
+    forgejo-strip-credential:
+      headers:
+        customRequestHeaders:
+          Authorization: ""
     forgejo-auth:
       forwardAuth:
         address: "http://retinue:8080/auth"
@@ -39,6 +49,5 @@ http:
     forgejo:
       loadBalancer:
         servers:
-          # The alias exists on the `edge` network only, so the connection
-          # leaves from Traefik's fixed address there, the one Forgejo trusts.
-          - url: "http://forgejo-edge:3000"
+          # Over the `forge` network, the only one Forgejo is on.
+          - url: "http://forgejo:3000"

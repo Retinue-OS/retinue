@@ -2040,9 +2040,13 @@ AUTH_CONFIG = gateway_auth.config_from_env()
 # accepts nothing.
 EDGE_PROXY_PEERS = os.environ.get("EDGE_PROXY_PEERS", "").strip()
 
+# The last label must hold a letter: `172.30.0.2x` aside, what is left of a
+# mistyped address (`10.0.0.300`, `172.30.2`) is digits and dots, and must
+# stay an unparseable entry rather than become a name the resolver may still
+# read as an address of its own making.
 _EDGE_PEER_HOST_RE = re.compile(
-    r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
-    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
+    r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*"
+    r"(?=[0-9-]*[A-Za-z])[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
 
 def _edge_peer_entries(raw: str) -> list:

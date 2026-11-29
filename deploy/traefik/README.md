@@ -29,11 +29,11 @@ New installs run Traefik as part of the stack (`COMPOSE_PROFILES=edge,…` in
   `COMPOSE_PROFILES`; a deployment that enables profiles with `--profile`
   flags sets `RETINUE_PROFILES` to the same list in `.env`.
 - **Networks.** It reaches the dashboard and SMS over `agents`, and Forgejo
-  over `edge`, a network only Traefik and Forgejo join (so it exists only with
-  their profiles). Its address there is fixed (`RETINUE_EDGE_PROXY_IP`,
-  default 10.213.0.2, in `RETINUE_EDGE_SUBNET`, default 10.213.0.0/24), and
-  Forgejo trusts its sign-in header from that address alone. Change both
-  settings together if the subnet clashes with a network on the host.
+  over `forge`, the only network Forgejo is on (it exists only with these
+  profiles).
+- **Uploads.** The `websecure` entry point allows a request 30 minutes to
+  arrive (`readTimeout`), not Traefik's default of 60 seconds, which cuts a
+  large file sent to the letterbox or a chat over a slow connection.
 
 ### Forgejo's sign-in
 
@@ -43,10 +43,18 @@ router ([`edge/forgejo.yml`](edge/forgejo.yml)) Traefik first removes any
 dashboard. The gateway's `/auth` answers an owner credential (a client
 certificate, or a basic-auth user with no host scope) with
 `X-WEBAUTH-USER: <FORGEJO_OWNER_USER>`, and a scoped credential without it;
-Traefik copies that header onto the request (`authResponseHeaders`). Forgejo
-accepts the header only from Traefik's fixed address
-(`REVERSE_PROXY_TRUSTED_PROXIES`), so neither a browser nor another container
-(the agents' own included) can sign in as the owner.
+Traefik copies that header onto the request (`authResponseHeaders`), and then
+removes the `Authorization` header, so the dashboard's password never reaches
+Forgejo.
+
+Forgejo takes `X-WEBAUTH-USER` from whoever connects to it: no setting ties
+the header to a peer address (`REVERSE_PROXY_TRUSTED_PROXIES` only decides
+whose `X-Forwarded-For` it believes). What keeps a browser or another
+container (the agents' own included) from signing in as the owner is
+therefore the network: Forgejo is on `forge` alone, and the only other
+members are this Traefik and `forgejo-git`, the proxy the agents push through
+(`http://forgejo-git:3000`, [`../forgejo/internal.yml`](../forgejo/internal.yml)),
+which removes the header from everything it passes on.
 
 ## Hosts that already run a proxy
 
@@ -120,12 +128,12 @@ does:
 - **for Forgejo** (the `forge` profile): a router for `git.<domain>` to
   `forgejo:3000` that first strips any client-sent `X-WEBAUTH-USER`, then
   runs the sign-in with `authResponseHeaders: [X-WEBAUTH-USER]`, exactly as
-  [`edge/forgejo.yml`](edge/forgejo.yml) does; Forgejo's
-  `FORGEJO__security__REVERSE_PROXY_TRUSTED_PROXIES` set to your Traefik's
-  fixed address (override the `forgejo` service's environment, and attach
-  `forgejo` to your Traefik's network); and `FORGEJO_OWNER_USER` set. Without
-  the strip, anyone who passes the sign-in for another host can name
-  themselves the owner.
+  [`edge/forgejo.yml`](edge/forgejo.yml) does; your Traefik attached to the
+  `forge` network (not `forgejo` to a network other services are on: Forgejo
+  takes the header from whoever reaches it, so everything that can connect
+  to port 3000 must strip it); and `FORGEJO_OWNER_USER` set. Without the
+  strip, anyone who passes the sign-in for another host can name themselves
+  the owner.
 
 #### One-time wiring of the client certificate into your Traefik
 
@@ -248,6 +256,7 @@ a valid certificate. Two properties make that safe and **must** hold:
    internal Docker network. Do not expose port 8080 directly to the internet, or
    a client could inject the header and bypass the certificate check.
 3. **Forgejo's `X-WEBAUTH-USER` comes from `/auth` only.** The `git.` router
-   strips the client's copy before anything else, and Forgejo trusts the
-   header from the shipped Traefik's fixed address alone. Keep both: either
-   one missing lets a request name the owner.
+   strips the client's copy before anything else, and Forgejo is reachable
+   on the `forge` network only, from that router and from `forgejo-git`,
+   which strips it too. Keep both: either one missing lets a request name
+   the owner.

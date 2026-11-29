@@ -98,8 +98,16 @@ git config --global http.sslCAInfo "$EGRESS_CERT_DIR/egress-ca-cert.pem"
 
 if [[ -n "${GITHUB_TOKEN:-}" ]]; then
   git config --global credential.helper store
-  echo "https://x-access-token:${GITHUB_TOKEN}@github.com" > ~/.git-credentials
+  # Replace the github.com entry only: the file also holds the shipped
+  # Forgejo's credential (scripts/forgejo-chambers.py), which must survive a
+  # restart during which Forgejo is not up to hand it out again.
+  touch ~/.git-credentials
   chmod 600 ~/.git-credentials
+  { grep -v '@github\.com$' ~/.git-credentials || true
+    echo "https://x-access-token:${GITHUB_TOKEN}@github.com"
+  } > ~/.git-credentials.tmp
+  chmod 600 ~/.git-credentials.tmp
+  mv ~/.git-credentials.tmp ~/.git-credentials
   echo "[git] Credential helper configured."
 fi
 

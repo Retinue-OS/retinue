@@ -6,7 +6,8 @@
   * the Forgejo router strips a client's X-WEBAUTH-USER before the sign-in
     and copies only /auth's answer;
   * docker-compose.yml keeps the invariants the sign-in relies on: Traefik
-    has no Docker socket, Forgejo trusts exactly Traefik's fixed address;
+    has no Docker socket, and Forgejo is reachable only through the two
+    proxies that strip the sign-in header;
   * scripts/forgejo-chambers.py picks only chambers that are repositories of
     their own with a commit and no remote.
 
@@ -100,9 +101,14 @@ def test_forgejo_router_strips_then_copies():
     router = doc["routers"]["forgejo"]
     assert router["middlewares"][0] == "forgejo-strip-user", router
     strip = doc["middlewares"]["forgejo-strip-user"]["headers"]["customRequestHeaders"]
-    assert strip == {"X-WEBAUTH-USER": ""}, strip
+    assert strip["X-WEBAUTH-USER"] == "" and set(strip.values()) == {""}, strip
     auth = doc["middlewares"]["forgejo-auth"]["forwardAuth"]
     assert auth["authResponseHeaders"] == ["X-WEBAUTH-USER"], auth
+    # The dashboard's password stops at /auth: removed after the sign-in.
+    assert router["middlewares"].index("forgejo-strip-credential") \
+        > router["middlewares"].index("forgejo-auth"), router
+    cred = doc["middlewares"]["forgejo-strip-credential"]["headers"]["customRequestHeaders"]
+    assert cred == {"Authorization": ""}, cred
     # Every other router has no reason to receive the header.
     for name in ("routers.yml", "ara.yml", "sms.yml"):
         assert "authResponseHeaders" not in (EDGE / name).read_text(), name
@@ -116,31 +122,46 @@ def test_compose_invariants():
     traefik = svc["traefik"]
     assert traefik["profiles"] == ["edge"]
     assert not any("docker.sock" in v for v in traefik.get("volumes", [])), traefik["volumes"]
-    ip = traefik["networks"]["edge"]["ipv4_address"]
     env = svc["forgejo"]["environment"]
-    trusted = [e for e in env if e.startswith("FORGEJO__security__REVERSE_PROXY_TRUSTED_PROXIES=")]
-    assert trusted == [f"FORGEJO__security__REVERSE_PROXY_TRUSTED_PROXIES={ip}/32"], trusted
     assert "FORGEJO__service__ENABLE_REVERSE_PROXY_AUTO_REGISTRATION=false" in env
     assert "FORGEJO__service__DISABLE_REGISTRATION=true" in env
     assert svc["forgejo"]["profiles"] == ["forge"] == svc["forgejo-init"]["profiles"]
     retinue_env = svc["retinue"]["environment"]
     no_proxy = next(e for e in retinue_env if e.startswith("NO_PROXY="))
-    assert ",forgejo," in no_proxy, no_proxy
+    assert ",forgejo-git," in no_proxy, no_proxy
     assert "forgejo-token:/run/forgejo:ro" in svc["retinue"]["volumes"]
-    # The edge network joins only the two profiled services, so Compose does
-    # not create it (and cannot clash on its subnet) with the profiles off.
-    on_edge = sorted(name for name, conf in svc.items()
-                     if "edge" in (conf.get("networks") or {}))
-    assert on_edge == ["forgejo", "traefik"], on_edge
-    assert svc["forgejo"]["networks"]["edge"]["aliases"] == ["forgejo-edge"]
+    # Forgejo takes X-WEBAUTH-USER from whoever connects, so it must be on the
+    # `forge` network alone, and that network must hold nothing but the two
+    # proxies that strip the header. With the profiles off no service joins
+    # it, and Compose does not create it.
+    assert list(svc["forgejo"]["networks"]) == ["forge"], svc["forgejo"]["networks"]
+    assert "ports" not in svc["forgejo"], svc["forgejo"]["ports"]
+    on_forge = sorted(name for name, conf in svc.items()
+                      if "forge" in (conf.get("networks") or []))
+    assert on_forge == ["forgejo", "forgejo-git", "traefik"], on_forge
     route = yaml.safe_load((EDGE / "forgejo.yml").read_text())
     url = route["http"]["services"]["forgejo"]["loadBalancer"]["servers"][0]["url"]
-    assert url == "http://forgejo-edge:3000", url
+    assert url == "http://forgejo:3000", url
+    # forgejo-git: every request it passes on has lost the sign-in header.
+    hop = svc["forgejo-git"]
+    assert hop["profiles"] == ["forge"] and "ports" not in hop, hop
+    assert not any("docker.sock" in v for v in hop["volumes"]), hop["volumes"]
+    assert "./deploy/forgejo/internal.yml:/etc/traefik/internal.yml:ro" in hop["volumes"]
+    internal = yaml.safe_load(
+        (REPO_ROOT / "deploy" / "forgejo" / "internal.yml").read_text())["http"]
+    assert list(internal["routers"]) == ["forgejo"], internal["routers"]
+    hop_router = internal["routers"]["forgejo"]
+    assert hop_router["middlewares"] == ["forgejo-strip-sign-in"], hop_router
+    assert f"--entrypoints.{hop_router['entryPoints'][0]}.address=:3000" in hop["command"]
+    hop_strip = internal["middlewares"]["forgejo-strip-sign-in"]["headers"]["customRequestHeaders"]
+    assert hop_strip["X-WEBAUTH-USER"] == "" and set(hop_strip.values()) == {""}, hop_strip
+    fc = _load_forgejo_chambers()
+    assert fc.FORGEJO_URL == "http://forgejo-git:3000", fc.FORGEJO_URL
     # forgejo-init and the gateway agree on the owner when it is unset.
     owner = "FORGEJO_OWNER_USER=${FORGEJO_OWNER_USER:-owner}"
     assert owner in retinue_env, [e for e in retinue_env if "OWNER" in e]
     assert owner in svc["forgejo-init"]["environment"]
-    print("ok: compose keeps Traefik socket-free and Forgejo's trust to Traefik's address")
+    print("ok: compose keeps Traefik socket-free and Forgejo behind the stripping proxies")
 
 
 def _load_forgejo_chambers():

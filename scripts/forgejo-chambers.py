@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-FORGEJO_URL = os.environ.get("FORGEJO_URL", "http://forgejo:3000").rstrip("/")
+FORGEJO_URL = os.environ.get("FORGEJO_URL", "http://forgejo-git:3000").rstrip("/")
 TOKEN_FILE = Path(os.environ.get("FORGEJO_TOKEN_FILE", "/run/forgejo/token"))
 CHAMBERS_DIR = Path(os.environ.get("CHAMBERS_DIR", "/workspace/chambers"))
 LETTERBOX_DIR = Path(os.environ.get("LETTERBOX_DIR", "/workspace/chambers/inbox"))

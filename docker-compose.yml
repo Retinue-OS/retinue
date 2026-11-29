@@ -84,7 +84,8 @@ services:
       - messenger-email:/workspace/chambers/_generated/messenger/email
       # The shipped Forgejo's token for the `retinue` account, written by
       # forgejo-init (the `forge` profile; empty without it). Read-only here:
-      # scripts/forgejo-chambers.py stores it as the git credential for Forgejo.
+      # scripts/forgejo-chambers.py stores it as the git credential for Forgejo
+      # (which this container reaches as http://forgejo-git:3000).
       - forgejo-token:/run/forgejo:ro
       # RW mount of the project tree itself. Agents can branch/commit/push
       # infra changes (Tier 3 in CLAUDE.md) straight from this live checkout
@@ -320,7 +321,7 @@ services:
       # by scripts/gen-egress-ca.sh and trusted by clients.
       - HTTP_PROXY=http://egress-audit:8080
       - HTTPS_PROXY=http://egress-audit:8080
-      - NO_PROXY=localhost,127.0.0.1,retinue,litellm,signal-gateway,whatsapp-gateway,telegram-gateway,sms-gateway,mail-gateway,stt,qlever-life,updater,egress-audit,egress-log-viewer,egress-anomaly-agent,forgejo,host.docker.internal,${SPARQL_NO_PROXY:-}
+      - NO_PROXY=localhost,127.0.0.1,retinue,litellm,signal-gateway,whatsapp-gateway,telegram-gateway,sms-gateway,mail-gateway,stt,qlever-life,updater,egress-audit,egress-log-viewer,egress-anomaly-agent,forgejo-git,host.docker.internal,${SPARQL_NO_PROXY:-}
       - NODE_EXTRA_CA_CERTS=/etc/egress-audit/certs/egress-ca-cert.pem
       - SSL_CERT_FILE=/etc/egress-audit/certs/egress-ca-cert.pem
       - REQUESTS_CA_BUNDLE=/etc/egress-audit/certs/egress-ca-cert.pem
@@ -1646,10 +1647,8 @@ services:
   # it also works behind a proxy that passes TLS through. Port 80 only
   # redirects to HTTPS.
   #
-  # It reaches the dashboard and SMS over `agents`, and Forgejo over `edge`, a
-  # network only it and Forgejo join (so it exists only with these profiles).
-  # Its address on `edge` is fixed (RETINUE_EDGE_PROXY_IP): Forgejo trusts the
-  # X-WEBAUTH-USER header from that address alone.
+  # It reaches the dashboard and SMS over `agents`, and Forgejo over `forge`,
+  # the only network Forgejo is on (see the forgejo service).
   traefik:
     image: traefik:v3.8
     profiles: ["edge"]
@@ -1659,6 +1658,10 @@ services:
       - --entrypoints.web.http.redirections.entrypoint.to=websecure
       - --entrypoints.web.http.redirections.entrypoint.scheme=https
       - --entrypoints.websecure.address=:443
+      # Traefik v3 gives a whole request, body included, 60 seconds to arrive.
+      # A scan or video sent to the letterbox or a chat from a phone, or a
+      # push to git., takes longer.
+      - --entrypoints.websecure.transport.respondingTimeouts.readTimeout=1800s
       - --providers.file.directory=/etc/traefik/dynamic
       - --providers.file.watch=true
       - --certificatesresolvers.retinue.acme.tlschallenge=true
@@ -1687,9 +1690,8 @@ services:
       retries: 3
     restart: unless-stopped
     networks:
-      agents: {}
-      edge:
-        ipv4_address: ${RETINUE_EDGE_PROXY_IP:-10.213.0.2}
+      - agents
+      - forge
 
   # ── Forgejo: the chambers' own Git host (the `forge` profile) ─────────────
   # Every chamber without a remote gets a private repository here
@@ -1701,11 +1703,16 @@ services:
   #
   # Sign-in is the dashboard's: Traefik's forgejo router (deploy/traefik/edge/
   # forgejo.yml) strips any client-sent X-WEBAUTH-USER, runs /auth, and passes
-  # on the owner's name from /auth's answer. Forgejo trusts that header from
-  # the shipped Traefik's fixed address only (REVERSE_PROXY_TRUSTED_PROXIES), so
-  # nothing else on the networks — the agents' own container included — can
-  # sign in as the owner. The agents push as the `retinue` account with a token
-  # (forgejo-init), over `agents`, without the header.
+  # on the owner's name from /auth's answer.
+  #
+  # Forgejo takes that header from WHOEVER connects to it: nothing in Forgejo
+  # ties it to a peer address (REVERSE_PROXY_TRUSTED_PROXIES only decides whose
+  # X-Forwarded-For it believes). So Forgejo is on the `forge` network alone,
+  # and that network has exactly two other members, both of which remove the
+  # header from what they pass on: the shipped Traefik (edge/forgejo.yml) and
+  # forgejo-git below, the agents' way in. Never attach Forgejo to `agents` or
+  # give another service the `forge` network: whatever reaches port 3000
+  # directly can name itself the owner, Forgejo's administrator.
   forgejo:
     # The long-term-support line.
     image: codeberg.org/forgejo/forgejo:15
@@ -1721,7 +1728,10 @@ services:
       - FORGEJO__server__START_SSH_SERVER=false
       - FORGEJO__security__INSTALL_LOCK=true
       - FORGEJO__security__REVERSE_PROXY_AUTHENTICATION_USER=X-WEBAUTH-USER
-      - FORGEJO__security__REVERSE_PROXY_TRUSTED_PROXIES=${RETINUE_EDGE_PROXY_IP:-10.213.0.2}/32
+      # Whose X-Forwarded-For names the client (for Forgejo's logs; this is
+      # not what guards the sign-in header, see above). Only the two proxies
+      # on `forge` connect, and both replace a client's X-Forwarded-For.
+      - FORGEJO__security__REVERSE_PROXY_TRUSTED_PROXIES=*
       - FORGEJO__security__REVERSE_PROXY_LIMIT=1
       - FORGEJO__service__ENABLE_REVERSE_PROXY_AUTHENTICATION=true
       - FORGEJO__service__ENABLE_REVERSE_PROXY_AUTO_REGISTRATION=false
@@ -1741,14 +1751,36 @@ services:
       start_period: 30s
     restart: unless-stopped
     networks:
-      # The retinue container pushes over `agents` (as `forgejo`).
-      agents: {}
-      # Traefik connects over `edge`, by this alias, which exists on `edge`
-      # only: the connection then comes from Traefik's fixed address, the one
-      # Forgejo trusts.
-      edge:
-        aliases:
-          - forgejo-edge
+      # This network only; see the comment above the service.
+      - forge
+
+  # The agents' way to Forgejo: http://forgejo-git:3000 on `agents`. A Traefik
+  # with one route (deploy/forgejo/internal.yml) that passes everything on to
+  # Forgejo after removing the sign-in headers, so a container on `agents` —
+  # the agents' own included — can push with the `retinue` token but cannot
+  # name itself the owner. No ports published, no Docker socket.
+  forgejo-git:
+    image: traefik:v3.8
+    profiles: ["forge"]
+    command:
+      - --entrypoints.git.address=:3000
+      # No limit on how long a request may take to arrive: a first push of a
+      # large chamber runs for minutes.
+      - --entrypoints.git.transport.respondingTimeouts.readTimeout=0
+      - --providers.file.filename=/etc/traefik/internal.yml
+      - --ping=true
+      - --log.level=INFO
+    volumes:
+      - ./deploy/forgejo/internal.yml:/etc/traefik/internal.yml:ro
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    networks:
+      - agents
+      - forge
 
   # One-shot: creates Forgejo's owner (FORGEJO_OWNER_USER, administrator) and
   # the agents' `retinue` account, and issues that account's token into the
@@ -1816,13 +1848,9 @@ volumes:
 networks:
   agents:
     driver: bridge
-  # Between the shipped Traefik and Forgejo only, both behind profiles, so
-  # Compose creates it only when they run. A fixed subnet so Traefik's address
-  # can be fixed too (RETINUE_EDGE_PROXY_IP): Forgejo trusts its sign-in header
-  # from that one address. Change both in .env if the subnet clashes with a
-  # network on the host.
-  edge:
+  # Forgejo's network. Its only other members are the two proxies that remove
+  # the sign-in header before passing a request on: the shipped Traefik and
+  # forgejo-git (see the forgejo service). All three are behind profiles, so
+  # Compose creates it only when they run.
+  forge:
     driver: bridge
-    ipam:
-      config:
-        - subnet: ${RETINUE_EDGE_SUBNET:-10.213.0.0/24}

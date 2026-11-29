@@ -199,6 +199,9 @@ def test_peer_host_names(wg):
     assert wg._parse_edge_peer_hosts("traefik, 10.0.0.1, bad_name!, Edge.local") \
         == ["traefik", "edge.local"]
     assert wg._parse_edge_peers("traefik, 10.0.0.1") == [ipaddress.ip_network("10.0.0.1/32")]
+    # A mistyped address is no host name: it stays an unusable entry.
+    assert wg._parse_edge_peer_hosts("10.0.0.300, 172.30.2, 10.0.0.1/33, 1.2.3.4.") == []
+    assert wg._parse_edge_peer_hosts("proxy-1, 9gag.example") == ["proxy-1", "9gag.example"]
     saved = (wg._EDGE_PEER_NETS, wg._EDGE_PEER_HOSTS, wg._edge_peer_host_addrs)
     table = {"traefik": {"172.19.0.4"}, "evil": {"127.0.0.1", "172.19.0.9"}}
     try:
