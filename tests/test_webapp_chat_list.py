@@ -126,6 +126,12 @@ globalThis.history = {
   get state() { return this.stack[this.stack.length - 1]; },
   pushState(st) { this.stack.push(st); },
   back() { if (this.stack.length > 1) { this.stack.pop(); fireWin('popstate'); } },
+  // One traversal of n entries: one popstate, as a browser fires it.
+  go(n) {
+    if (n >= 0 || this.stack.length + n < 1) return;
+    this.stack.length += n;
+    fireWin('popstate');
+  },
 };
 let wide = false;
 globalThis.matchMedia = () => ({ matches: wide, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });

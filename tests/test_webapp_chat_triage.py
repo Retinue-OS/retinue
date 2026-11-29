@@ -616,6 +616,48 @@ await ok('Close and back return to the tabs, ending a selection with the view', 
   assert.equal(el._triage, false);
 });
 
+await ok('Close with a selection, on a browser-like history: the view stays closed', async () => {
+  // A browser traverses after the call returns; the mock's synchronous back
+  // would hide a Close that queued one back and read the state at once.
+  const { back, go } = history;
+  const rep = history.replaceState;
+  history.replaceState = function (st) { this.stack[this.stack.length - 1] = st; };
+  history.back = function () { return this.go(-1); };
+  history.go = function (n) { queueMicrotask(() => go.call(this, n)); };
+  try {
+    // Opened from the list: back past both entries, to the list's.
+    history.stack = [null];
+    const el = await mount(payload(LIST));
+    await openTriage(el, DONE);
+    el._enterSelect('u1');
+    assert.equal(history.stack.length, 3);
+    el._closeTriage();
+    await settle();
+    assert.equal(el._triage, false, 'not reopened');
+    assert.equal(el._selecting, false);
+    assert.equal(history.stack.length, 1, JSON.stringify(history.stack));
+    // Opened cold on #triage: back to the view's entry, which becomes the list's.
+    history.stack = [null];
+    location.hash = '#triage';
+    keepHistory = true;
+    const cold = await mount(payload(LIST));
+    takeTri('GET', 'the last sorting').answer(JSON.parse(JSON.stringify(DONE)));
+    await settle(); await settle();
+    location.hash = '';
+    assert.equal(cold._triage, true, 'restored from #triage');
+    cold._enterSelect('u1');
+    cold._closeTriage();
+    await settle();
+    assert.equal(cold._triage, false, 'not reopened');
+    assert.equal(history.stack.length, 1, JSON.stringify(history.stack));
+    assert.ok(!(history.state && history.state.chatsTriage), JSON.stringify(history.state));
+  } finally {
+    Object.assign(history, { back, go, replaceState: rep });
+    location.hash = '';
+    keepHistory = false;
+  }
+});
+
 console.log(`${passed} checks passed`);
 """
 

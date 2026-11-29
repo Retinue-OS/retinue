@@ -646,6 +646,13 @@ class RetinueChats extends RetinueCard {
     // The back gesture leaves selection mode and the triage view (each is a
     // history entry).
     this._onPop = () => {
+      if (this._triDropHash) {
+        // The landing of a Close that ended a selection in a view opened
+        // cold (_closeTriage): the view's entry becomes the list's.
+        this._triDropHash = false;
+        try { this._dropTriageHash(); } catch (_e) { /* none */ }
+        return;
+      }
       if (this._selecting) this._exitSelect(false);
       else if (this._triage && !(history.state && history.state.chatsTriage)) this._closeTriage(false);
       // The forward gesture back onto the view.
@@ -1205,8 +1212,12 @@ class RetinueChats extends RetinueCard {
   // gesture already did).
   _closeTriage(back = true) {
     if (!this._triage) return;
-    // A selection is the view's: it ends with it, its history entry first.
-    if (this._selecting) this._exitSelect(back, false);
+    // A selection is the view's: it ends with it. Its history entry (above
+    // the view's) is taken off in the same traversal as the view's own — a
+    // back queued for it alone would land on the view's entry once the view
+    // is closed, and the popstate handler would open it again.
+    const above = this._selecting && !!(history.state && history.state.chatsSelect) ? 1 : 0;
+    if (this._selecting) this._exitSelect(false, false);
     this._triage = false;
     this._triArmed = '';
     if (this._triTimer) clearTimeout(this._triTimer);
@@ -1214,16 +1225,29 @@ class RetinueChats extends RetinueCard {
     try {
       const st = history.state || {};
       if (back && st.chatsTriage && st.triageEntry) {
+        history.go(-(1 + above));
+      } else if (back && st.chatsTriage && above) {
+        // Opened cold, with a selection above: back to the view's entry,
+        // which loses its #triage on landing (_onPop) rather than reopening.
+        this._triDropHash = true;
         history.back();
       } else if (back && st.chatsTriage) {
         // Opened cold on #triage (a link, a bookmark): no list entry below
         // to go back to — the URL loses its #triage in place.
-        const { chatsTriage: _t, ...rest } = st;
-        history.replaceState(rest, '', `${location.pathname || ''}${location.search || ''}`);
+        this._dropTriageHash();
+      } else if (back && above) {
+        history.back();
       }
     } catch (_e) { /* none */ }
     this._swipe.reset();
     this._rerender();
+  }
+
+  // The current entry stops being the triage view's: no chatsTriage, and the
+  // URL without its #triage.
+  _dropTriageHash() {
+    const { chatsTriage: _t, chatsSelect: _s, ...rest } = history.state || {};
+    history.replaceState(rest, '', `${location.pathname || ''}${location.search || ''}`);
   }
 
   // The press: sort what is new (`again`: everything unread). A run already
