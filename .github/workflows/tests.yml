@@ -32,9 +32,10 @@ jobs:
           python-version: "3.12"
 
       # rdflib is no module-scope import: tests/test_doc_sparql.py uses it,
-      # when present, to parse every documented SPARQL example.
+      # when present, to parse every documented SPARQL example. PyYAML is
+      # what tests/test_edge_forge.py reads the compose and route files with.
       - name: Install test dependencies
-        run: pip install markdown-it-py requests pywebpush rdflib
+        run: pip install markdown-it-py requests pywebpush rdflib pyyaml
 
       - name: Run test suite
         run: |

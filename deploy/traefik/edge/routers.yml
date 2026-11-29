@@ -1,0 +1,48 @@
+# Shipped Traefik: the dashboard and the letterbox host. A template:
+# render.sh substitutes @RETINUE_DOMAIN@ and @TLS_OPTIONS@ at start.
+#
+# Edge auth accepts a TLS client certificate OR basic auth. `client-cert`
+# (passTLSClientCert) forwards the certificate Traefik verified against the
+# client CA; `edge-auth` (forwardAuth) calls the gateway's /auth, which
+# authorizes on a valid certificate or falls back to a basic-auth prompt. The
+# two run in this order so the certificate header exists when /auth decides.
+# Do NOT add authRequestHeaders to edge-auth: it is a whitelist, and /auth
+# needs X-Forwarded-Host to apply GATEWAY_BASIC_AUTH_SCOPES.
+http:
+  routers:
+    dashboard:
+      rule: "Host(`@RETINUE_DOMAIN@`)"
+      entryPoints: [websecure]
+      middlewares: [client-cert, edge-auth]
+      service: dashboard
+      tls:
+        certResolver: retinue
+        options: "@TLS_OPTIONS@"
+    # The letterbox's WebDAV share on a host of its own, so a sync app or
+    # scanner can get a credential scoped to it (GATEWAY_BASIC_AUTH_SCOPES)
+    # that opens the share and nothing else.
+    letterbox:
+      rule: "Host(`inbox.@RETINUE_DOMAIN@`) && PathPrefix(`/inbox`)"
+      entryPoints: [websecure]
+      middlewares: [client-cert, edge-auth]
+      service: dashboard
+      tls:
+        certResolver: retinue
+        options: "@TLS_OPTIONS@"
+
+  middlewares:
+    client-cert:
+      passTLSClientCert:
+        pem: true
+        info:
+          subject:
+            commonName: true
+    edge-auth:
+      forwardAuth:
+        address: "http://retinue:8080/auth"
+
+  services:
+    dashboard:
+      loadBalancer:
+        servers:
+          - url: "http://retinue:8080"
