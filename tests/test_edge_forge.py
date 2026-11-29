@@ -178,7 +178,16 @@ def test_needs_remote():
                 _git(p, "remote", "add", "origin", "https://example.org/x.git")
             return p
 
-        assert fc.needs_remote(repo("plain"))
+        assert fc.needs_remote(repo("plain"), set())
+        # A chambers.json `path` entry, kept as a directory by the entrypoint.
+        manifest = root / "chambers.json"
+        manifest.write_text('{"chambers": [{"name": "linked", "path": "examples/x"},'
+                            ' {"name": "plain", "url": "https://example.org/p.git"}]}')
+        linked = fc.linked_chambers(manifest)
+        assert linked == {"linked"}, linked
+        assert not fc.needs_remote(repo("linked"), linked)
+        assert fc.needs_remote(root / "plain", linked)
+        assert fc.linked_chambers(root / "missing.json") == set()
         assert not fc.needs_remote(repo("empty", commit=False))
         assert not fc.needs_remote(repo("github", remote=True))
         assert not fc.needs_remote(repo("inbox"))

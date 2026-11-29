@@ -10,8 +10,8 @@ the existing commit-and-push sites (refresh.py, contacts.py, the dashboard's
 project edits, the letterbox) push there like to any other remote.
 
 A chamber that already has a remote (GitHub, Codeberg, …) is left alone, as
-are linked chambers (a `path` entry in chambers.json), the letterbox and the
-generated stores under `_generated/`.
+are linked chambers (a `path` entry in chambers.json, symlinked or not), the
+letterbox and the generated stores under `_generated/`.
 
 It also configures git for Forgejo: the token as a stored credential for the
 Forgejo URL, and no egress proxy for it (the global http.proxy routes every
@@ -35,6 +35,7 @@ FORGEJO_URL = os.environ.get("FORGEJO_URL", "http://forgejo:3000").rstrip("/")
 TOKEN_FILE = Path(os.environ.get("FORGEJO_TOKEN_FILE", "/run/forgejo/token"))
 CHAMBERS_DIR = Path(os.environ.get("CHAMBERS_DIR", "/workspace/chambers"))
 LETTERBOX_DIR = Path(os.environ.get("LETTERBOX_DIR", "/workspace/chambers/inbox"))
+CHAMBERS_MANIFEST = Path(os.environ.get("CHAMBERS_MANIFEST", "/workspace/chambers.json"))
 BOT_USER = "retinue"
 
 
@@ -47,10 +48,28 @@ def _git(repo: Path, *args: str, timeout: int = 60) -> subprocess.CompletedProce
                           capture_output=True, text=True, timeout=timeout)
 
 
-def needs_remote(chamber: Path) -> bool:
+def linked_chambers(manifest: Path | None = None) -> set:
+    """Names of the chambers chambers.json declares with a `path`.
+
+    The entrypoint links those, but keeps a directory already present at the
+    chamber's place as it is, so a linked chamber is not always a symlink:
+    the manifest is what says it belongs to someone else's checkout. An
+    unreadable manifest yields an empty set; the symlink check still applies.
+    """
+    try:
+        data = json.loads((manifest or CHAMBERS_MANIFEST).read_text(encoding="utf-8"))
+        return {c["name"] for c in data.get("chambers", [])
+                if isinstance(c, dict) and c.get("name") and c.get("path")}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return set()
+
+
+def needs_remote(chamber: Path, linked: set | None = None) -> bool:
     """True for a chamber this script should give a Forgejo repository."""
     name = chamber.name
     if name.startswith(("_", ".")) or chamber.is_symlink() or not chamber.is_dir():
+        return False
+    if name in (linked if linked is not None else linked_chambers()):
         return False
     try:
         if chamber.resolve() == LETTERBOX_DIR.resolve():
@@ -157,8 +176,9 @@ def main() -> int:
         return 1
     configure_git(token)
     ok = True
+    linked = linked_chambers()
     for chamber in sorted(CHAMBERS_DIR.iterdir()) if CHAMBERS_DIR.is_dir() else []:
-        if needs_remote(chamber):
+        if needs_remote(chamber, linked):
             ok = attach(chamber, token) and ok
     return 0 if ok else 1
 
