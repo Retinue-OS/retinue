@@ -194,6 +194,34 @@ def test_configured_peers_are_the_whole_rule(wg):
     print("PASS test_configured_peers_are_the_whole_rule")
 
 
+def test_peer_host_names(wg):
+    """A host name in EDGE_PROXY_PEERS (the shipped Traefik: `traefik`)."""
+    assert wg._parse_edge_peer_hosts("traefik, 10.0.0.1, bad_name!, Edge.local") \
+        == ["traefik", "edge.local"]
+    assert wg._parse_edge_peers("traefik, 10.0.0.1") == [ipaddress.ip_network("10.0.0.1/32")]
+    saved = (wg._EDGE_PEER_NETS, wg._EDGE_PEER_HOSTS, wg._edge_peer_host_addrs)
+    table = {"traefik": {"172.19.0.4"}, "evil": {"127.0.0.1", "172.19.0.9"}}
+    try:
+        wg._EDGE_PEER_NETS = []
+        wg._edge_peer_host_addrs = lambda h: frozenset(
+            ipaddress.ip_address(a) for a in table.get(h, ()))
+        wg._EDGE_PEER_HOSTS = ["traefik"]
+        assert wg._classify_request_origin("172.19.0.4", "172.19.0.9") == (True, "")
+        ok, why = wg._classify_request_origin("172.19.0.5", "172.19.0.9")
+        assert ok is False and "EDGE_PROXY_PEERS" in why, why
+        # A name mapped (say, through /etc/hosts) to loopback or to this
+        # container's own address never lets an in-container caller pass.
+        wg._EDGE_PEER_HOSTS = ["evil"]
+        assert wg._classify_request_origin("127.0.0.1", "127.0.0.1")[0] is False
+        assert wg._classify_request_origin("172.19.0.9", "172.19.0.9")[0] is False
+        # A name that resolves to nothing accepts nothing.
+        wg._EDGE_PEER_HOSTS = ["nowhere"]
+        assert wg._classify_request_origin("172.19.0.4", "172.19.0.9")[0] is False
+    finally:
+        wg._EDGE_PEER_NETS, wg._EDGE_PEER_HOSTS, wg._edge_peer_host_addrs = saved
+    print("PASS test_peer_host_names")
+
+
 def test_a_mistyped_peer_list_fails_closed(wg):
     """A peer list that parses to nothing is a typo, not a decision.
 
@@ -205,7 +233,7 @@ def test_a_mistyped_peer_list_fails_closed(wg):
     saved_nets, saved_bad = wg._EDGE_PEER_NETS, wg._EDGE_PEERS_INVALID
     saved_raw = wg.EDGE_PROXY_PEERS
     try:
-        wg.EDGE_PROXY_PEERS = "not-an-address, also-bad"
+        wg.EDGE_PROXY_PEERS = "not-an-address!, also_bad"
         wg._EDGE_PEER_NETS = wg._parse_edge_peers(wg.EDGE_PROXY_PEERS)
         assert wg._EDGE_PEER_NETS == [], wg._EDGE_PEER_NETS
         wg._EDGE_PEERS_INVALID = True
@@ -394,6 +422,7 @@ def main():
         test_peer_classification(wg)
         test_configured_peers_are_the_whole_rule(wg)
         test_a_mistyped_peer_list_fails_closed(wg)
+        test_peer_host_names(wg)
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), wg.Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()

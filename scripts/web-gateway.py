@@ -512,6 +512,7 @@ import math
 import mimetypes
 import os
 import re
+import socket
 import shlex
 import shutil
 import signal
@@ -2029,30 +2030,79 @@ AUTH_CONFIG = gateway_auth.config_from_env()
 # reverse proxy connects from. When set it is the whole rule — which is also
 # how a deployment whose proxy legitimately arrives on loopback (host
 # networking) states that, accepting that the distinction is then unavailable.
+#
+# An entry may also be a host name — `traefik`, for the shipped Traefik,
+# whose address on `agents` is not fixed. It is resolved when a request is
+# classified (cached briefly), and an address it resolves to counts only if it
+# is neither loopback nor this socket's own address: a name is the one entry
+# whose meaning lives in this container (/etc/hosts), and those two are the
+# addresses an in-container caller arrives from. A name that does not resolve
+# accepts nothing.
 EDGE_PROXY_PEERS = os.environ.get("EDGE_PROXY_PEERS", "").strip()
+
+_EDGE_PEER_HOST_RE = re.compile(
+    r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
+
+
+def _edge_peer_entries(raw: str) -> list:
+    return [p.strip() for p in (raw or "").replace(" ", ",").split(",") if p.strip()]
 
 
 def _parse_edge_peers(raw: str) -> list:
     nets = []
-    for part in (raw or "").replace(" ", ",").split(","):
-        part = part.strip()
-        if not part:
-            continue
+    for part in _edge_peer_entries(raw):
         try:
             nets.append(ipaddress.ip_network(part, strict=False))
         except ValueError:
-            print(f"[web-gateway] EDGE_PROXY_PEERS: ignoring unparseable "
-                  f"entry {part!r}", flush=True)
+            if not _EDGE_PEER_HOST_RE.match(part):
+                print(f"[web-gateway] EDGE_PROXY_PEERS: ignoring unparseable "
+                      f"entry {part!r}", flush=True)
     return nets
 
 
+def _parse_edge_peer_hosts(raw: str) -> list:
+    hosts = []
+    for part in _edge_peer_entries(raw):
+        try:
+            ipaddress.ip_network(part, strict=False)
+        except ValueError:
+            if _EDGE_PEER_HOST_RE.match(part):
+                hosts.append(part.lower())
+    return hosts
+
+
 _EDGE_PEER_NETS = _parse_edge_peers(EDGE_PROXY_PEERS)
+_EDGE_PEER_HOSTS = _parse_edge_peer_hosts(EDGE_PROXY_PEERS)
 # Set but yielding nothing usable is a typo, not a decision to go back to the
 # heuristic. Both cases produce an empty list, so without this flag a
 # mistyped value would silently buy the permissive fallback — the opposite of
 # what a deployment that bothered to pin its proxy asked for, and it would do
 # so quietly, which is the worst way for a security control to fail.
-_EDGE_PEERS_INVALID = bool(EDGE_PROXY_PEERS) and not _EDGE_PEER_NETS
+_EDGE_PEERS_INVALID = (bool(EDGE_PROXY_PEERS) and not _EDGE_PEER_NETS
+                       and not _EDGE_PEER_HOSTS)
+
+_EDGE_PEER_HOST_TTL = 30.0
+_edge_peer_host_cache: dict = {}  # host -> (expires_monotonic, frozenset of addrs)
+_edge_peer_host_lock = threading.Lock()
+
+
+def _edge_peer_host_addrs(host: str) -> frozenset:
+    """The addresses `host` resolves to now, cached for a short while; empty
+    when it does not resolve (which then accepts nothing)."""
+    now = time.monotonic()
+    with _edge_peer_host_lock:
+        hit = _edge_peer_host_cache.get(host)
+        if hit and hit[0] > now:
+            return hit[1]
+    try:
+        infos = socket.getaddrinfo(host, None)
+        addrs = frozenset(a for a in (_normalize_peer(i[4][0]) for i in infos) if a)
+    except (OSError, UnicodeError):
+        addrs = frozenset()
+    with _edge_peer_host_lock:
+        _edge_peer_host_cache[host] = (now + (_EDGE_PEER_HOST_TTL if addrs else 5.0), addrs)
+    return addrs
 if _EDGE_PEERS_INVALID:
     print(f"[web-gateway] EDGE_PROXY_PEERS is set to {EDGE_PROXY_PEERS!r} but "
           "names no usable address or CIDR: refusing every request to a "
@@ -2095,14 +2145,17 @@ def _classify_request_origin(peer: str | None,
     addr = _normalize_peer(peer)
     if addr is None:
         return False, f"unclassifiable peer address {peer!r}"
-    if _EDGE_PEER_NETS:
+    local_addr = _normalize_peer(local)
+    if _EDGE_PEER_NETS or _EDGE_PEER_HOSTS:
         if any(addr in net for net in _EDGE_PEER_NETS):
+            return True, ""
+        if (_EDGE_PEER_HOSTS and not addr.is_loopback and addr != local_addr
+                and any(addr in _edge_peer_host_addrs(h) for h in _EDGE_PEER_HOSTS)):
             return True, ""
         return False, (f"peer {addr} is not in EDGE_PROXY_PEERS "
                        f"({EDGE_PROXY_PEERS})")
     if addr.is_loopback:
         return False, f"peer {addr} is loopback — an in-container caller"
-    local_addr = _normalize_peer(local)
     if local_addr is not None and addr == local_addr:
         return False, (f"peer {addr} is this container's own address — an "
                        f"in-container caller")
