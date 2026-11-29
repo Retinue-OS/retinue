@@ -39,4 +39,6 @@ http:
     forgejo:
       loadBalancer:
         servers:
-          - url: "http://forgejo:3000"
+          # The alias exists on the `edge` network only, so the connection
+          # leaves from Traefik's fixed address there, the one Forgejo trusts.
+          - url: "http://forgejo-edge:3000"

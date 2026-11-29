@@ -15,8 +15,8 @@ New installs run Traefik as part of the stack (`COMPOSE_PROFILES=edge,…` in
   |---|---|---|
   | `routers.yml` | always | `RETINUE_DOMAIN` (dashboard), `inbox.` (letterbox) |
   | `ara.yml` | `ARA_MCP_ENABLED` is set | `ara.` |
-  | `forgejo.yml` | the `forge` profile is on | `git.` |
-  | `sms.yml` | the `sms` profile is on | `sms.` |
+  | `forgejo.yml` | `RETINUE_PROFILES` contains `forge` | `git.` |
+  | `sms.yml` | `RETINUE_PROFILES` contains `sms` | `sms.` |
 
 - **Certificates** come from Let's Encrypt through the TLS-ALPN challenge,
   which runs over port 443 only. Port 80 only redirects to HTTPS.
@@ -25,11 +25,15 @@ New installs run Traefik as part of the stack (`COMPOSE_PROFILES=edge,…` in
   and restarting `traefik`; the routers then use the `retinue-mtls` option
   from [`dynamic/retinue-mtls.yml`](dynamic/retinue-mtls.yml). Without the
   file they use Traefik's default TLS options and the password only.
-- **Its address is fixed** on the `edge` network (`RETINUE_EDGE_PROXY_IP`,
-  default 10.213.0.2, in `RETINUE_EDGE_SUBNET`, default 10.213.0.0/24).
-  Forgejo trusts its sign-in header from that address alone; set
-  `EDGE_PROXY_PEERS` to it as well. Change both settings together if the
-  subnet clashes with a network on the host.
+- **Which routes** follows `RETINUE_PROFILES`, which defaults to
+  `COMPOSE_PROFILES`; a deployment that enables profiles with `--profile`
+  flags sets `RETINUE_PROFILES` to the same list in `.env`.
+- **Networks.** It reaches the dashboard and SMS over `agents`, and Forgejo
+  over `edge`, a network only Traefik and Forgejo join (so it exists only with
+  their profiles). Its address there is fixed (`RETINUE_EDGE_PROXY_IP`,
+  default 10.213.0.2, in `RETINUE_EDGE_SUBNET`, default 10.213.0.0/24), and
+  Forgejo trusts its sign-in header from that address alone. Change both
+  settings together if the subnet clashes with a network on the host.
 
 ### Forgejo's sign-in
 

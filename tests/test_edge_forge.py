@@ -57,7 +57,9 @@ def test_render():
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         res = render(tmp, {"RETINUE_DOMAIN": "203-0-113-7.nip.io",
-                           "COMPOSE_PROFILES": "edge,forge"})
+                           "RETINUE_PROFILES": "edge,forge",
+                           # COMPOSE_PROFILES is not what render.sh reads.
+                           "COMPOSE_PROFILES": "sms"})
         assert res.returncode == 0, res.stderr
         assert "started --ping=true" in res.stdout, res.stdout
         files = sorted(p.name for p in (tmp / "out").iterdir())
@@ -68,7 +70,7 @@ def test_render():
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         res = render(tmp, {"RETINUE_DOMAIN": "r.example.org",
-                           "COMPOSE_PROFILES": "edge,sms", "ARA_MCP_ENABLED": "1"},
+                           "RETINUE_PROFILES": "edge,sms", "ARA_MCP_ENABLED": "1"},
                      with_ca=True)
         assert res.returncode == 0, res.stderr
         files = sorted(p.name for p in (tmp / "out").iterdir())
@@ -82,7 +84,9 @@ def test_render_refuses_bad_domain():
     if not _sh():
         print("skip: no sh")
         return
-    for domain in ("", "a.example.org/evil", "x`y.org", "a.example.org\n", ".org"):
+    for domain in ("", "a.example.org/evil", "x`y.org", "a.example.org\n", ".org",
+                   "org.", "a..example.org", "-a.example.org", "a-.example.org",
+                   "localhost", "x" * 64 + ".org", ("a" * 60 + ".") * 5 + "org"):
         with tempfile.TemporaryDirectory() as d:
             res = render(Path(d), {"RETINUE_DOMAIN": domain})
             assert res.returncode != 0, (domain, res.stdout)
@@ -123,6 +127,19 @@ def test_compose_invariants():
     no_proxy = next(e for e in retinue_env if e.startswith("NO_PROXY="))
     assert ",forgejo," in no_proxy, no_proxy
     assert "forgejo-token:/run/forgejo:ro" in svc["retinue"]["volumes"]
+    # The edge network joins only the two profiled services, so Compose does
+    # not create it (and cannot clash on its subnet) with the profiles off.
+    on_edge = sorted(name for name, conf in svc.items()
+                     if "edge" in (conf.get("networks") or {}))
+    assert on_edge == ["forgejo", "traefik"], on_edge
+    assert svc["forgejo"]["networks"]["edge"]["aliases"] == ["forgejo-edge"]
+    route = yaml.safe_load((EDGE / "forgejo.yml").read_text())
+    url = route["http"]["services"]["forgejo"]["loadBalancer"]["servers"][0]["url"]
+    assert url == "http://forgejo-edge:3000", url
+    # forgejo-init and the gateway agree on the owner when it is unset.
+    owner = "FORGEJO_OWNER_USER=${FORGEJO_OWNER_USER:-owner}"
+    assert owner in retinue_env, [e for e in retinue_env if "OWNER" in e]
+    assert owner in svc["forgejo-init"]["environment"]
     print("ok: compose keeps Traefik socket-free and Forgejo's trust to Traefik's address")
 
 

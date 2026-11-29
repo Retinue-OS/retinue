@@ -10,8 +10,10 @@
 # Which files are rendered follows what the deployment runs:
 #   routers.yml   always: the dashboard and the letterbox host
 #   ara.yml       when ARA_MCP_ENABLED is set (the Ask-Ara connector)
-#   forgejo.yml   when COMPOSE_PROFILES contains `forge`
-#   sms.yml       when COMPOSE_PROFILES contains `sms`
+#   forgejo.yml   when RETINUE_PROFILES contains `forge`
+#   sms.yml       when RETINUE_PROFILES contains `sms`
+# (RETINUE_PROFILES defaults to COMPOSE_PROFILES in docker-compose.yml; set it
+# in .env when profiles are enabled with `--profile` flags instead.)
 # The client-certificate option is used when deploy/traefik/dynamic holds
 # retinue-client-ca.crt; without it the routers use Traefik's default TLS
 # options and the dashboard asks for the password only.
@@ -27,14 +29,34 @@ if [ -z "$domain" ]; then
   echo "[edge] RETINUE_DOMAIN is not set (e.g. 203-0-113-7.nip.io); refusing to start." >&2
   exit 1
 fi
-# The domain is substituted into the templates with sed: allow host-name
-# characters only, so it can neither break the YAML nor the substitution.
+# The domain is substituted into the templates with sed and becomes Host()
+# rules and certificate names: accept a plain DNS name only. Each label 1-63
+# letters, digits or hyphens, not starting or ending with a hyphen; at least
+# two labels; 253 characters at most.
+refuse() {
+  echo "[edge] RETINUE_DOMAIN '$domain' is not a plain host name ($1); refusing to start." >&2
+  exit 1
+}
 case "$domain" in
-  *[!a-zA-Z0-9.-]*|.*|*.)
-    echo "[edge] RETINUE_DOMAIN '$domain' is not a plain host name; refusing to start." >&2
-    exit 1
-    ;;
+  *[!a-zA-Z0-9.-]*) refuse "invalid character" ;;
+  .*|*.) refuse "leading or trailing dot" ;;
 esac
+[ "${#domain}" -le 253 ] || refuse "longer than 253 characters"
+labels=0
+old_ifs=$IFS
+IFS=.
+set -f
+for label in $domain; do
+  labels=$((labels + 1))
+  [ -n "$label" ] || refuse "empty label"
+  [ "${#label}" -le 63 ] || refuse "label longer than 63 characters"
+  case "$label" in
+    -*|*-) refuse "label starts or ends with a hyphen" ;;
+  esac
+done
+set +f
+IFS=$old_ifs
+[ "$labels" -ge 2 ] || refuse "a single label"
 
 tls_options=default
 mkdir -p "$OUT"
@@ -55,7 +77,7 @@ render() {
 }
 
 has_profile() {
-  case ",${COMPOSE_PROFILES:-}," in
+  case ",${RETINUE_PROFILES:-}," in
     *",$1,"*) return 0 ;;
   esac
   return 1

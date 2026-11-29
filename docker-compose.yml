@@ -195,10 +195,14 @@ services:
       # The shipped Forgejo (the `forge` profile): its owner's user name, which
       # /auth hands to Forgejo for an owner credential (gateway_auth.decide).
       # Unset, /auth names nobody and Forgejo shows its sign-in page.
-      - FORGEJO_OWNER_USER
-      # The active compose profiles, so the entrypoint knows whether Forgejo
-      # runs (scripts/forgejo-chambers.py) without a second setting.
-      - RETINUE_COMPOSE_PROFILES=${COMPOSE_PROFILES:-}
+      # Same default as forgejo-init's, so the account it creates is the one
+      # /auth names. Without the `forge` profile the header goes nowhere: only
+      # the Forgejo router copies it.
+      - FORGEJO_OWNER_USER=${FORGEJO_OWNER_USER:-owner}
+      # Which optional parts run, for the entrypoint (scripts/forgejo-chambers.py
+      # with `forge`). Defaults to COMPOSE_PROFILES; a deployment that enables
+      # profiles with `--profile` flags instead sets RETINUE_PROFILES in .env.
+      - RETINUE_PROFILES=${RETINUE_PROFILES:-${COMPOSE_PROFILES:-}}
       # Ask-Ara MCP connector (scripts/ara-mcp-server.py): lets an outside
       # Claude client consult Ara instead of interrupting the user. Off unless
       # ARA_MCP_ENABLED is set, since it is a new external surface; route a host
@@ -637,14 +641,13 @@ services:
     stdin_open: true
     tty: true
     restart: unless-stopped
-    # The shipped Traefik (the `edge` profile) reaches the dashboard over the
-    # `edge` network, with routes from deploy/traefik/edge/. A deployment that
-    # runs its own Traefik instead adds its router labels and the external
-    # `web` network in docker-compose.override.yml
+    # The shipped Traefik (the `edge` profile) reaches the dashboard over
+    # `agents`, with routes from deploy/traefik/edge/. A deployment that runs
+    # its own Traefik instead adds its router labels and the external `web`
+    # network in docker-compose.override.yml
     # (docker-compose.override.example.yml).
     networks:
       - agents
-      - edge
 
   # Routes Claude Code subscription requests to Anthropic and, on an upstream
   # failure, retries through OpenRouter. It is internal-only; the model gateway
@@ -1123,7 +1126,6 @@ services:
     restart: unless-stopped
     networks:
       - agents
-      - edge
 
   # The server's background tasks, run as a second process from the same image
   # as upstream's own compose does: message hashing (the server replaces a
@@ -1206,7 +1208,6 @@ services:
     restart: unless-stopped
     networks:
       - agents
-      - edge
 
   # Mail gateway — mirrors one mailbox into the ledger so its threads are chats
   # (scripts/mail-gateway.py; design: docs/mail-chats.md; operation:
@@ -1645,9 +1646,10 @@ services:
   # it also works behind a proxy that passes TLS through. Port 80 only
   # redirects to HTTPS.
   #
+  # It reaches the dashboard and SMS over `agents`, and Forgejo over `edge`, a
+  # network only it and Forgejo join (so it exists only with these profiles).
   # Its address on `edge` is fixed (RETINUE_EDGE_PROXY_IP): Forgejo trusts the
-  # X-WEBAUTH-USER header from that address alone, and EDGE_PROXY_PEERS can
-  # name it for the dashboard's user-authority endpoints.
+  # X-WEBAUTH-USER header from that address alone.
   traefik:
     image: traefik:v3.8
     profiles: ["edge"]
@@ -1666,7 +1668,8 @@ services:
       - --log.level=INFO
     environment:
       - RETINUE_DOMAIN=${RETINUE_DOMAIN:-}
-      - COMPOSE_PROFILES=${COMPOSE_PROFILES:-}
+      # Which routes to render (render.sh); as on the retinue service.
+      - RETINUE_PROFILES=${RETINUE_PROFILES:-${COMPOSE_PROFILES:-}}
       - ARA_MCP_ENABLED=${ARA_MCP_ENABLED:-}
     ports:
       - "${RETINUE_EDGE_HTTP_PORT:-80}:80"
@@ -1684,6 +1687,7 @@ services:
       retries: 3
     restart: unless-stopped
     networks:
+      agents: {}
       edge:
         ipv4_address: ${RETINUE_EDGE_PROXY_IP:-10.213.0.2}
 
@@ -1737,8 +1741,14 @@ services:
       start_period: 30s
     restart: unless-stopped
     networks:
-      - agents
-      - edge
+      # The retinue container pushes over `agents` (as `forgejo`).
+      agents: {}
+      # Traefik connects over `edge`, by this alias, which exists on `edge`
+      # only: the connection then comes from Traefik's fixed address, the one
+      # Forgejo trusts.
+      edge:
+        aliases:
+          - forgejo-edge
 
   # One-shot: creates Forgejo's owner (FORGEJO_OWNER_USER, administrator) and
   # the agents' `retinue` account, and issues that account's token into the
@@ -1806,10 +1816,11 @@ volumes:
 networks:
   agents:
     driver: bridge
-  # The shipped Traefik and the services it routes to. A fixed subnet so
-  # Traefik's address can be fixed too (RETINUE_EDGE_PROXY_IP): Forgejo trusts
-  # its sign-in header from that one address. Change both in .env if the
-  # subnet clashes with a network on the host.
+  # Between the shipped Traefik and Forgejo only, both behind profiles, so
+  # Compose creates it only when they run. A fixed subnet so Traefik's address
+  # can be fixed too (RETINUE_EDGE_PROXY_IP): Forgejo trusts its sign-in header
+  # from that one address. Change both in .env if the subnet clashes with a
+  # network on the host.
   edge:
     driver: bridge
     ipam:

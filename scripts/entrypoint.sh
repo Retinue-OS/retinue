@@ -479,7 +479,7 @@ _remote_control_reachable() {
 # its own but has no remote gets a private repository in the shipped Forgejo
 # as `origin` (scripts/forgejo-chambers.py). Chambers with a remote of their
 # own are left alone. Waits for forgejo-init's token, so it never blocks start.
-case ",${RETINUE_COMPOSE_PROFILES:-}," in
+case ",${RETINUE_PROFILES:-}," in
   *",forge,"*)
     echo "[forgejo] Attaching chambers without a remote (background) ..."
     python3 /workspace/scripts/forgejo-chambers.py \
