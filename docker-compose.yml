@@ -1,9 +1,13 @@
 # Retinue — containerised runtime (deployment-neutral base)
 #
-# This base compose is content-neutral. Deployment-specific wiring — the public
-# Traefik router/host rule, published QLever ports, the external `web` network,
-# and the real chambers.json — lives in a docker-compose.override.yml (Compose
-# merges it automatically). See docker-compose.override.example.yml.
+# This base compose is content-neutral. The public edge ships with it: Traefik
+# (the `edge` profile) and Forgejo, the chambers' Git host (the `forge`
+# profile), both on for new installs via COMPOSE_PROFILES in .env and
+# configured by RETINUE_DOMAIN. Deployment-specific wiring — the real
+# chambers.json, published QLever ports, and for a host that runs its own
+# Traefik its router labels and the external `web` network — lives in a
+# docker-compose.override.yml (Compose merges it automatically). See
+# docker-compose.override.example.yml.
 #
 # First run (interactive login & folder trust):
 #   docker compose run --rm retinue interactive
@@ -13,7 +17,8 @@
 #
 # Environment variables (set in .env or export before running):
 #   ANTHROPIC_API_KEY  — used by the web gateway for programmatic queries (optional for remote-control)
-#   GITHUB_TOKEN       — required to clone and push the mounted chambers
+#   RETINUE_DOMAIN     — the public host name (with the `edge` profile)
+#   GITHUB_TOKEN       — to clone and push chambers kept on GitHub
 # Chamber repository URLs are deployment content: a deployment declares them in
 # its chambers.json (url / url_env) and supplies the matching mounts and env in
 # its docker-compose.override.yml. See docker-compose.override.example.yml.
@@ -77,6 +82,10 @@ services:
       # e-mail policy file (email-policy.nt: the e-mail group flags), which
       # the retinue side writes and the gateway reads.
       - messenger-email:/workspace/chambers/_generated/messenger/email
+      # The shipped Forgejo's token for the `retinue` account, written by
+      # forgejo-init (the `forge` profile; empty without it). Read-only here:
+      # scripts/forgejo-chambers.py stores it as the git credential for Forgejo.
+      - forgejo-token:/run/forgejo:ro
       # RW mount of the project tree itself. Agents can branch/commit/push
       # infra changes (Tier 3 in CLAUDE.md) straight from this live checkout
       # instead of `git clone … /tmp` — the container already carries the
@@ -183,6 +192,13 @@ services:
       # credential. Use it for any credential handed to a third party — an MCP
       # connector token should open the MCP router and nothing else.
       - GATEWAY_BASIC_AUTH_SCOPES
+      # The shipped Forgejo (the `forge` profile): its owner's user name, which
+      # /auth hands to Forgejo for an owner credential (gateway_auth.decide).
+      # Unset, /auth names nobody and Forgejo shows its sign-in page.
+      - FORGEJO_OWNER_USER
+      # The active compose profiles, so the entrypoint knows whether Forgejo
+      # runs (scripts/forgejo-chambers.py) without a second setting.
+      - RETINUE_COMPOSE_PROFILES=${COMPOSE_PROFILES:-}
       # Ask-Ara MCP connector (scripts/ara-mcp-server.py): lets an outside
       # Claude client consult Ara instead of interrupting the user. Off unless
       # ARA_MCP_ENABLED is set, since it is a new external surface; route a host
@@ -300,7 +316,7 @@ services:
       # by scripts/gen-egress-ca.sh and trusted by clients.
       - HTTP_PROXY=http://egress-audit:8080
       - HTTPS_PROXY=http://egress-audit:8080
-      - NO_PROXY=localhost,127.0.0.1,retinue,litellm,signal-gateway,whatsapp-gateway,telegram-gateway,sms-gateway,mail-gateway,stt,qlever-life,updater,egress-audit,egress-log-viewer,egress-anomaly-agent,host.docker.internal,${SPARQL_NO_PROXY:-}
+      - NO_PROXY=localhost,127.0.0.1,retinue,litellm,signal-gateway,whatsapp-gateway,telegram-gateway,sms-gateway,mail-gateway,stt,qlever-life,updater,egress-audit,egress-log-viewer,egress-anomaly-agent,forgejo,host.docker.internal,${SPARQL_NO_PROXY:-}
       - NODE_EXTRA_CA_CERTS=/etc/egress-audit/certs/egress-ca-cert.pem
       - SSL_CERT_FILE=/etc/egress-audit/certs/egress-ca-cert.pem
       - REQUESTS_CA_BUNDLE=/etc/egress-audit/certs/egress-ca-cert.pem
@@ -621,12 +637,14 @@ services:
     stdin_open: true
     tty: true
     restart: unless-stopped
-    # Deployment-specific edge wiring — the public Traefik router (host rule,
-    # entrypoints, client-cert/basic-auth middlewares) and the external `web`
-    # network — lives in the deployment's docker-compose.override.yml, not in
-    # this deployment-neutral base. See docker-compose.override.example.yml.
+    # The shipped Traefik (the `edge` profile) reaches the dashboard over the
+    # `edge` network, with routes from deploy/traefik/edge/. A deployment that
+    # runs its own Traefik instead adds its router labels and the external
+    # `web` network in docker-compose.override.yml
+    # (docker-compose.override.example.yml).
     networks:
       - agents
+      - edge
 
   # Routes Claude Code subscription requests to Anthropic and, on an upstream
   # failure, retries through OpenRouter. It is internal-only; the model gateway
@@ -1105,6 +1123,7 @@ services:
     restart: unless-stopped
     networks:
       - agents
+      - edge
 
   # The server's background tasks, run as a second process from the same image
   # as upstream's own compose does: message hashing (the server replaces a
@@ -1187,6 +1206,7 @@ services:
     restart: unless-stopped
     networks:
       - agents
+      - edge
 
   # Mail gateway — mirrors one mailbox into the ledger so its threads are chats
   # (scripts/mail-gateway.py; design: docs/mail-chats.md; operation:
@@ -1609,6 +1629,136 @@ services:
       - agents
     restart: unless-stopped
 
+  # ── The shipped edge: Traefik (the `edge` profile) ─────────────────────────
+  # TLS termination, Let's Encrypt and the public routes for a fresh VM, so a
+  # deployment needs no Traefik of its own. Enabled by the `edge` compose
+  # profile (.env.example sets COMPOSE_PROFILES=edge,forge for new installs);
+  # a deployment that already runs a proxy leaves it off, or puts it behind
+  # that proxy with TLS passthrough (deploy/traefik/README.md).
+  #
+  # Routes come from files only (deploy/traefik/edge/, rendered for
+  # RETINUE_DOMAIN at start by render.sh): no Docker provider, no Docker
+  # socket, and router labels on other services are ignored, so a deployment's
+  # own labels for a host Traefik never collide with these.
+  #
+  # Certificates use the TLS-ALPN challenge, which runs over port 443 only, so
+  # it also works behind a proxy that passes TLS through. Port 80 only
+  # redirects to HTTPS.
+  #
+  # Its address on `edge` is fixed (RETINUE_EDGE_PROXY_IP): Forgejo trusts the
+  # X-WEBAUTH-USER header from that address alone, and EDGE_PROXY_PEERS can
+  # name it for the dashboard's user-authority endpoints.
+  traefik:
+    image: traefik:v3.8
+    profiles: ["edge"]
+    entrypoint: ["/bin/sh", "/edge/render.sh"]
+    command:
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.websecure.address=:443
+      - --providers.file.directory=/etc/traefik/dynamic
+      - --providers.file.watch=true
+      - --certificatesresolvers.retinue.acme.tlschallenge=true
+      - --certificatesresolvers.retinue.acme.storage=/letsencrypt/acme.json
+      - --certificatesresolvers.retinue.acme.email=${RETINUE_ACME_EMAIL:-}
+      - --ping=true
+      - --log.level=INFO
+    environment:
+      - RETINUE_DOMAIN=${RETINUE_DOMAIN:-}
+      - COMPOSE_PROFILES=${COMPOSE_PROFILES:-}
+      - ARA_MCP_ENABLED=${ARA_MCP_ENABLED:-}
+    ports:
+      - "${RETINUE_EDGE_HTTP_PORT:-80}:80"
+      - "${RETINUE_EDGE_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./deploy/traefik/edge:/edge:ro
+      # The client-certificate option and CA (deploy/traefik/README.md); used
+      # when retinue-client-ca.crt is present there.
+      - ./deploy/traefik/dynamic:/edge-tls:ro
+      - edge-acme:/letsencrypt
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    networks:
+      edge:
+        ipv4_address: ${RETINUE_EDGE_PROXY_IP:-10.213.0.2}
+
+  # ── Forgejo: the chambers' own Git host (the `forge` profile) ─────────────
+  # Every chamber without a remote gets a private repository here
+  # (scripts/forgejo-chambers.py), so commit and push behave the same on every
+  # deployment, and the user browses files, history and diffs at
+  # https://git.<RETINUE_DOMAIN>/. Chambers with a remote of their own
+  # (GitHub, Codeberg, …) keep it. It is a second copy on the same disk, not a
+  # backup: add a push mirror in Forgejo for that.
+  #
+  # Sign-in is the dashboard's: Traefik's forgejo router (deploy/traefik/edge/
+  # forgejo.yml) strips any client-sent X-WEBAUTH-USER, runs /auth, and passes
+  # on the owner's name from /auth's answer. Forgejo trusts that header from
+  # the shipped Traefik's fixed address only (REVERSE_PROXY_TRUSTED_PROXIES), so
+  # nothing else on the networks — the agents' own container included — can
+  # sign in as the owner. The agents push as the `retinue` account with a token
+  # (forgejo-init), over `agents`, without the header.
+  forgejo:
+    # The long-term-support line.
+    image: codeberg.org/forgejo/forgejo:15
+    profiles: ["forge"]
+    environment:
+      - USER_UID=1000
+      - USER_GID=1000
+      - FORGEJO__database__DB_TYPE=sqlite3
+      - FORGEJO__server__DOMAIN=git.${RETINUE_DOMAIN:-localhost}
+      - FORGEJO__server__ROOT_URL=https://git.${RETINUE_DOMAIN:-localhost}/
+      - FORGEJO__server__HTTP_PORT=3000
+      - FORGEJO__server__DISABLE_SSH=true
+      - FORGEJO__server__START_SSH_SERVER=false
+      - FORGEJO__security__INSTALL_LOCK=true
+      - FORGEJO__security__REVERSE_PROXY_AUTHENTICATION_USER=X-WEBAUTH-USER
+      - FORGEJO__security__REVERSE_PROXY_TRUSTED_PROXIES=${RETINUE_EDGE_PROXY_IP:-10.213.0.2}/32
+      - FORGEJO__security__REVERSE_PROXY_LIMIT=1
+      - FORGEJO__service__ENABLE_REVERSE_PROXY_AUTHENTICATION=true
+      - FORGEJO__service__ENABLE_REVERSE_PROXY_AUTO_REGISTRATION=false
+      - FORGEJO__service__DISABLE_REGISTRATION=true
+      - FORGEJO__service__REQUIRE_SIGNIN_VIEW=true
+      - FORGEJO__repository__DEFAULT_PRIVATE=private
+      - FORGEJO__openid__ENABLE_OPENID_SIGNIN=false
+      - FORGEJO__openid__ENABLE_OPENID_SIGNUP=false
+      - FORGEJO__mailer__ENABLED=false
+    volumes:
+      - forgejo-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+    networks:
+      - agents
+      - edge
+
+  # One-shot: creates Forgejo's owner (FORGEJO_OWNER_USER, administrator) and
+  # the agents' `retinue` account, and issues that account's token into the
+  # forgejo-token volume the retinue container reads. Idempotent.
+  forgejo-init:
+    image: codeberg.org/forgejo/forgejo:15
+    profiles: ["forge"]
+    depends_on:
+      forgejo:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "/init/init.sh"]
+    environment:
+      - FORGEJO_OWNER_USER=${FORGEJO_OWNER_USER:-owner}
+    volumes:
+      - forgejo-data:/data
+      - forgejo-token:/token
+      - ./deploy/forgejo:/init:ro
+    network_mode: none
+    restart: "no"
+
 volumes:
   chambers:
   letterbox:
@@ -1646,7 +1796,22 @@ volumes:
   egress-audit-logs:
   egress-anomaly-state:
   litellm-db:
+  # The shipped Traefik's Let's Encrypt account and certificates.
+  edge-acme:
+  # Forgejo's repositories and SQLite database (the chambers' remotes).
+  forgejo-data:
+  # The `retinue` account's Forgejo token, written by forgejo-init.
+  forgejo-token:
 
 networks:
   agents:
     driver: bridge
+  # The shipped Traefik and the services it routes to. A fixed subnet so
+  # Traefik's address can be fixed too (RETINUE_EDGE_PROXY_IP): Forgejo trusts
+  # its sign-in header from that one address. Change both in .env if the
+  # subnet clashes with a network on the host.
+  edge:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${RETINUE_EDGE_SUBNET:-10.213.0.0/24}

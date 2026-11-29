@@ -23435,6 +23435,8 @@ class Handler(BaseHTTPRequestHandler):
                 realm=AUTH_CONFIG["realm"],
                 scopes=AUTH_CONFIG["scopes"],
                 host_header=AUTH_CONFIG["host_header"],
+                owner_header=AUTH_CONFIG["owner_header"],
+                owner_user=AUTH_CONFIG["owner_user"],
             )
             self.send_response(status)
             for k, v in extra.items():

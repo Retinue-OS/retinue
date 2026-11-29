@@ -1,0 +1,42 @@
+# Shipped Traefik: Forgejo at git.<domain> (rendered with the `forge` profile).
+#
+# Forgejo signs the user in from the X-WEBAUTH-USER header
+# (ENABLE_REVERSE_PROXY_AUTHENTICATION), and trusts it only from this Traefik's
+# fixed address on the `edge` network. The header's value must come from the
+# gateway's /auth and from nowhere else:
+#   1. `forgejo-strip-user` removes any X-WEBAUTH-USER the client sent, before
+#      anything else runs. Never reorder or drop it: without it, anyone who
+#      passes the login for another host could name themselves the owner.
+#   2. `client-cert` and `forgejo-auth` run the same sign-in as the dashboard;
+#      /auth answers an owner credential (a certificate, or a basic-auth user
+#      with no host scope) with X-WEBAUTH-USER set to FORGEJO_OWNER_USER, and
+#      a scoped credential with no header at all.
+#   3. authResponseHeaders copies that header from /auth's answer onto the
+#      request Forgejo receives.
+http:
+  routers:
+    forgejo:
+      rule: "Host(`git.@RETINUE_DOMAIN@`)"
+      entryPoints: [websecure]
+      middlewares: [forgejo-strip-user, client-cert, forgejo-auth]
+      service: forgejo
+      tls:
+        certResolver: retinue
+        options: "@TLS_OPTIONS@"
+
+  middlewares:
+    forgejo-strip-user:
+      headers:
+        customRequestHeaders:
+          X-WEBAUTH-USER: ""
+    forgejo-auth:
+      forwardAuth:
+        address: "http://retinue:8080/auth"
+        authResponseHeaders:
+          - X-WEBAUTH-USER
+
+  services:
+    forgejo:
+      loadBalancer:
+        servers:
+          - url: "http://forgejo:3000"

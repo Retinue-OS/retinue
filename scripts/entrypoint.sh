@@ -474,6 +474,20 @@ _remote_control_reachable() {
   [[ "$(_url_host "$ANTHROPIC_BASE_URL")" == "api.anthropic.com" ]]
 }
 
+# ── Forgejo remotes for chambers without one (background) ───────────
+# With the `forge` compose profile on, every chamber that is a repository of
+# its own but has no remote gets a private repository in the shipped Forgejo
+# as `origin` (scripts/forgejo-chambers.py). Chambers with a remote of their
+# own are left alone. Waits for forgejo-init's token, so it never blocks start.
+case ",${RETINUE_COMPOSE_PROFILES:-}," in
+  *",forge,"*)
+    echo "[forgejo] Attaching chambers without a remote (background) ..."
+    python3 /workspace/scripts/forgejo-chambers.py \
+      >>/root/.retinue/forgejo-chambers.log 2>&1 &
+    disown
+    ;;
+esac
+
 # ── Refresh external data sources (background, non-blocking) ────────
 # Any chamber may declare refreshable sources in its .refresh.json.
 for dir in "$CHAMBERS_DIR"/*/; do

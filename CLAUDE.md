@@ -483,7 +483,9 @@ checkout.
 ## Notes on environment
 
 Sibling compose services: `qlever-life` (the life store), `stt`
-(speech-to-text), the messenger gateways, `updater`. This container is the
+(speech-to-text), the messenger gateways, `updater`, and with their
+profiles `traefik` (the public edge) and `forgejo` (the chambers' Git host:
+a chamber without a remote of its own pushes there, `docs/chambers.md`). This container is the
 `retinue` service; core agents and scripts are baked in at `/workspace`. After
 merging a Tier 3 PR, `python3 /workspace/scripts/self-update.py` rebuilds and
 restarts the stack via the updater sidecar. Claude sign-in is monitored by the
