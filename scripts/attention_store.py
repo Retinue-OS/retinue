@@ -38,8 +38,9 @@ from pathlib import Path
 import attention as policy
 
 # Where a sender's sphere comes from when nothing has said: people who write
-# to the user are friends until the profile, a triage turn or a correction
-# says otherwise. Threads and projects default to admin (item_from_doc).
+# to the user on a messenger are friends until the profile, a triage turn or a
+# correction says otherwise. Threads and projects default to admin
+# (item_from_doc).
 DEFAULT_CHAT_SPHERE = "friends"
 # …except a sender nothing vouches for: not a VIP (docs/triage-delivery-
 # gate.md), no contact card, no sphere the user taught the profile. A stranger
@@ -69,6 +70,16 @@ DEFAULT_GROUP_IMPORTANCE = 1.0
 # flag, a judgement of the message.
 MAIL_CHANNEL = "email"
 CHANNEL_DEFAULT_IMPORTANCE = {MAIL_CHANNEL: DEFAULT_GROUP_IMPORTANCE}
+# The same reasoning holds for the sphere. "Someone who writes to the user is
+# a friend" is a fair guess for a messenger, where writing takes the user's
+# number; it is no guess at all for a mailbox. An address the address book
+# knows — a contact filed for a sender of receipts, a whole domain filed for
+# an organisation — says *who* writes, not *where they belong*: a contact
+# without a sphere is a bank, a shop or a mailing list as often as a friend,
+# and reading it as `friends` would let it through during Social. So a mail
+# whose sender's sphere nobody has said lands in UNKNOWN_SPHERE, which no
+# mode admits by default, until the contact card or a correction names one.
+CHANNEL_DEFAULT_SPHERE = {MAIL_CHANNEL: UNKNOWN_SPHERE}
 # A mail the gate took for nobody's — no From it could read, or more than one
 # (docs/mail-chats.md, "The gate") — is about nobody: the gateway puts this
 # peer on its row, and it has no card, no prior, no permit and a stranger's
@@ -521,7 +532,21 @@ def chat_item(chat: dict, state: dict, profile: dict) -> dict:
         chat = dict(chat, peer=dict(MAIL_NOBODY))
     name = chat_sender(chat, state)
     peer = (chat.get("peer") or (state or {}).get("peer") or {}) if mail else {}
-    title = peer.get("name") if mail and name == peer.get("address") else None
+    # The title: for a mail from an address nobody holds, the name the mail
+    # carried (else the address). Where somebody's e-mail domain covers the
+    # address, that person is named beside it, as the mail's notification
+    # does (the web gateway's chat push): the domain's person — an
+    # organisation, or a mail provider many people write through — is who
+    # the item is filed under, for priors, permits and sphere, but not who
+    # wrote, and a list naming every mail through one domain after it says
+    # nothing about any of them.
+    title = None
+    if mail and peer.get("address") and not peer.get("contact"):
+        own = peer.get("name") or peer["address"]
+        if name == peer["address"]:
+            title = own
+        elif name == mail_peer_person(peer):
+            title = own if own == name else f"{own} ({name})"
     # The card that speaks for the chat: none for a mail thread that is no
     # longer one-to-one with its person (chat_card).
     card = chat_card(chat, state)
@@ -543,9 +568,11 @@ def chat_item(chat: dict, state: dict, profile: dict) -> dict:
     # card and the corrections, the card itself for one filed before the
     # profile kept further spheres. A stranger keeps the importance of a
     # human writing to a human — someone took the trouble — and loses only
-    # the guess about *where they belong*.
+    # the guess about *where they belong*. A mail never gets that guess
+    # (CHANNEL_DEFAULT_SPHERE), stranger or not.
     sphere = ((profile.get("spheres") or {}).get(name) or card.get("sphere")
-              or (UNKNOWN_SPHERE if stranger else DEFAULT_CHAT_SPHERE))
+              or (UNKNOWN_SPHERE if stranger
+                  else CHANNEL_DEFAULT_SPHERE.get(chat.get("channel"), DEFAULT_CHAT_SPHERE)))
     known = profile.get("tags") or {}
     tags = list(known[name] if name in known else card.get("tags") or [])
     if block.get("sphere_from") == "message":
@@ -833,7 +860,7 @@ def default_emit_path(chambers_dir: Path) -> Path:
 
 __all__ = [
     "AttentionStore", "DEFAULT_CHAT_SPHERE", "DEFAULT_SPHERES", "DEFAULT_DIRECT_IMPORTANCE",
-    "DEFAULT_GROUP_IMPORTANCE", "CHANNEL_DEFAULT_IMPORTANCE", "MAIL_CHANNEL",
+    "DEFAULT_GROUP_IMPORTANCE", "CHANNEL_DEFAULT_IMPORTANCE", "CHANNEL_DEFAULT_SPHERE", "MAIL_CHANNEL",
     "MAIL_NOBODY", "MAIL_UNKNOWN_SENDER", "zone",
     "thread_wants_attention", "own_project_thread", "thread_item", "chat_wants_attention", "chat_card",
     "chat_is_unknown", "chat_screened", "mail_peer_person", "chat_sender", "chat_item",

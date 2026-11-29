@@ -875,6 +875,23 @@ def test_attention_is_about_the_person(base, wg):
                                           "contact": "ann-1"}), {}, taught)
     assert known["sender"] == "Ann Example" and known["importance"] == 5.0
     assert known["importance_from"] == "prior" and known["sphere"] == "family"
+    # A known sender whose sphere nobody has said: a mail lands in `unknown`,
+    # never in the messenger default `friends` (CHANNEL_DEFAULT_SPHERE)…
+    unplaced = ast.chat_item(dict(row, peer={"address": ANN, "name": "Ann Example",
+                                             "contact": "ann-1"}), {}, profile)
+    assert unplaced["sphere"] == ast.UNKNOWN_SPHERE, unplaced
+    assert unplaced["unknown_sender"] is False, "known, only not placed: not screened"
+    # …while a messenger chat keeps it.
+    assert direct["sphere"] == ast.DEFAULT_CHAT_SPHERE == "friends"
+    # Covered by a domain only: filed under the domain's person, titled by
+    # who wrote, with that person beside it; without a display name, the
+    # address.
+    covered = {"address": "dr.x@hin.example", "name": "Dr. X", "contact": None,
+               "by_domain": {"contact": "hin-1", "name": "hin.example", "domain": "hin.example"}}
+    via = ast.chat_item(dict(row, peer=covered), {}, profile)
+    assert via["sender"] == "hin.example" and via["title"] == "Dr. X (hin.example)", via
+    bare = ast.chat_item(dict(row, peer=dict(covered, name="dr.x@hin.example")), {}, profile)
+    assert bare["title"] == "dr.x@hin.example (hin.example)", bare
     # The linked contact comes first — in a 1:1 thread; a group's item is its
     # latest sender's.
     card = {"contact": {"name": "Ann Meier", "sphere": "customers", "person": "ann-1"}}
