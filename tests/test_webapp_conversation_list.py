@@ -11,6 +11,13 @@ answer put the row back, and opening it showed an Unarchive button. The same
 guard covers every other change made from this side — a scope switch, a
 thread created from the composer, a message sent — so those are pinned too.
 
+A second stage runs where Playwright and its Chromium are installed (the
+runtime image, a dev machine; not CI): the real component in Chromium on a
+wide viewport, with more threads than fit the list's scroller. The tiles keep
+their natural height and the list scrolls — auto grid rows used to squeeze
+them into the visible height as thin bars, because a swipe wrapper clips and
+so has no minimum height. Without Playwright the stage is skipped and says so.
+
 Standalone like the rest of the suite. Needs `node` on PATH (GitHub's runners
 have it); without it the test reports a skip and passes, so the Python-only
 suite is never blocked by it.
@@ -345,6 +352,76 @@ console.log(`${passed} checks passed`);
 process.exit(0);
 """
 
+BROWSER = r"""
+const { chromium } = require('playwright');
+const path = require('path'), fs = require('fs');
+const WEB = process.argv[2];
+(async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 676 } });
+    const conversations = Array.from({ length: 60 }, (_, i) => ({
+      id: 't' + i, title: 'Thread ' + i, initiator: 'ara', updated: '2026-01-01T00:00:00Z',
+      last_preview: 'A preview line for thread ' + i, archived: true }));
+    await page.route('**/*', async (route) => {
+      const u = new URL(route.request().url());
+      if (u.pathname === '/conversations') {
+        return route.fulfill({ json: { conversations, has_more: true } });
+      }
+      if (u.pathname === '/test.html') {
+        return route.fulfill({ contentType: 'text/html', body:
+          '<!doctype html><body style="margin:0;height:100vh;display:flex;flex-direction:column">' +
+          '<retinue-conversations full style="flex:1;min-height:0"></retinue-conversations>' +
+          '<script type="module" src="/components/conversations.js"></script></body>' });
+      }
+      const f = path.join(WEB, u.pathname);
+      if (fs.existsSync(f) && fs.statSync(f).isFile()) {
+        return route.fulfill({ path: f, contentType: f.endsWith('.js') ? 'text/javascript' : undefined });
+      }
+      return route.fulfill({ status: 404, body: '' });
+    });
+    await page.goto('http://localhost/test.html');
+    const root = 'document.querySelector("retinue-conversations").shadowRoot';
+    await page.waitForFunction(`${root} && ${root}.querySelector('[data-scope="archived"]')`);
+    await page.evaluate(`${root}.querySelector('[data-scope="archived"]').click()`);
+    await page.waitForFunction(`${root}.querySelectorAll('.swipe').length === 60 && ${root}.querySelector('.more')`);
+    const m = await page.evaluate(`(() => {
+      const tabs = ${root}.querySelector('.tabs');
+      const tile = ${root}.querySelector('.swipe');
+      const tab = tile.querySelector('.tab');
+      return { tile: tile.offsetHeight, content: tab.scrollHeight,
+               scroll: tabs.scrollHeight, client: tabs.clientHeight };
+    })()`);
+    if (m.tile < m.content || m.tile < 40) {
+      throw new Error(`tiles are squeezed: ${m.tile}px high for ${m.content}px of content`);
+    }
+    if (m.scroll <= m.client) throw new Error('60 tiles fit the scroller: the list does not scroll');
+    console.log(`tiles keep their height (${m.tile}px) and the list scrolls (${m.scroll} > ${m.client})`);
+  } finally {
+    await browser.close();
+  }
+})().catch((e) => { console.error(e.message || e); process.exit(1); });
+"""
+
+
+def _browser_stage(node: str) -> bool:
+    probe = subprocess.run([node, "-e", "require('playwright')"], capture_output=True, text=True)
+    if probe.returncode != 0:
+        print("SKIP (browser stage): Playwright is not installed")
+        return True
+    with tempfile.TemporaryDirectory() as tmp:
+        script = os.path.join(tmp, "check.cjs")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(BROWSER)
+        webapp = os.path.abspath(os.path.join(COMPONENTS, ".."))
+        proc = subprocess.run([node, script, webapp], capture_output=True, text=True, timeout=120)
+        sys.stdout.write(proc.stdout)
+        if proc.returncode != 0:
+            sys.stderr.write(proc.stderr)
+            print("FAIL: in Chromium, the thread tiles were squeezed instead of the list scrolling")
+            return False
+    return True
+
 
 def main() -> int:
     node = shutil.which("node")
@@ -367,6 +444,8 @@ def main() -> int:
             sys.stderr.write(proc.stderr)
             print("FAIL: conversations.js behaviour test")
             return 1
+    if not _browser_stage(node):
+        return 1
     print("PASS: conversations.js behaviour test")
     return 0
 
