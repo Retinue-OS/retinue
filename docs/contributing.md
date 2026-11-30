@@ -121,9 +121,8 @@ forward; retroactively fixing existing issues or PRs is not required.
 
 ## Self-update (the `updater` sidecar)
 
-To rebuild and restart the whole stack (`git pull && docker compose build &&
-docker compose up -d`) without SSHing into the host — e.g. after merging a
-Tier 3 PR — run `python3 /workspace/scripts/self-update.py`. It pokes the
+To rebuild and restart the whole stack without SSHing into the host, run
+`python3 /workspace/scripts/self-update.py`. It pokes the
 `updater` sidecar (a separate compose service, since the `retinue` container
 recreating itself mid-`up -d` would kill the process issuing the command);
 the same endpoint is reachable over HTTPS from the phone, token- and
@@ -140,10 +139,20 @@ updates via its own `start.sh update`) injects its recipe by setting
 `UPDATE_COMMAND` in its override/`.env`; config flows deployment → framework.
 The HTTP caller can never supply the command — only the operator's environment.
 
+**Self-update does not deliver a merge.** A deployment pins the framework commit
+it runs — as a git submodule of its own repo (README, "A typical deployment"),
+or a clone its recipe manages — and its `UPDATE_COMMAND` rebuilds that pin; it
+does not move it. A merged framework PR reaches a deployment only when its
+operator moves the pin, so an agent never proposes `self-update.py` after a
+merge, and a session that does not run on an instance (a cloud session on this
+repo) has no stack to update at all. What self-update is for: images out of
+step with each other on the running instance — the stale gateway below.
+
 ### Which build is actually running
 
-A merge is not a deployment. Until `self-update.py` runs, every container keeps
-serving whatever was built last time — and that reads as a logic bug, because
+A merge is not a deployment. Until the deployment's pin moves and its stack is
+rebuilt from it, every container keeps serving whatever was built last time —
+and that reads as a logic bug, because
 behaviour the code no longer contains goes on happening. It has cost a
 debugging session twice.
 
@@ -201,12 +210,12 @@ does the opposite. That layer depends on no file in the repo, so
 freezes at whatever was current the day the layer was first built (this is how
 the runtime ended up months behind, on a version too old for a newly released
 model). Naming the version changes the `RUN` command, which invalidates the
-layer, which is what makes `self-update.py` actually deliver the upgrade.
+layer, which is what makes a rebuild actually deliver the upgrade.
 
 `.github/workflows/check-claude-code.yml` polls the npm registry daily and
 opens a bump PR against that ARG, closing any older still-open bump PR so a
 late merge cannot pin the version backwards. Merging one is a normal Tier 3
-merge followed by `python3 /workspace/scripts/self-update.py`.
+merge; it reaches a deployment with the next move of its framework pin.
 
 ## Claude sign-in monitoring
 

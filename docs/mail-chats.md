@@ -206,7 +206,22 @@ contact card and the autolink work on `("email", peer.address)`; the attention
 item is about the person and never the subject — its sender is the contact who
 owns the address, else the address itself. Not the display name the mail
 carried: anyone can type a name, and keying on it would let a stranger inherit
-a known person's priors, permits and spheres.
+a known person's priors, permits and spheres. The display name is only the
+item's *title* — for an address nobody holds, it reads `Bill Billing`, or, where
+a contact's e-mail domain covers the address, `Bill Billing (ACME GmbH)`, as the
+mail's notification does: the domain's person is who the item is filed under,
+not who wrote, and naming every mail through a domain (a mail provider, a large
+organisation) after it would say nothing on the home list.
+
+**A mail's sphere is never guessed.** A messenger chat with a known peer whose
+sphere nobody has said is taken for `friends`; a mail is not
+(`attention_store.CHANNEL_DEFAULT_SPHERE`). An address the address book knows
+says *who* writes, not *where they belong* — a contact filed for a sender of
+receipts or a whole domain is a shop or a bank as often as a friend, and as
+`friends` it would be let through during *Social*. Until its contact card or a
+correction names a sphere, such a mail is in `unknown`, which no mode admits by
+default. It is not *screened* (the badge for a sender nothing vouches for): the
+sender is known, only not placed.
 
 ### What never becomes a chat
 

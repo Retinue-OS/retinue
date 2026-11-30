@@ -714,7 +714,7 @@ Tier-3 across both the framework and the gateway services:
   gateway gets `NEWS_INGEST_URL` pointed at the web-gateway's `/internal/news`
   by default, plus an optional `NEWS_INGEST_TOKEN` passthrough.
 
-Takes effect on merge → `scripts/self-update.py` (rebuilds the gateway images).
+Takes effect once a deployment's framework pin includes the merge and its gateway images are rebuilt from it.
 
 ## Open implementation questions (to resolve during build)
 

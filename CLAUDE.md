@@ -486,9 +486,13 @@ Sibling compose services: `qlever-life` (the life store), `stt`
 (speech-to-text), the messenger gateways, `updater`, and with their
 profiles `traefik` (the public edge) and `forgejo` (the chambers' Git host:
 a chamber without a remote of its own pushes there, `docs/chambers.md`). This container is the
-`retinue` service; core agents and scripts are baked in at `/workspace`. After
-merging a Tier 3 PR, `python3 /workspace/scripts/self-update.py` rebuilds and
-restarts the stack via the updater sidecar. Claude sign-in is monitored by the
+`retinue` service; core agents and scripts are baked in at `/workspace`. **A
+merged framework PR is not deployed**: a deployment runs the framework commit
+its own repo pins, and moving that pin is the operator's step. So never propose
+`scripts/self-update.py` after a merge — it rebuilds and restarts the stack
+from the pinned commit, it does not move the pin; its one use is images out of
+step with each other (a gateway `/gateways` flags as not rebuilt), on the
+running instance itself. Claude sign-in is monitored by the
 framework — check `scripts/claude_auth.py status` and point the user at
 `/claude-auth`, never ad-hoc logins; before starting any extra `claude`
 process by hand, run `scripts/claude_auth.py refresh` so it cannot race the

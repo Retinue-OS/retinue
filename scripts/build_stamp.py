@@ -2,8 +2,9 @@
 """What code is this container actually running?
 
 A merge is not a deployment. The framework ships as five images built from one
-checkout, and `self-update.py` rebuilds them together — but until it runs, the
-running containers carry whatever was merged *last* time. Twice now that gap
+checkout — the commit the deployment pins — and a rebuild (`self-update.py`)
+builds them together; until the pin moves and they are rebuilt, the running
+containers carry whatever was built *last* time. Twice now that gap
 has looked exactly like a logic bug: a behaviour the code no longer contains
 kept happening, and the diagnosis cost a session each time. This module makes
 it a five-second check instead.

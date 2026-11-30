@@ -430,7 +430,8 @@ def test_the_contact_who_owns_the_address_decides(base, wg):
                                    subject="Invoice 7", text="Attached.")
     assert status == 200 and body["pushed"] is True, body
     item = _item(wg, chat_a)
-    assert item["sender"] == "ACME GmbH" and item["title"] == "ACME GmbH", item
+    # Filed under the organisation, titled by who wrote — as the push reads.
+    assert item["sender"] == "ACME GmbH" and item["title"] == "Bill Billing (ACME GmbH)", item
     assert item["importance"] == 4.5 and item["sphere"] == "customers", item
     assert item["unknown_sender"] is False, "a sender the address book places was screened"
     (args, _kw), = PUSHES
@@ -452,7 +453,11 @@ def test_the_contact_who_owns_the_address_decides(base, wg):
     # A wildcard domain covers what lies below it.
     key_b = "bank-root@mail.bank.example"
     _arrive(base, key_b, _party("noreply@mail.bank.example", "Your Bank"))
-    assert _item(wg, _chat_id(key_b))["sender"] == "The Bank"
+    bank_item = _item(wg, _chat_id(key_b))
+    assert bank_item["sender"] == "The Bank" and bank_item["title"] == "Your Bank (The Bank)"
+    # The Bank's card names no sphere: a mail is not taken for a friend's.
+    assert bank_item["sphere"] == ast.UNKNOWN_SPHERE, bank_item
+    assert bank_item["unknown_sender"] is False, "placed by the address book, so not screened"
 
     # A stranger who signs as someone with a prior and a permit inherits
     # neither: the address decides, never the name a mail gives itself.

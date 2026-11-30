@@ -96,7 +96,10 @@ sphere the profile was taught for them — keeps the importance of any direct me
 not the sphere a known peer would get, because nobody has said which one they
 belong to and “friends” would let whoever learns the number through during
 *Social*. It goes into a sphere of its own, `unknown`, which no mode admits:
-listed, carried by the next digest, never rung. Hey’s Screener, in the
+listed, carried by the next digest, never rung. A **mail** whose sender's
+sphere nobody has said lands there too, known sender or not: the `friends`
+guess is a messenger's, where writing takes the user's number
+(`docs/mail-chats.md`, "A mail's sphere is never guessed"). Hey’s Screener, in the
 vocabulary the model already has, and the way out is a **contact card** in the
 same details sheet — a name, the sphere they belong to, and any further
 spheres. Filing it names the chat, teaches the sender’s spheres, re-judges the
