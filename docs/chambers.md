@@ -61,6 +61,41 @@ mailbox-persona chamber, an operations/data chamber). Whatever the mix, each
 chamber describes itself through its own instructions rather than through
 `CLAUDE.md`.
 
+## Remotes — the shipped Forgejo
+
+Every chamber that is a git repository needs a remote for the commit-and-push
+sites (`refresh.py`, `contacts.py`, the dashboard's project edits, the
+letterbox) to work as intended. With the `forge` compose profile on (the
+default for new installs), the stack ships one:
+
+- At start, `scripts/forgejo-chambers.py` gives every chamber that is a
+  repository of its own, has a commit and has **no remote at all** a private
+  repository `retinue/<chamber>` in Forgejo, adds it as `origin` and pushes.
+  It runs in the background and waits for forgejo-init's token, so it never
+  delays start; its log is `/root/.retinue/forgejo-chambers.log`. If
+  `retinue/<chamber>` already exists (an earlier first push failed), it is
+  reused only while it is private, owned by `retinue` and still empty;
+  otherwise the chamber is left without a remote and the log says why.
+- The agents push as Forgejo's `retinue` account with a token
+  (`/run/forgejo/token`, stored as the git credential for
+  `http://forgejo-git:3000`, which bypasses the egress proxy). The account is no
+  administrator, so its token can neither act as anyone else nor change
+  Forgejo's settings. `forgejo-git` is a proxy in front of Forgejo that
+  removes the header Forgejo signs its owner in from; Forgejo itself is not
+  on the agents' network.
+- Chambers with a remote of their own (GitHub, Codeberg, …) keep it and are
+  never touched; so are linked chambers (`path` entries), the letterbox and
+  `_generated/`.
+- The user browses everything at `https://git.<RETINUE_DOMAIN>/`, signed in
+  by the dashboard's sign-in as `FORGEJO_OWNER_USER`, Forgejo's
+  administrator (deploy/traefik/README.md, "Forgejo's sign-in").
+- Forgejo is a second copy on the same disk, not a backup: a push mirror in
+  the repository's settings (to Codeberg, GitHub or another host) is.
+
+Without the `forge` profile, a chamber without a remote still commits
+locally, but each push fails; the letterbox then alerts after three failures
+in a row.
+
 ## Contacts — where a chamber keeps its people
 
 Every contact is one person stored in exactly one chamber

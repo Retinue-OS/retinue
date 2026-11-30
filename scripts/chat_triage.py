@@ -357,10 +357,16 @@ class TriageStore:
             e["followup"] = fu
             self._save()
 
-    def prune(self, keep: set[str]) -> None:
-        """Drop the entries of chats that are gone (deleted, merged away)."""
+    def prune(self, keep) -> None:
+        """Drop the entries of chats that are gone (deleted, merged away).
+
+        ``keep`` is a set of chat ids, or a test called with each id while
+        the store's lock is held — so a word an arrival turn writes while the
+        caller is still working out what is gone cannot slip past the test
+        and be dropped unseen."""
         with self.lock:
-            gone = [k for k in self._doc["entries"] if k not in keep]
+            test = keep if callable(keep) else keep.__contains__
+            gone = [k for k in self._doc["entries"] if not test(k)]
             for k in gone:
                 del self._doc["entries"][k]
             if gone:

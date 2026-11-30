@@ -201,6 +201,54 @@ def test_config_from_env():
     print("ok: config_from_env reads scopes and defaults to unrestricted")
 
 
+def test_owner_header_only_for_owner_credentials():
+    """The Forgejo owner header goes to a certificate or an unscoped user only.
+
+    A password scoped to a host (a connector, a scanner) must never sign in to
+    Forgejo as the owner, even on a host it is allowed on.
+    """
+    users = {"owner": APR1_SECRET, "scanner": APR1_SECRET}
+    scopes = {"scanner": {"git.example.org", "inbox.example.org"}}
+    kw = dict(scopes=scopes, owner_header="X-WEBAUTH-USER", owner_user="reto")
+    git = {"X-Forwarded-Host": "git.example.org"}
+
+    status, extra = decide({**git, "Authorization": basic("owner", "secret")}, users, **kw)
+    assert (status, extra) == (200, {"X-WEBAUTH-USER": "reto"}), (status, extra)
+
+    status, extra = decide({**git, CERT_HEADER: "MIIB..."}, users, **kw)
+    assert (status, extra) == (200, {"X-WEBAUTH-USER": "reto"}), (status, extra)
+
+    status, extra = decide({**git, "Authorization": basic("scanner", "secret")}, users, **kw)
+    assert (status, extra) == (200, {}), (status, extra)
+
+    status, extra = decide({**git, "Authorization": basic("owner", "wrong")}, users, **kw)
+    assert status == 401 and "X-WEBAUTH-USER" not in extra, (status, extra)
+
+    # Without a configured owner nothing is added (the pre-Forgejo behaviour).
+    status, extra = decide({**git, "Authorization": basic("owner", "secret")}, users,
+                           scopes=scopes)
+    assert (status, extra) == (200, {}), (status, extra)
+    print("ok: the owner header is given to owner credentials only")
+
+
+def test_owner_header_from_env():
+    saved = {k: os.environ.get(k) for k in ("FORGEJO_OWNER_USER",)}
+    try:
+        os.environ.pop("FORGEJO_OWNER_USER", None)
+        cfg = ga.config_from_env()
+        assert cfg["owner_header"] == "" and cfg["owner_user"] == "", cfg
+        os.environ["FORGEJO_OWNER_USER"] = "reto"
+        cfg = ga.config_from_env()
+        assert cfg["owner_header"] == "X-WEBAUTH-USER" and cfg["owner_user"] == "reto", cfg
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    print("ok: config_from_env names the owner only when FORGEJO_OWNER_USER is set")
+
+
 def main():
     test_apr1_vector()
     test_check_basic_auth_returns_username()
@@ -213,6 +261,8 @@ def main():
     test_decide_no_credential_still_challenges()
     test_certificate_is_never_scoped()
     test_config_from_env()
+    test_owner_header_only_for_owner_credentials()
+    test_owner_header_from_env()
     print("\nAll gateway auth scoping checks passed.")
 
 

@@ -141,6 +141,13 @@ Defines these core compose services:
   For a worked look at the named-graph half of that design, with
   queries run against a live store and its limits stated,
   see [Provenance by path](https://github.com/Retinue-OS/retinue-os-chamber/blob/main/writing/provenance-by-path.md).
+- **`traefik`** (the `edge` profile) — the public edge: TLS with Let's
+  Encrypt, the routes to the dashboard and the other public hosts, and the
+  sign-in in front of them. Routes from files in `deploy/traefik/edge/`; no
+  Docker socket. See [Public access](#public-access-the-shipped-traefik-and-forgejo).
+- **`forgejo`** and its one-shot **`forgejo-init`** (the `forge` profile) —
+  the chambers' own Git host: the remote for every chamber that has none, and
+  a web view of their files and history behind the dashboard's sign-in.
 
 A deployment can add further services in its override — for example a
 `qlever-static/`-based endpoint for one large, rarely-changing N-Triples file
@@ -160,8 +167,10 @@ Your chamber data lives in separate repositories and is cloned into the shared
 
 - [Docker](https://docs.docker.com/get-docker/) with Compose
 - A [Claude.ai](https://claude.ai) account (used to log in to Claude Code on first start)
-- A GitHub personal access token with `repo` scope (for cloning and pushing the mounted chambers)
-- A repository for each private chamber you want to mount (declared in `chambers.json`)
+- A server reachable from the internet on ports 80 and 443, for the shipped
+  Traefik (see [Public access](#public-access-the-shipped-traefik-and-forgejo))
+- Only for chambers kept on GitHub: a GitHub personal access token with `repo`
+  scope. Chambers without a remote get one in the shipped Forgejo.
 
 ## Installation
 
@@ -175,10 +184,45 @@ Edit `.env` and fill in your values:
 
 ```
 ANTHROPIC_API_KEY=sk-ant-...
-GITHUB_TOKEN=ghp_...
+COMPOSE_PROFILES=edge,forge
+RETINUE_DOMAIN=203-0-113-7.nip.io
 TRAEFIK_BASIC_AUTH_USERS=user:$$apr1$$...$$...
+FORGEJO_OWNER_USER=owner
 SIGNAL_ACCOUNT=+15551234567
 ```
+
+### Public access: the shipped Traefik and Forgejo
+
+Two compose profiles, both on in `.env.example`, give a fresh server
+everything it needs to be reached from a phone:
+
+- **`edge`: Traefik.** Terminates TLS with Let's Encrypt certificates
+  (TLS-ALPN challenge, over port 443) and routes the public host names to the
+  services: the dashboard at `RETINUE_DOMAIN`, the letterbox at `inbox.`,
+  Forgejo at `git.`, the Ask-Ara connector at `ara.` (with `ARA_MCP_ENABLED`)
+  and SMS at `sms.` (with the `sms` profile). Its routes are files in
+  [`deploy/traefik/edge/`](deploy/traefik/edge/), rendered for
+  `RETINUE_DOMAIN` at start; it does not read the Docker socket. Every route
+  but SMS's goes through the same sign-in: a client certificate or the
+  basic-auth password.
+- **`forge`: Forgejo**, the chambers' own Git host. Every chamber that is a
+  repository without a remote gets a private repository there as `origin`,
+  pushed by the agents as the `retinue` account
+  ([`scripts/forgejo-chambers.py`](scripts/forgejo-chambers.py)); chambers
+  with a remote of their own keep it. At `https://git.<RETINUE_DOMAIN>/` the
+  dashboard's sign-in opens Forgejo as `FORGEJO_OWNER_USER`, its
+  administrator, to browse files, history and diffs. It is a second copy on
+  the same disk, not a backup: add a push mirror to Codeberg, GitHub or
+  another host in the repository's settings.
+
+`RETINUE_DOMAIN` needs no registration: `203-0-113-7.nip.io` resolves to
+203.0.113.7, and so does every subdomain of it. With a domain of your own,
+point the name and its wildcard (`*.retinue.example.com`) at the server.
+
+A host that already runs a reverse proxy leaves `edge` out of
+`COMPOSE_PROFILES`, or keeps it behind that proxy with TLS passthrough; see
+[`deploy/traefik/README.md`](deploy/traefik/README.md), "Hosts that already
+run a proxy".
 
 ### Claude-compatible model gateways
 
@@ -290,9 +334,12 @@ prompt entirely. Mechanics:
   *optional* (`VerifyClientCertIfGiven`), so existing password access is unchanged.
 - Issue a browser `.p12` with `scripts/gen-client-cert.sh` (creates the CA on first
   run). Optionally pin the certificate's CN via `GATEWAY_CLIENT_CERT_CN`.
-- One-time Traefik wiring (a file-provider TLS option + the client CA) is described
-  in [`deploy/traefik/README.md`](deploy/traefik/README.md) — TLS options cannot be
-  set through Docker labels, so they live there.
+- The shipped Traefik turns the option on by itself once
+  `deploy/traefik/dynamic/retinue-client-ca.crt` exists (restart `traefik`).
+  A Traefik of your own needs a one-time wiring (a file-provider TLS option +
+  the client CA), described in
+  [`deploy/traefik/README.md`](deploy/traefik/README.md) — TLS options cannot
+  be set through Docker labels, so they live there.
 
 ## Messaging accounts
 
@@ -956,9 +1003,10 @@ edge wiring without forking the framework:
 2. Copy [`docker-compose.override.example.yml`](docker-compose.override.example.yml)
    to `docker-compose.override.yml` (Compose merges it automatically; it is
    git-ignored). It bind-mounts your `chambers.json` over the shipped example and
-   supplies the deployment-specific bits the base compose leaves out: the public
-   Traefik router/host rule and basic-auth/client-cert middlewares, the external
-   `web` network, and any published QLever host ports.
+   supplies the deployment-specific bits the base compose leaves out: any
+   published QLever host ports, and — only for a host that runs its own Traefik
+   instead of the shipped one — the router labels, basic-auth/client-cert
+   middlewares and the external `web` network.
 
 A typical deployment lives in its own repo that pins `retinue-os/retinue` as a git
 submodule (reproducible) and contains that override, `chambers.json`, and `.env`.

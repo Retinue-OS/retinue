@@ -1,10 +1,17 @@
 # Deployment override (example) — copy to docker-compose.override.yml.
 #
 # The base docker-compose.yml is deployment-neutral. A deployment supplies its
-# own content and edge wiring here: the real chambers.json, the public Traefik
-# router (host rule + client-cert/basic-auth middlewares), the external `web`
-# network, and any published QLever host ports. Compose merges this file
-# automatically; it is git-ignored so each host keeps its own copy.
+# own content here: the real chambers.json and any published QLever host ports.
+# Compose merges this file automatically; it is git-ignored so each host keeps
+# its own copy.
+#
+# The public edge ships with the base: Traefik (the `edge` profile) routes
+# RETINUE_DOMAIN and its subdomains from deploy/traefik/edge/ and ignores the
+# labels below. They are for a host that runs a Traefik of its OWN instead
+# (`edge` left out of COMPOSE_PROFILES; deploy/traefik/README.md, "Expert:
+# route from the host's Traefik"): its router (host rule + client-cert/basic-
+# auth middlewares) and the external `web` network. A deployment on the
+# shipped edge drops the `labels:` and the `web` network from its copy.
 #
 # A typical deployment lives in its own repo that pins retinue-os/retinue as a git
 # submodule and contains this override, its chambers.json, and its .env.

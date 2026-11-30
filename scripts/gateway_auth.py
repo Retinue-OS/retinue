@@ -239,7 +239,8 @@ def _cn_matches(info_header: str, allowed_cn: str) -> bool:
 def decide(headers, users, *, cert_header: str, cert_info_header: str,
            allowed_cn: str = "", realm: str = "Retinue",
            scopes: dict | None = None,
-           host_header: str = "X-Forwarded-Host"):
+           host_header: str = "X-Forwarded-Host",
+           owner_header: str = "", owner_user: str = ""):
     """Forward-auth decision.
 
     ``headers`` is a mapping-like object (case-insensitive ``.get``) of the
@@ -250,7 +251,17 @@ def decide(headers, users, *, cert_header: str, cert_info_header: str,
     for a password — preserving basic auth as the fallback when no certificate is
     installed; 403 rejects a credential that is valid but not for this host (see
     ``scopes``) or a certificate whose CN is not allowed.
+
+    ``owner_header``/``owner_user`` name the owner to a service that signs its
+    user in from a proxy header (the shipped Forgejo: ``X-WEBAUTH-USER``). On
+    a 200 for an *owner* credential (a client certificate, or a basic-auth user
+    with no host scope) the response carries ``owner_header: owner_user``;
+    Traefik copies it onto the request (``authResponseHeaders``). A scoped
+    user, whatever host it is allowed on, never gets it: a password handed to
+    a connector or a scanner must not open the owner's repositories. Both
+    empty (the default) adds nothing.
     """
+    owner = {owner_header: owner_user} if owner_header and owner_user else {}
     # 1. Client certificate (already CA-verified by Traefik if present).
     #
     # SECURITY: we trust the mere presence of this header. That is safe because
@@ -270,7 +281,7 @@ def decide(headers, users, *, cert_header: str, cert_info_header: str,
     if cert.strip():
         info = headers.get(cert_info_header, "") or ""
         if _cn_matches(info, allowed_cn):
-            return 200, {}
+            return 200, dict(owner)
         # A certificate was presented but its CN is not allowed: reject outright
         # rather than fall back to a password prompt.
         return 403, {}
@@ -280,7 +291,7 @@ def decide(headers, users, *, cert_header: str, cert_info_header: str,
     if user is not None:
         host = headers.get(host_header, "") or headers.get("Host", "") or ""
         if host_allowed(user, host, scopes or {}):
-            return 200, {}
+            return 200, ({} if (scopes or {}).get(user) else dict(owner))
         # Correct password, wrong router. A 401 would only make the browser
         # re-offer the same credential, so refuse outright.
         return 403, {}
@@ -309,4 +320,9 @@ def config_from_env() -> dict:
         ),
         "allowed_cn": os.environ.get("GATEWAY_CLIENT_CERT_CN", ""),
         "realm": os.environ.get("GATEWAY_AUTH_REALM", "Retinue"),
+        # The shipped Forgejo's owner (deploy/traefik/edge/forgejo.yml). The
+        # header is only ever copied onto Forgejo's router; elsewhere Traefik
+        # drops it with the rest of /auth's answer.
+        "owner_header": "X-WEBAUTH-USER" if os.environ.get("FORGEJO_OWNER_USER") else "",
+        "owner_user": os.environ.get("FORGEJO_OWNER_USER", ""),
     }

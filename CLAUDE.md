@@ -483,7 +483,9 @@ checkout.
 ## Notes on environment
 
 Sibling compose services: `qlever-life` (the life store), `stt`
-(speech-to-text), the messenger gateways, `updater`. This container is the
+(speech-to-text), the messenger gateways, `updater`, and with their
+profiles `traefik` (the public edge) and `forgejo` (the chambers' Git host:
+a chamber without a remote of its own pushes there, `docs/chambers.md`). This container is the
 `retinue` service; core agents and scripts are baked in at `/workspace`. **A
 merged framework PR is not deployed**: a deployment runs the framework commit
 its own repo pins, and moving that pin is the operator's step. So never propose

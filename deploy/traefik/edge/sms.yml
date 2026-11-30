@@ -1,0 +1,34 @@
+# Shipped Traefik: SMS at sms.<domain> (rendered with the `sms` profile).
+#
+# The phone reaches two things over public HTTPS: sms-server's mobile API
+# (registration and queued sends) and sms-gateway's POST /webhook (each
+# received SMS). Neither gets the dashboard's sign-in or client-certificate
+# option: the app can present neither, and each route has its own secret (the
+# private token for registration, the HMAC signing key for the webhook). The
+# webhook router is kept to the exact path: the gateway's other routes are
+# internal. In the app: API URL https://sms.<domain>/api/mobile/v1; in .env:
+# SMS_WEBHOOK_URL=https://sms.<domain>/webhook. See docs/messaging.md.
+http:
+  routers:
+    sms-mobile:
+      rule: "Host(`sms.@RETINUE_DOMAIN@`) && PathPrefix(`/api/mobile/`)"
+      entryPoints: [websecure]
+      service: sms-mobile
+      tls:
+        certResolver: retinue
+    sms-webhook:
+      rule: "Host(`sms.@RETINUE_DOMAIN@`) && Path(`/webhook`) && Method(`POST`)"
+      entryPoints: [websecure]
+      service: sms-webhook
+      tls:
+        certResolver: retinue
+
+  services:
+    sms-mobile:
+      loadBalancer:
+        servers:
+          - url: "http://sms-server:3000"
+    sms-webhook:
+      loadBalancer:
+        servers:
+          - url: "http://sms-gateway:8095"

@@ -320,14 +320,16 @@ whatever that stamp says.
 
 **Setup.**
 
-1. In `.env`: `COMPOSE_PROFILES=sms`, `SMS_GATEWAY_BASE_URL=http://sms-gateway:8095`
+1. In `.env`: add `sms` to `COMPOSE_PROFILES` (e.g. `edge,forge,sms`), `SMS_GATEWAY_BASE_URL=http://sms-gateway:8095`
    (this is what enrols the channel on `/sends`, `/gateways`, the chat surface
    and the monitor), `SMS_DB_PASSWORD`, `SMS_SERVER_PRIVATE_TOKEN`,
    `SMS_GATEWAY_TOKEN` and `SMS_ACCOUNT` (see `.env.example`).
-2. Route `sms.<domain>` in `docker-compose.override.yml`: `PathPrefix(/api/mobile/)`
-   to `sms-server:3000` and exactly `POST /webhook` to `sms-gateway:8095`, both
-   over HTTPS and without the dashboard's auth middlewares (example in
-   `docker-compose.override.example.yml`).
+2. Route `sms.<domain>`: `PathPrefix(/api/mobile/)` to `sms-server:3000` and
+   exactly `POST /webhook` to `sms-gateway:8095`, both over HTTPS and without
+   the dashboard's auth middlewares. The shipped Traefik (the `edge` profile)
+   does this by itself with the `sms` profile on, at `sms.<RETINUE_DOMAIN>`
+   (`deploy/traefik/edge/sms.yml`); a Traefik of your own needs the labels in
+   `docker-compose.override.example.yml`.
 3. In the app: Settings → Cloud Server → API URL
    `https://sms.<domain>/api/mobile/v1`, Private Token =
    `SMS_SERVER_PRIVATE_TOKEN`, and — to keep the vendor out entirely (below) —
