@@ -6633,8 +6633,9 @@ def _fetch_gateway_health(gw: dict) -> dict:
 def _stale_build_note(health: dict) -> str | None:
     """Say that a gateway is running older code than the dashboard — or None.
 
-    A merge is not a deployment: `self-update.py` rebuilds all the images, and
-    until it runs a gateway keeps serving whatever was built last time. That
+    A merge is not a deployment, and an image can also miss a rebuild its
+    siblings had: until it is rebuilt, a gateway keeps serving whatever was
+    built last time. That
     reads as a logic bug, because the behaviour the code no longer contains
     goes on happening; it has cost a debugging session twice. The digests make
     it visible, since the retinue container and every messenger gateway bake
