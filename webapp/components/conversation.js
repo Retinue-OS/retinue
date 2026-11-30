@@ -4069,7 +4069,7 @@ const CSS = `
      holding its content height and pushing the composer below the visible
      edge. Centred with auto margins, not justify-content, so a squeezed body
      clips at the bottom and scrolls, instead of losing its top unreachably. */
-  .empty { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  .empty { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain;
            display: flex; flex-direction: column; align-items: center;
            gap: 6px; color: var(--muted, #8b93a3); text-align: center; padding: 24px 12px; }
   .empty > :first-child { margin-top: auto; }
@@ -4090,7 +4090,10 @@ const CSS = `
   .empty p { margin: 0; max-width: 32ch; }
 
   /* ── Thread ────────────────────────────────────────────────────────────── */
-  .thread { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  /* Vertical overscroll only: where this element is a pane of a swipe strip
+     (the chat page's companion), a sideways swipe over the messages must
+     chain on to the strip — \`contain\` on both axes would swallow it. */
+  .thread { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain;
             display: flex; flex-direction: column; gap: 12px; padding: 12px 2px; }
   /* An open thread takes the whole frame, which on a wide display is far wider
      than a comfortable line. Centre the messages and the composer in a reading
@@ -4204,6 +4207,11 @@ const CSS = `
   /* ── Composer ──────────────────────────────────────────────────────────── */
   .composer { flex: none; margin-top: 4px; padding-top: 10px;
               border-top: 1px solid var(--line, rgba(231, 235, 242, .08)); }
+  /* One surface, one gesture: a sideways swipe over the field or a button
+     does not pan a swipe strip this element sits in (the chat page's panes);
+     the thread above is the surface that swipes. On the controls too, since
+     the scrolling textarea would otherwise re-enable panning for itself. */
+  .composer, .composer :is(textarea, button, input, label, select) { touch-action: pan-y pinch-zoom; }
   .row { display: flex; gap: 6px; align-items: flex-end; }
   .field { flex: 1; min-width: 0; position: relative; display: flex; }
   .row textarea { flex: 1; min-width: 0; min-height: 40px; max-height: 35vh; background: var(--card-2, #1c2230);
