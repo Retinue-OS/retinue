@@ -143,11 +143,20 @@ The same gateway also backs the conversation-tabs card with a small JSON API
 - `GET  /conversations?all=1`         — list of all threads.
 - `GET  /conversations/<id>`          — one thread with its messages.
 - `POST /conversations`               — open a thread (`{"message": "..."}`,
-  optional `kind: "chat"|"edit"`, `project: <uri>`, `project_title`).
+  optional `kind: "chat"|"edit"`, `project: <uri>`, `project_title`;
+  inside the Android shell `shell_health_sync: {id}`, below).
 - `GET  /projects/item?id=<uri>`      — a project's raw Markdown + `sha256`.
 - `POST /projects/item`               — save a project file
   (`{id, content, base_sha}`; 409 with the current content on a conflict).
-- `POST /conversations/<id>/messages` — reply in a thread.
+- `POST /conversations/<id>/messages` — reply in a thread (with
+  `shell_health_sync: {id}` too).
+- `POST /shell-health-sync/<id>`      — the final outcome of the phone's
+  health sync a message started (`{state, count?, error?, reason?}`). Inside
+  the Android shell (RetinueShell/8) both message posts ask the phone to
+  sync Health Connect as they leave and name that sync; the page relays its
+  outcome here, and a turn that needs the data waits on it with
+  `scripts/health-sync-wait.py`. Never holds the send back.
+  `docs/dashboard.md`, "A sync with every message".
 - `POST /conversations/transcribe`    — voice input: POST recorded audio (raw
   body, MediaRecorder MIME type in `Content-Type`); returns `{"text","lang"}`.
 - `POST /conversations/<id>/read`     — clear a thread's unread badge.
