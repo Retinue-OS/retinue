@@ -218,9 +218,16 @@ class Config:
 # --------------------------------------------------------------------------- #
 # IMAP helpers
 # --------------------------------------------------------------------------- #
+# A socket timeout for every IMAP connection: a server that stops answering
+# mid-session fails the call instead of holding it (and whoever waits on it)
+# for good.
+IMAP_TIMEOUT_SECONDS = float(os.environ.get("EMAIL_IMAP_TIMEOUT_SECONDS", "") or "60")
+
+
 def imap_connect(cfg):
     ctx = ssl.create_default_context()
-    M = imaplib.IMAP4_SSL(cfg.imap_host, cfg.imap_port, ssl_context=ctx)
+    M = imaplib.IMAP4_SSL(cfg.imap_host, cfg.imap_port, ssl_context=ctx,
+                          timeout=IMAP_TIMEOUT_SECONDS)
     try:
         M.login(cfg.user, cfg.password)
     except imaplib.IMAP4.error as e:
