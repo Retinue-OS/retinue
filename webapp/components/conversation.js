@@ -985,10 +985,13 @@ function clearPosition() {
   try { localStorage.removeItem(POSITION_KEY); } catch (_e) { /* ignore */ }
 }
 
-// The ✕ on the bar: stop for good, and forget the place.
+// The ✕ on the bar: stop for good, and forget the place — a thread's place.
+// A surface's reading kept none, so the thread place saved before it stays.
+// Read before the stop, which forgets what was playing.
 function closePlayer() {
+  const external = !!(PLAYING && PLAYING.external);
   READER.stop();
-  clearPosition();
+  if (!external) clearPosition();
 }
 
 // Every reader transition lands here (and a tick every quarter second while

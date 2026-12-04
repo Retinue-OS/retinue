@@ -15,7 +15,8 @@ a scripted DOM and a scripted speechSynthesis, this pins:
     player in place (onReadingChange), and another message's reading takes
     the player over;
   * a chat reading keeps no position across page loads (the thread's saved
-    place is not touched), and no bar offers it as a thread to open;
+    place is not touched, not even by the bar's close), and no bar offers it
+    as a thread to open;
   * the chat pane's bar (`only`, here=chat:<id>) shows the chat's readings
     and no thread's; a thread's bar on the same page leaves a chat reading to
     it, and names it, unlinked, where there is no such bar.
@@ -242,6 +243,26 @@ await ok("the chat pane's bar shows the chat's reading; a thread's bar leaves it
   chat.isConnected = false;
   assert.ok(thread.shadowRoot._host.innerHTML.includes('class="player"'), 'back once the chat bar is gone');
   thread.disconnectedCallback();
+});
+
+await ok("the bar's close stops a chat reading and keeps the thread's saved place", () => {
+  const bar = new Bar();
+  bar.setAttribute('here', 'chat:s1');
+  bar.setAttribute('only', '');
+  let onClick = null;
+  bar.shadowRoot = null;
+  bar.attachShadow();
+  bar.shadowRoot._host.addEventListener = (type, fn) => { if (type === 'click') onClick = fn; };
+  bar.connectedCallback();
+  assert.ok(conv.readingOf('chat:s1', 'b').loaded, 'a chat reading is in the player');
+  assert.ok(onClick, 'the bar listens for its buttons');
+  onClick({ target: { closest: (s) => (s === '[data-p-close]' ? {} : null) } });
+  assert.ok(!conv.readingOf('chat:s1', 'b').loaded, 'stopped');
+  assert.equal(node('b').btn.textContent, '\u{1F50A}');
+  assert.ok(stored.has('retinue-voice-position'), "the close keeps the thread's saved place");
+  const kept = JSON.parse(stored.get('retinue-voice-position'));
+  assert.equal(kept.conv, 't9', "the thread's saved place survives the close");
+  bar.disconnectedCallback();
 });
 
 console.log(`${passed} checks passed`);
