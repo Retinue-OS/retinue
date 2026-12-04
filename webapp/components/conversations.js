@@ -983,8 +983,15 @@ const CSS = `
      the card is wide — where the list also shows every thread, not five (see
      _shownThreads). So the room is used in both directions instead of five rows
      being stretched across a desktop column. align-content: start keeps a short
-     list at its natural height rather than blowing the tiles up. */
+     list at its natural height rather than blowing the tiles up.
+
+     grid-auto-rows: max-content is load-bearing: a swipe wrapper clips
+     (overflow: hidden), so its automatic minimum height is zero, and an auto
+     row may shrink to that. Once the tiles outgrow the scroller — a page or
+     two of "Load more" on the Archived tab — the rows were squeezed into the
+     visible height as thin bars instead of the list scrolling. */
   .tabs { flex: 1; min-height: 0; display: grid; align-content: start;
+          grid-auto-rows: max-content;
           grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
           gap: 8px; padding: 2px; }
   /* The header's view toggle (base.js) forces a single full-width column. */
