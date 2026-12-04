@@ -376,7 +376,12 @@ docstring). Pieces:
   sender labels in groups, the
   author on every outbound bubble (you / Ara / your phone), inline media
   (images with a lightbox, voice-note and video players — see the Message
-  contract below), a live composer (send, shared draft, one-tap clear ✕,
+  contract below), **Copy** and **🔊 read aloud** beside every bubble's time
+  that has words (a thread answer's two controls: the text as it stands on the
+  clipboard, and a reading in the page's one player — `readAloud` in
+  `components/conversation.js` — with its bar above the chat's composer,
+  `<retinue-read-aloud here="chat:<id>" only>`; a chat reading keeps no
+  position across page loads), a live composer (send, shared draft, one-tap clear ✕,
   dictation, file attach — any type, picked or pasted; images are downscaled
   client-side),
   quick-pattern chips,
