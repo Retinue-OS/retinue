@@ -381,7 +381,9 @@ docstring). Pieces:
   client-side),
   quick-pattern chips,
   and the companion pane — swipe between panes on a phone, a draggable
-  splitter on a wide screen. The composer row is the conversation composer's
+  splitter on a wide screen. The swipe surface is the thread (the messages);
+  the composer's field and buttons do not swipe (`touch-action: pan-y`), so no
+  surface is both pressed and swiped. The composer row is the conversation composer's
   row: mic on the left, send on the right, both always there, and the paperclip
   inside the text field (whose chooser is also the camera on a phone) — one
   layout across both surfaces, and one place to reach for each affordance.

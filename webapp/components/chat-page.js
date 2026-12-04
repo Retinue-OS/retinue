@@ -6431,7 +6431,10 @@ const CSS = `
   }
 
   /* ── The mirror ──────────────────────────────────────────────────────────── */
-  .thread { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  /* The thread contains vertical overscroll only: a sideways swipe over the
+     messages is the phone's way between the panes, and \`contain\` on both
+     axes would stop it chaining to the strip (.panes). */
+  .thread { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain;
             display: flex; flex-direction: column; gap: 10px; padding: 12px 2px; }
   .day-sep, .unread-sep { display: flex; align-items: center; gap: 10px;
                           color: var(--muted, #8b93a3); font-size: .72rem; margin: 4px 0; }
@@ -6653,6 +6656,14 @@ const CSS = `
     background: var(--accent, #6ea8fe); opacity: 1; }
   .grip:focus-visible { outline: none; }
   .composer { flex: none; padding: 2px 2px 2px; }
+  /* One surface, one gesture: what is pressed or typed into does not also
+     switch panes. A sideways swipe over the composer's controls stays put
+     (the thread above is where the panes swipe); set on the controls
+     themselves too, since a scrolling field (the textarea) would otherwise
+     re-enable panning for its own subtree. The chips row is a sideways
+     scroller of its own and keeps its pan. */
+  .composer, .composer :is(textarea, button, input, label, select) { touch-action: pan-y pinch-zoom; }
+  .composer :is(.chips, .qchip) { touch-action: auto; }
   /* A chat that cannot be written to (_canSend): the server's reason in the
      composer's place, one quiet line under the thread. */
   .composer-off { flex: none; padding: 8px 4px 4px;
