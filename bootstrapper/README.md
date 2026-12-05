@@ -10,8 +10,12 @@ chambers and itself.
   runtime dependencies. It installs what it needs (git, curl, Docker) on
   first use.
 - **No configuration of its own.** Everything it changes belongs to the
-  instance: `.env`, `chambers.json`, `docker-compose.override.yml` (only
-  created when there is none) and the Compose project. The instance is found by
+  instance: `.env`, `chambers.json`, `docker-compose.override.yml` and the
+  Compose project. It writes the override only when there is none or when the
+  file still starts with its own first line (`# Written by
+  retinue-bootstrapper`); then it mounts `chambers.json` and passes the
+  variables chambers name in `url_env` into `retinue`. Delete that line to
+  keep the file to yourself. The instance is found by
   `--dir` (default `/opt/retinue`). Replacing the binary loses nothing.
 - **No calling home.** It reaches the network only for an action you start:
   installing, or an update.
@@ -38,8 +42,10 @@ What the parts do:
 
 - `-L 8787:/run/retinue-bootstrapper.sock` forwards port 8787 on your
   computer to the bootstrapper's Unix socket on the server. The socket is
-  readable by root only, so neither the network nor the agents' containers
-  can reach the page. If 8787 is taken on your computer, change both `8787`s;
+  open to root only (and, when started through `sudo`, to the user who logged
+  in, since sshd connects the forward as that user), so neither the network
+  nor the agents' containers can reach the page. A second bootstrapper on the
+  same socket refuses to start while the first runs. If 8787 is taken on your computer, change both `8787`s;
   `ExitOnForwardFailure` makes ssh stop rather than run without the forward.
 - `S=sudo` is used only when you log in as a user other than root
   (minimal root-only images have no `sudo`). `-t` gives `sudo` a terminal for
@@ -64,8 +70,8 @@ the browser.
 |---|---|
 | Overview | Install (git, curl, Docker with Compose, the Retinue checkout); Start / apply changes, Restart, Stop; updates; the containers' state |
 | Essentials | The domain (with a nip.io name from the server's address offered), the profiles (`edge` Traefik, `forge` Forgejo, `sms`), the Let's Encrypt e-mail, Forgejo's owner, the dashboard's password sign-in (hashed as `$apr1$`) |
-| Gateways | Every `*-gateway` service: its settings, and **Remove**, which stops it, clears its variables in `.env` and empties its volumes (session keys included) after you type its name |
-| Chambers | `chambers.json`: add (a new empty chamber, a Git URL, a `url_env`, a `path`), update (`git pull` inside Retinue), remove (optionally deleting its files) |
+| Gateways | Every `*-gateway` service (and further accounts, `*-gateway-<account>`): its settings, and **Remove**, which stops it, clears its variables in `.env` (those with its prefix, such as `SIGNAL_`; for a further account those ending in `_<ACCOUNT>`) and empties its volumes (session keys included) after you type its name. Variables that further accounts share with the shipped gateway, mail's `EMAIL_` settings and volumes another gateway also mounts are kept |
+| Chambers | `chambers.json`: add (a new empty chamber, a Git URL, a `url_env`, a `path`), update (`git pull` inside Retinue), remove (with its directory in the chambers volume, after you type its name; a `path` chamber's folder in the checkout stays) |
 | All settings | Every key in `.env.example`, grouped by its sections, with the comment above it as help. Secret values are never sent to the page |
 | Steps | The long steps and their logs |
 
@@ -74,8 +80,9 @@ Long steps (installing, building, updating) run detached with a log under
 them off; reconnect with the same line to follow them again. One step runs at
 a time.
 
-On the first Save of the essentials it generates `UPDATER_TOKEN` and
-`CHAT_ERASE_TOKEN` if they are unset. When you switch `edge` on it sets
+On the first Save of the essentials it generates what is unset of
+`UPDATER_TOKEN`, `CHAT_ERASE_TOKEN`, the LiteLLM database's password and
+`DATABASE_URL`, `LITELLM_MASTER_KEY` and `LITELLM_SALT_KEY`. When you switch `edge` on it sets
 `EDGE_PROXY_PEERS=traefik`, and when you switch it off it removes that value
 again: a name that does not resolve would make the dashboard refuse every
 send and approval.

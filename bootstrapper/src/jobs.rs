@@ -119,7 +119,9 @@ impl Jobs {
             .take(5)
             .collect::<Vec<_>>()
             .join("-");
-        let id = format!("{}-{}", crate::util::now(), slug);
+        // The random part keeps two runs started within the same second
+        // apart: a reused id would inherit the earlier run's exit marker.
+        let id = format!("{}-{}-{}", crate::util::now(), slug, crate::util::random_hex(3));
         let sh = self.path(&id, "sh");
         let exit = self.path(&id, "exit");
         let body = format!(

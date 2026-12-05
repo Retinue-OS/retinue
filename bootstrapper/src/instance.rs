@@ -2,10 +2,10 @@
 //! its files, Docker, the Compose project and the scripts for the long steps.
 
 use crate::envfile::EnvFile;
-use crate::util::{has_command, run, sh_quote};
+use crate::util::{run, sh_quote};
 use serde_json::{json, Value};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub const OVERRIDE_MARK: &str = "# Written by retinue-bootstrapper";
 
@@ -95,8 +95,9 @@ impl Instance {
     }
 
     /// Files Compose needs before the first start: a chambers manifest of
-    /// the instance's own, and an override that mounts it (the base compose
-    /// mounts the example manifest). An override that exists is left alone.
+    /// the instance's own, an override that mounts it (the base compose
+    /// mounts the example manifest), and `.env`. An override of the
+    /// operator's own is left alone.
     pub fn ensure_files(&self) -> Result<Vec<String>, String> {
         let mut notes = vec![];
         let chambers = self.chambers_path();
@@ -104,22 +105,86 @@ impl Instance {
             crate::chambers::save(&chambers, &json!({ "chambers": [] }))?;
             notes.push("created chambers.json (no chambers yet)".to_string());
         }
-        let ov = self.override_path();
-        if !ov.exists() {
-            let text = format!(
-                "{OVERRIDE_MARK}: mounts this instance's chambers.json over the\n\
-                 # example manifest. Add your own changes below; the bootstrapper only\n\
-                 # writes this file when there is none.\n\
-                 services:\n  retinue:\n    volumes:\n      - ./chambers.json:/workspace/chambers.json:ro\n"
-            );
-            crate::util::write_atomic(&ov, &text, 0o644).map_err(|e| format!("{}: {e}", ov.display()))?;
-            notes.push("created docker-compose.override.yml".to_string());
+        let url_envs = crate::chambers::url_envs(&crate::chambers::load(&chambers)?);
+        if self.sync_override(&url_envs)? {
+            notes.push("wrote docker-compose.override.yml".to_string());
         }
         if !self.env_path().exists() {
-            self.save_env(&EnvFile::parse("# Settings of this Retinue instance (see .env.example).\n"))?;
+            self.save_env(&EnvFile::parse("# Settings of this Retinue instance (see .env.example).
+"))?;
             notes.push("created .env".to_string());
         }
         Ok(notes)
+    }
+
+    /// The override the bootstrapper writes: it mounts chambers.json and
+    /// passes the variables the manifest names in `url_env` into `retinue`,
+    /// whose environment is an allowlist.
+    pub fn override_text(url_envs: &[String]) -> String {
+        let mut text = format!(
+            "{OVERRIDE_MARK}, which rewrites it while this first line
+             # stays. To make changes of your own, delete this line: from then on the
+             # bootstrapper leaves the file alone and tells you what to add.
+             #
+             # It mounts this instance's chambers.json over the example manifest and
+             # passes the variables chambers.json names in url_env into retinue.
+             services:
+  retinue:
+    volumes:
+      - ./chambers.json:/workspace/chambers.json:ro
+"
+        );
+        if !url_envs.is_empty() {
+            text.push_str("    environment:
+");
+            for k in url_envs {
+                text.push_str(&format!("      - {k}
+"));
+            }
+        }
+        text
+    }
+
+    /// Whether the override is the bootstrapper's (or there is none yet).
+    fn override_is_ours(&self) -> bool {
+        match fs::read_to_string(self.override_path()) {
+            Ok(text) => text.starts_with(OVERRIDE_MARK),
+            Err(_) => !self.override_path().exists(),
+        }
+    }
+
+    /// Refuse url_env variables an override of the operator's own does not
+    /// pass through: the entrypoint would find no URL and stop.
+    pub fn check_override(&self, url_envs: &[String]) -> Result<(), String> {
+        if self.override_is_ours() {
+            return Ok(());
+        }
+        let text = fs::read_to_string(self.override_path()).unwrap_or_default();
+        let missing: Vec<&String> = url_envs.iter().filter(|k| !text.contains(k.as_str())).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let names: Vec<&str> = missing.iter().map(|k| k.as_str()).collect();
+        Err(format!(
+            "Retinue only sees the variables its environment names. Add {} under services › retinue › environment in docker-compose.override.yml (as `- {}`), then save this chamber again.",
+            names.join(", "),
+            names[0]
+        ))
+    }
+
+    /// Write the bootstrapper's override when it is ours and differs.
+    /// Returns whether it wrote the file.
+    pub fn sync_override(&self, url_envs: &[String]) -> Result<bool, String> {
+        if !self.override_is_ours() {
+            return self.check_override(url_envs).map(|_| false);
+        }
+        let ov = self.override_path();
+        let text = Self::override_text(url_envs);
+        if fs::read_to_string(&ov).ok().as_deref() == Some(text.as_str()) {
+            return Ok(false);
+        }
+        crate::util::write_atomic(&ov, &text, 0o644).map_err(|e| format!("{}: {e}", ov.display()))?;
+        Ok(true)
     }
 
     /// Whether the override mounts chambers.json (a text check: the file is
@@ -146,11 +211,23 @@ impl Instance {
         v4
     }
 
-    /// The gateways: services named `<something>-gateway`, with the
-    /// variables and volumes each one owns.
-    pub fn gateways(&self, env: &EnvFile) -> Result<Vec<Value>, String> {
+    /// The gateways: services named `<family>-gateway` (shipped) or
+    /// `<family>-gateway-<account>` (a further account in the override),
+    /// with the settings and volumes that belong to each.
+    ///
+    /// Settings belong by name, not by the resolved environment: the
+    /// gateways that load `env_file: .env` see every variable there. A
+    /// family's variables start with its prefix (`SIGNAL_`, and for mail
+    /// `MAIL_` plus the `EMAIL_` account settings); a further account's end
+    /// in `_<ACCOUNT>`. `example_keys` are the names `.env.example` lists.
+    pub fn gateways(&self, env: &EnvFile, example_keys: &[String]) -> Result<Vec<Value>, String> {
         let cfg = self.config()?;
         let services = cfg.get("services").and_then(Value::as_object).ok_or("no services in the configuration")?;
+        let names: Vec<&String> = services.keys().filter(|n| gateway_parts(n).is_some()).collect();
+        let mut candidates: Vec<String> = env.keys();
+        candidates.extend(example_keys.iter().cloned());
+        candidates.sort();
+        candidates.dedup();
         let env_of = |svc: &Value| -> Vec<String> {
             match svc.get("environment") {
                 Some(Value::Object(m)) => m.keys().cloned().collect(),
@@ -162,44 +239,84 @@ impl Instance {
                 _ => vec![],
             }
         };
-        let names: Vec<&String> = services.keys().filter(|n| n.ends_with("-gateway") || n.contains("-gateway-")).collect();
-        let mut out = vec![];
-        for name in &names {
-            let svc = &services[name.as_str()];
-            let own = env_of(svc);
-            // A variable another gateway (or any service but retinue) also
-            // reads is shared: it is never cleared with this one.
-            let shared: Vec<String> = services
-                .iter()
-                .filter(|(n, _)| n != name && n.as_str() != "retinue")
-                .flat_map(|(_, s)| env_of(s))
-                .collect();
-            let mut keys: Vec<String> = own.into_iter().filter(|k| !shared.contains(k)).collect();
-            keys.sort();
-            let prefix = name.split("-gateway").next().unwrap_or("").to_uppercase().replace('-', "_");
-            let base = !name.contains("-gateway-");
-            let volumes: Vec<Value> = svc
-                .get("volumes")
+        let volumes_of = |svc: &Value| -> Vec<(String, String)> {
+            svc.get("volumes")
                 .and_then(Value::as_array)
                 .map(|vs| {
                     vs.iter()
                         .filter(|v| v.get("type").and_then(Value::as_str) == Some("volume"))
-                        .filter_map(|v| {
-                            Some(json!({
-                                "name": v.get("source")?.as_str()?,
-                                "target": v.get("target")?.as_str()?,
-                            }))
-                        })
+                        .filter_map(|v| Some((v.get("source")?.as_str()?.to_string(), v.get("target")?.as_str()?.to_string())))
                         .collect()
                 })
-                .unwrap_or_default();
+                .unwrap_or_default()
+        };
+        let mut out = vec![];
+        for name in &names {
+            let (family, account) = gateway_parts(name).unwrap();
+            let svc = &services[name.as_str()];
+            let upper = family.to_uppercase().replace('-', "_");
+            let form_prefixes: Vec<String> = if family == "mail" {
+                vec!["MAIL_".into(), "EMAIL_".into()]
+            } else {
+                vec![format!("{upper}_")]
+            };
+            // Mail's EMAIL_ settings stay: Retinue's own e-mail client reads them.
+            let clear_prefix = format!("{upper}_");
+            let siblings: Vec<String> = names
+                .iter()
+                .filter(|n| **n != *name)
+                .filter_map(|n| gateway_parts(n))
+                .filter(|(f, _)| *f == family)
+                .filter_map(|(_, a)| a.map(|a| format!("_{}", a.to_uppercase().replace('-', "_"))))
+                .collect();
+            let suffix = account.map(|a| format!("_{}", a.to_uppercase().replace('-', "_")));
+            let mine = |k: &String| -> bool {
+                form_prefixes.iter().any(|p| k.starts_with(p.as_str()))
+                    && match &suffix {
+                        Some(sfx) => k.ends_with(sfx.as_str()),
+                        None => !siblings.iter().any(|sfx| k.ends_with(sfx.as_str())),
+                    }
+            };
+            let mut keys: Vec<String> = candidates.iter().filter(|k| mine(k)).cloned().collect();
+            keys.sort();
+            // What removal clears: the variables with this gateway's prefix,
+            // unless a service of the same family that is not a gateway (the
+            // SMS server and its database) reads them. A shipped gateway with
+            // further accounts in the override shares its unsuffixed
+            // variables with them (`extends`), so then nothing is cleared.
+            let family_reads: Vec<String> = services
+                .iter()
+                .filter(|(n, _)| n.starts_with(&format!("{family}-")) && gateway_parts(n).is_none())
+                .flat_map(|(_, s)| env_of(s))
+                .collect();
+            let clear: Vec<String> = if suffix.is_none() && !siblings.is_empty() {
+                vec![]
+            } else {
+                env.keys()
+                    .into_iter()
+                    .filter(|k| k.starts_with(&clear_prefix))
+                    .filter(|k| suffix.as_ref().is_none_or(|sfx| k.ends_with(sfx.as_str())))
+                    .filter(|k| !family_reads.contains(k))
+                    .collect()
+            };
+            // A volume another gateway also mounts (the mail ledger, shared by
+            // every mail account) is never emptied with this one.
+            let volumes: Vec<Value> = volumes_of(svc)
+                .into_iter()
+                .map(|(source, target)| {
+                    let shared = names.iter().any(|n| *n != *name && volumes_of(&services[n.as_str()]).iter().any(|(s, _)| *s == source));
+                    json!({ "name": source, "target": target, "shared": shared })
+                })
+                .collect();
             let configured = keys.iter().any(|k| env.get(k).is_some_and(|v| !v.is_empty()));
             let profiles = svc.get("profiles").cloned().unwrap_or(json!([]));
             out.push(json!({
                 "service": name,
-                "prefix": prefix,
-                "base": base,
+                "family": family,
+                "base": account.is_none(),
                 "keys": keys,
+                "clear": clear,
+                "has_accounts": suffix.is_none() && !siblings.is_empty(),
                 "volumes": volumes,
                 "configured": configured,
                 "profiles": profiles,
@@ -246,9 +363,10 @@ elif [ "$PM" = pacman ]; then
 else
   # Docker's own installer (https://get.docker.com) knows the distributions
   # and adds the Compose plugin.
-  curl -fsSL https://get.docker.com -o /tmp/get-docker.sh
-  sh /tmp/get-docker.sh
-  rm -f /tmp/get-docker.sh
+  GD=$(mktemp)
+  curl -fsSL https://get.docker.com -o "$GD"
+  sh "$GD"
+  rm -f "$GD"
 fi
 if need systemctl; then systemctl enable --now docker || true; fi
 docker compose version
@@ -265,5 +383,29 @@ fi
 echo "Done. Next: the essential settings, then Start."
 "#
         )
+    }
+}
+
+/// `signal-gateway` → ("signal", None); `mail-gateway-ari` → ("mail",
+/// Some("ari")); anything else → None.
+pub fn gateway_parts(service: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(family) = service.strip_suffix("-gateway") {
+        return (!family.is_empty() && family != "web").then_some((family, None));
+    }
+    let (family, account) = service.split_once("-gateway-")?;
+    (!family.is_empty() && !account.is_empty()).then_some((family, Some(account)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gateway_names() {
+        assert_eq!(gateway_parts("signal-gateway"), Some(("signal", None)));
+        assert_eq!(gateway_parts("mail-gateway-ari"), Some(("mail", Some("ari"))));
+        assert_eq!(gateway_parts("web-gateway"), None);
+        assert_eq!(gateway_parts("retinue"), None);
+        assert_eq!(gateway_parts("-gateway"), None);
     }
 }

@@ -169,6 +169,8 @@ function collect(root) {
 
 let current = "overview";
 let lastStatus = null;
+// A chambers change Retinue has not picked up yet: survives re-rendering.
+let chambersPending = false;
 
 function setView(name) {
   current = name;
@@ -336,8 +338,8 @@ const VIEWS = {
           act(e.target, "settings", changes, () => render());
         } }, "Save")));
       const vols = gw.volumes.map((v) => el("label", { class: "check" },
-        el("input", { type: "checkbox", value: v.name, checked: true }),
-        el("span", {}, el("code", { text: v.name }), el("span", { class: "muted", text: ` (${v.target})` }))));
+        el("input", { type: "checkbox", value: v.name, checked: !v.shared, disabled: v.shared }),
+        el("span", {}, el("code", { text: v.name }), el("span", { class: "muted", text: v.shared ? ` (${v.target}; shared with another gateway, kept)` : ` (${v.target})` }))));
       const confirmName = el("input", { type: "text", placeholder: gw.service });
       const removal = el("div", { hidden: true, class: "warning" },
         el("p", {}, "Removing ", el("strong", { text: gw.service }),
@@ -347,7 +349,10 @@ const VIEWS = {
         el("div", { class: "row" }, el("button", { class: "danger", onclick: (e) => {
           const volumes = vols.map((l) => l.querySelector("input")).filter((c) => c.checked).map((c) => c.value);
           act(e.target, "gateways/remove", { service: gw.service, confirm: confirmName.value, volumes }, (r) => {
-            if (r.cleared && r.cleared.length) toast("Cleared: " + r.cleared.join(", "));
+            const said = [];
+            if (r.cleared && r.cleared.length) said.push("Cleared: " + r.cleared.join(", ") + ".");
+            if (r.note) said.push(r.note);
+            if (said.length) toast(said.join(" "));
           });
         } }, "Remove")));
       const status = gw.configured ? el("span", { class: "chip ok", text: "set up" }) : el("span", { class: "chip", text: "not set up" });
@@ -382,21 +387,24 @@ const VIEWS = {
     kind.addEventListener("change", syncKind);
     syncKind();
 
-    const restartNote = el("div", { hidden: true, class: "card warning" },
+    const restartNote = el("div", { hidden: !chambersPending, class: "card warning" },
       el("p", { text: "Retinue mounts chambers when it starts." }),
-      el("button", { class: "primary", onclick: (e) => act(e.target, "stack", { action: "restart", service: "retinue" }) }, "Restart Retinue now"));
-    const afterSave = (r) => { if (r.restart) restartNote.hidden = false; render(); };
+      el("button", { class: "primary", onclick: (e) => act(e.target, "stack", { action: "recreate", service: "retinue" }, () => { chambersPending = false; render(); }) }, "Restart Retinue now"));
+    const afterSave = (r) => {
+      if (r.restart) chambersPending = true;
+      render();
+    };
 
     const rows = c.chambers.map((ch) => {
       const src = ch.url ? ch.url : ch.url_env ? `$${ch.url_env}` : ch.path ? `path ${ch.path}` : "in the chambers volume";
-      const del = el("input", { type: "checkbox" });
       const confirmName = el("input", { type: "text", placeholder: ch.name });
       const removal = el("div", { hidden: true, class: "warning" },
-        el("p", { text: "Removes the chamber from chambers.json." }),
-        ch.path ? null : el("label", { class: "check" }, del, el("span", { text: "Also delete its files in the chambers volume. Commits not pushed to a remote are lost." })),
-        ch.path ? null : el("label", { text: `Type ${ch.name} to confirm deleting files` }), ch.path ? null : confirmName,
+        el("p", { text: ch.path
+          ? "Removes the chamber from chambers.json and its link in the chambers tree, then restarts Retinue if it runs. The folder in the Retinue checkout stays."
+          : "Removes the chamber from chambers.json and deletes its files in the chambers volume, then restarts Retinue if it runs. Commits not pushed to a remote are lost." }),
+        el("label", { text: `Type ${ch.name} to confirm` }), confirmName,
         el("button", { class: "danger", onclick: (e) => act(e.target, "chambers",
-          { op: "remove", name: ch.name, delete_files: del.checked, confirm: confirmName.value }, afterSave) }, "Remove"));
+          { op: "remove", name: ch.name, confirm: confirmName.value }, afterSave) }, "Remove"));
       return [
         el("tr", {},
           el("td", {}, el("strong", { text: ch.name })),
@@ -429,7 +437,7 @@ const VIEWS = {
         el("label", { text: "Kind" }), kind,
         sourceLabel, source,
         el("label", { text: "Address book" }), contacts,
-        el("p", { class: "muted", text: "A new empty chamber is created inside the running Retinue. A cloned one is fetched when Retinue restarts; a private repository needs its credentials (GITHUB_TOKEN for GitHub)." }),
+        el("p", { class: "muted", text: "A new empty chamber is created in the chambers volume. A cloned one is fetched when Retinue restarts; a private repository needs its credentials (GITHUB_TOKEN for GitHub)." }),
         el("div", { class: "row" }, el("button", { class: "primary", onclick: (e) => add(e.target) }, "Add"))));
   },
 

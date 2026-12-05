@@ -114,6 +114,21 @@ pub fn upsert(doc: &mut Value, fields: &Map<String, Value>) -> Result<(), String
 }
 
 /// Remove the entry; false if there was none.
+/// The variables the entries name in `url_env`, sorted, without repeats.
+pub fn url_envs(doc: &Value) -> Vec<String> {
+    let mut v: Vec<String> = doc["chambers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.get("url_env").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 pub fn remove(doc: &mut Value, name: &str) -> bool {
     let list = entries(doc);
     let before = list.len();

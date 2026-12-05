@@ -103,9 +103,9 @@ impl EnvFile {
     pub fn get(&self, key: &str) -> Option<String> {
         self.lines
             .iter()
+            .rev()
             .filter_map(|l| active_line(l))
-            .filter(|(k, _)| *k == key)
-            .last()
+            .find(|(k, _)| *k == key)
             .map(|(_, v)| decode(v))
     }
 
@@ -308,10 +308,28 @@ pub fn parse_example(text: &str) -> Vec<Group> {
     groups
 }
 
-/// Whether a key holds a secret: its value is never sent to the page.
+/// Whether a key holds a secret by its name: its value is never sent to the
+/// page.
 pub fn is_secret(key: &str) -> bool {
-    const MARKS: [&str; 7] = ["TOKEN", "PASSWORD", "SECRET", "_KEY", "API_HASH", "_PASS", "AUTH_USERS"];
-    MARKS.iter().any(|m| key.contains(m)) || key.ends_with("_PASS") || key == "DATABASE_URL"
+    const MARKS: [&str; 9] =
+        ["TOKEN", "PASSWORD", "SECRET", "_KEY", "API_HASH", "_PASS", "AUTH_USERS", "CREDENTIAL", "COOKIE"];
+    // Values that carry credentials under a neutral name: an
+    // `x-litellm-api-key: Bearer …` header, a list of gateway URLs with
+    // their tokens (docker-compose.override.example.yml).
+    const NAMES: [&str; 3] = ["DATABASE_URL", "ANTHROPIC_CUSTOM_HEADERS", "MESSENGER_GATEWAYS"];
+    MARKS.iter().any(|m| key.contains(m)) || NAMES.contains(&key) || key.ends_with("_CUSTOM_HEADERS")
+}
+
+/// Whether a value carries a credential whatever its key is called: a URL
+/// with a password in it, or a bearer token.
+pub fn looks_secret(value: &str) -> bool {
+    if value.contains("Bearer ") || value.contains("bearer ") {
+        return true;
+    }
+    value.split("://").skip(1).any(|rest| {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        authority.rsplit_once('@').is_some_and(|(userinfo, _)| userinfo.contains(':'))
+    })
 }
 
 #[cfg(test)]
@@ -394,5 +412,13 @@ mod tests {
         for k in ["RETINUE_DOMAIN", "SIGNAL_ACCOUNT", "COMPOSE_PROFILES"] {
             assert!(!is_secret(k), "{k}");
         }
+        for k in ["ANTHROPIC_CUSTOM_HEADERS", "MESSENGER_GATEWAYS"] {
+            assert!(is_secret(k), "{k}");
+        }
+        assert!(looks_secret("x-litellm-api-key: Bearer sk-1"));
+        assert!(looks_secret("postgresql://litellm:pw@litellm-db:5432/litellm"));
+        assert!(looks_secret("signal=http://signal-gateway:8080?x, mail=https://u:t@mail:1"));
+        assert!(!looks_secret("https://git.example.org/a/b.git"));
+        assert!(!looks_secret("http://user@host/x"));
     }
 }

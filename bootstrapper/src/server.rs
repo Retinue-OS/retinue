@@ -295,6 +295,9 @@ fn stack(ctx: &Ctx, body: &Value) -> ApiResult {
         }
         ("restart", None) => start_job(ctx, "Restart Retinue", &format!("{c} restart")),
         ("restart", Some(s)) => start_job(ctx, &format!("Restart {s}"), &format!("{c} restart {s}")),
+        // A new container, so a changed override (mounts, environment) and
+        // the chambers manifest both take effect.
+        ("recreate", Some(s)) => start_job(ctx, &format!("Recreate {s}"), &format!("{c} up -d --no-deps --force-recreate {s}")),
         ("stop", None) => start_job(ctx, "Stop Retinue", &format!("{c} stop")),
         _ => Err("unknown action".into()),
     }
@@ -526,18 +529,55 @@ fn save_essentials(ctx: &Ctx, body: &Value) -> ApiResult {
             env.set("TRAEFIK_BASIC_AUTH_USERS", &joined);
         }
     }
-    // Shared secrets the stack needs and nobody should have to invent.
-    for key in ["UPDATER_TOKEN", "CHAT_ERASE_TOKEN"] {
-        if env.get(key).unwrap_or_default().is_empty() {
-            env.set(key, &util::random_hex(32));
-            notes.push(format!("generated {key}"));
-        }
-    }
+    notes.extend(generate_secrets(&mut env));
     ctx.inst.save_env(&env)?;
     notes.extend(ctx.inst.ensure_files()?);
     let mut v = essentials(ctx)?;
     v["notes"] = json!(notes);
     Ok(v)
+}
+
+/// Secrets the stack needs and nobody should have to invent, generated when
+/// unset: the LiteLLM database (whose container refuses to initialise
+/// without a password) and keys, and the shared tokens.
+fn generate_secrets(env: &mut EnvFile) -> Vec<String> {
+    let mut notes = vec![];
+    let unset = |env: &EnvFile, k: &str| env.get(k).unwrap_or_default().is_empty();
+    for key in ["UPDATER_TOKEN", "CHAT_ERASE_TOKEN", "LITELLM_DB_PASSWORD"] {
+        if unset(env, key) {
+            env.set(key, &util::random_hex(32));
+            notes.push(format!("generated {key}"));
+        }
+    }
+    if unset(env, "DATABASE_URL") {
+        let password = percent_encode(&env.get("LITELLM_DB_PASSWORD").unwrap_or_default());
+        env.set("DATABASE_URL", &format!("postgresql://litellm:{password}@litellm-db:5432/litellm"));
+        notes.push("set DATABASE_URL to the LiteLLM database".into());
+    }
+    if unset(env, "LITELLM_MASTER_KEY") {
+        env.set("LITELLM_MASTER_KEY", &format!("sk-retinue-{}", util::random_hex(24)));
+        notes.push("generated LITELLM_MASTER_KEY".into());
+    }
+    // Its own value, so the master key can be rotated later without losing
+    // the credentials LiteLLM stores encrypted with it.
+    if unset(env, "LITELLM_SALT_KEY") {
+        env.set("LITELLM_SALT_KEY", &util::random_hex(32));
+        notes.push("generated LITELLM_SALT_KEY".into());
+    }
+    notes
+}
+
+/// Percent-encode everything but RFC 3986's unreserved characters.
+fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 /// The example's groups with the instance's values. Secret values are not
@@ -549,10 +589,10 @@ fn groups_json(groups: &[envfile::Group], env: &EnvFile, only: Option<&[String]>
             let keys: Vec<Value> = g
                 .keys
                 .iter()
-                .filter(|k| only.map_or(true, |o| o.contains(&k.name)))
+                .filter(|k| only.is_none_or(|o| o.contains(&k.name)))
                 .map(|k| {
                     let value = env.get(&k.name);
-                    let secret = envfile::is_secret(&k.name);
+                    let secret = envfile::is_secret(&k.name) || value.as_deref().is_some_and(envfile::looks_secret);
                     let set = value.is_some();
                     let shown = if secret { None } else { value };
                     let example = if secret { String::new() } else { k.example.clone() };
@@ -590,8 +630,9 @@ fn settings(ctx: &Ctx) -> ApiResult {
         .into_iter()
         .filter(|k| !known.contains(&k.as_str()))
         .map(|k| {
-            let secret = envfile::is_secret(&k);
-            let shown = if secret { None } else { env.get(&k) };
+            let value = env.get(&k);
+            let secret = envfile::is_secret(&k) || value.as_deref().is_some_and(envfile::looks_secret);
+            let shown = if secret { None } else { value };
             json!({"name": k, "example": "", "hint": "", "optional": true, "secret": secret, "set": true, "value": shown})
         })
         .collect();
@@ -649,10 +690,64 @@ fn list_chambers(ctx: &Ctx) -> ApiResult {
     }))
 }
 
-fn retinue_running(ctx: &Ctx) -> bool {
-    ctx.inst.containers().iter().any(|c| {
-        c.get("Service").and_then(Value::as_str) == Some("retinue") && c.get("State").and_then(Value::as_str) == Some("running")
-    })
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(|k| k.as_str().map(String::from)).collect()
+}
+
+/// A file's contents before a change, to put back if the step that goes
+/// with the change cannot start.
+struct Saved(PathBuf, Option<String>);
+
+impl Saved {
+    fn take(path: PathBuf) -> Saved {
+        let text = std::fs::read_to_string(&path).ok();
+        Saved(path, text)
+    }
+    fn restore(&self, mode: u32) {
+        match &self.1 {
+            Some(text) => {
+                let _ = util::write_atomic(&self.0, text, mode);
+            }
+            None => {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+    }
+}
+
+/// Change files, then start the job that goes with the change. Nothing is
+/// changed while another job runs, and the files are put back if the job
+/// cannot start, so a refused request leaves the configuration as it was.
+fn change_then_job(
+    ctx: &Ctx,
+    files: &[(PathBuf, u32)],
+    change: impl FnOnce() -> Result<(), ApiError>,
+    title: &str,
+    script: &str,
+) -> ApiResult {
+    if let Some(r) = ctx.jobs.running() {
+        return Err(ApiError(409, format!("\"{}\" is still running; wait for it to finish", r["title"].as_str().unwrap_or("a step"))));
+    }
+    let saved: Vec<(Saved, u32)> = files.iter().map(|(p, m)| (Saved::take(p.clone()), *m)).collect();
+    let undo = || saved.iter().for_each(|(s, m)| s.restore(*m));
+    if let Err(e) = change() {
+        undo();
+        return Err(e);
+    }
+    start_job(ctx, title, script).inspect_err(|_| undo())
+}
+
+/// The shell lines that make a running Retinue pick up a changed manifest
+/// (and a changed override): it reads chambers.json when it starts.
+fn recreate_retinue_if_running(c: &str) -> String {
+    format!("if [ -n \"$({c} ps -q --status running retinue)\" ]; then {c} up -d --no-deps --force-recreate retinue; else echo 'Retinue is stopped: Start picks the change up.'; fi\n")
+}
+
+/// `sh -c` in a one-off retinue container with the chambers volume: works
+/// whether Retinue runs or not.
+fn in_chambers_volume(c: &str, script: &str, args: &[&str]) -> String {
+    let quoted: Vec<String> = args.iter().map(|a| sh_quote(a)).collect();
+    format!("{c} run --rm --no-deps -T --entrypoint sh retinue -c {} sh {}\n", sh_quote(script), quoted.join(" "))
 }
 
 fn save_chamber(ctx: &Ctx, body: &Value) -> ApiResult {
@@ -660,59 +755,73 @@ fn save_chamber(ctx: &Ctx, body: &Value) -> ApiResult {
     let path = ctx.inst.chambers_path();
     let mut doc = chambers::load(&path)?;
     let c = ctx.inst.compose_cmd();
+    let files = [(path.clone(), 0o644), (ctx.inst.override_path(), 0o644)];
     match body.get("op").and_then(Value::as_str).unwrap_or("") {
         "save" => {
             let entry = body.get("entry").and_then(Value::as_object).ok_or("no entry")?;
             let name = entry.get("name").and_then(Value::as_str).unwrap_or("").to_string();
             let create = body.get("create").and_then(Value::as_bool).unwrap_or(false);
-            if create {
-                if chambers::get(&doc, &name).is_some() {
-                    return Err(format!("there is already a chamber {name}").into());
-                }
-                if !retinue_running(ctx) {
-                    return Err(ApiError(409, "a new chamber is created inside the running Retinue: start it first".into()));
-                }
+            if create && chambers::get(&doc, &name).is_some() {
+                return Err(format!("there is already a chamber {name}").into());
             }
             chambers::upsert(&mut doc, entry)?;
-            chambers::save(&path, &doc)?;
+            let url_envs: Vec<String> = chambers::url_envs(&doc);
+            // Checked before anything is written: an override of the
+            // operator's own that does not pass a url_env variable through.
+            ctx.inst.check_override(&url_envs)?;
+            let apply = || -> Result<(), ApiError> {
+                chambers::save(&path, &doc)?;
+                ctx.inst.sync_override(&url_envs)?;
+                Ok(())
+            };
             if create {
                 let env = ctx.inst.env()?;
                 let forge = ctx.inst.profiles(&env).iter().any(|p| p == "forge");
                 let inner = format!(
-                    "set -e\nd=/workspace/chambers/{n}\nif [ -e \"$d\" ]; then echo \"$d exists already\"; exit 1; fi\n\
+                    "set -e\nd=\"/workspace/chambers/$1\"\nif [ -e \"$d\" ]; then echo \"$d exists already\"; exit 1; fi\n\
                      mkdir -p \"$d\" && cd \"$d\"\ngit init -q -b main\n\
-                     printf '# %s\\n\\nA Retinue chamber.\\n' {n} > README.md\ngit add README.md\n\
+                     printf '# %s\\n\\nA Retinue chamber.\\n' \"$1\" > README.md\ngit add README.md\n\
                      git -c user.name=Retinue -c user.email=retinue@localhost commit -q -m 'New chamber'\n\
                      echo \"Created $d\"\n{forgejo}",
-                    n = sh_quote(&name),
                     forgejo = if forge { "python3 /workspace/scripts/forgejo-chambers.py --once || true\n" } else { "" },
                 );
-                let mut v = start_job(ctx, &format!("Create chamber {name}"), &format!("{c} exec -T retinue sh -c {}\n{c} restart retinue", sh_quote(&inner)))?;
+                let script = format!("{}{}", in_chambers_volume(&c, &inner, &[&name]), recreate_retinue_if_running(&c));
+                let mut v = change_then_job(ctx, &files, apply, &format!("Create chamber {name}"), &script)?;
                 v["chambers"] = doc["chambers"].clone();
                 return Ok(v);
             }
+            if ctx.jobs.running().is_some() {
+                return Err(ApiError(409, "a step is still running; wait for it to finish".into()));
+            }
+            apply()?;
             Ok(json!({"chambers": doc["chambers"], "restart": true}))
         }
         "remove" => {
-            let name = body.get("name").and_then(Value::as_str).unwrap_or("");
-            chambers::validate_name(name)?;
-            let entry = chambers::get(&doc, name).cloned().ok_or("no such chamber")?;
-            let delete = body.get("delete_files").and_then(Value::as_bool).unwrap_or(false);
-            if delete && body.get("confirm").and_then(Value::as_str) != Some(name) {
-                return Err("type the chamber's name to confirm deleting its files".into());
+            let name = body.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            chambers::validate_name(&name)?;
+            let entry = chambers::get(&doc, &name).cloned().ok_or("no such chamber")?;
+            if body.get("confirm").and_then(Value::as_str) != Some(name.as_str()) {
+                return Err("type the chamber's name to confirm".into());
             }
-            chambers::remove(&mut doc, name);
-            chambers::save(&path, &doc)?;
-            if delete && entry.get("path").is_none() && retinue_running(ctx) {
-                let mut v = start_job(
-                    ctx,
-                    &format!("Delete chamber {name}"),
-                    &format!("{c} exec -T retinue rm -rf -- /workspace/chambers/{}\n{c} restart retinue", sh_quote(name)),
-                )?;
-                v["chambers"] = doc["chambers"].clone();
-                return Ok(v);
+            chambers::remove(&mut doc, &name);
+            let url_envs = chambers::url_envs(&doc);
+            // Its directory goes too: Retinue finds plugins and instructions
+            // by scanning the chambers tree, so a directory left there would
+            // keep the chamber active. For a `path` entry that is only the
+            // link; the folder in the checkout stays.
+            let rm = "rm -rf -- \"/workspace/chambers/$1\" && echo \"Removed /workspace/chambers/$1\"";
+            let script = format!("{}{}", in_chambers_volume(&c, rm, &[&name]), recreate_retinue_if_running(&c));
+            let apply = || -> Result<(), ApiError> {
+                chambers::save(&path, &doc)?;
+                ctx.inst.sync_override(&url_envs)?;
+                Ok(())
+            };
+            let mut v = change_then_job(ctx, &files, apply, &format!("Remove chamber {name}"), &script)?;
+            v["chambers"] = doc["chambers"].clone();
+            if entry.get("path").is_some() {
+                v["note"] = json!("Its folder in the Retinue checkout stays; only the link in the chambers tree is removed.");
             }
-            Ok(json!({"chambers": doc["chambers"], "restart": true}))
+            Ok(v)
         }
         _ => Err("unknown operation".into()),
     }
@@ -722,18 +831,12 @@ fn gateways(ctx: &Ctx) -> ApiResult {
     need_docker(ctx)?;
     let env = ctx.inst.env()?;
     let groups = example(ctx)?;
-    let list = ctx.inst.gateways(&env).map_err(|e| ApiError(500, e))?;
     let example_keys: Vec<String> = groups.iter().flat_map(|g| g.keys.iter().map(|k| k.name.clone())).collect();
+    let list = ctx.inst.gateways(&env, &example_keys).map_err(|e| ApiError(500, e))?;
     let out: Vec<Value> = list
         .into_iter()
         .map(|mut g| {
-            let prefix = format!("{}_", g["prefix"].as_str().unwrap_or(""));
-            let mut form: Vec<String> = g["keys"].as_array().map(|a| a.iter().filter_map(|k| k.as_str().map(String::from)).collect()).unwrap_or_default();
-            if g["base"] == true {
-                form.extend(example_keys.iter().filter(|k| k.starts_with(&prefix)).cloned());
-            }
-            form.sort();
-            form.dedup();
+            let form: Vec<String> = strings(&g["keys"]);
             g["groups"] = json!(groups_json(&groups, &env, Some(&form)));
             g
         })
@@ -751,38 +854,26 @@ fn remove_gateway(ctx: &Ctx, body: &Value) -> ApiResult {
         return Err("type the gateway's name to confirm".into());
     }
     let mut env = ctx.inst.env()?;
-    let list = ctx.inst.gateways(&env).map_err(|e| ApiError(500, e))?;
+    let example_keys: Vec<String> = example(ctx)?.iter().flat_map(|g| g.keys.iter().map(|k| k.name.clone())).collect();
+    let list = ctx.inst.gateways(&env, &example_keys).map_err(|e| ApiError(500, e))?;
     let g = list.iter().find(|g| g["service"] == service).ok_or("no such gateway")?;
     let chosen: Vec<&str> = body.get("volumes").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     let mut targets: Vec<String> = vec![];
     for v in g["volumes"].as_array().into_iter().flatten() {
         if chosen.contains(&v["name"].as_str().unwrap_or("")) {
+            if v["shared"] == true {
+                return Err(format!("{} is shared with another gateway and is not emptied with this one", v["name"].as_str().unwrap_or("")).into());
+            }
             targets.push(v["target"].as_str().unwrap_or("").to_string());
         }
     }
     if targets.len() != chosen.len() {
         return Err("a chosen volume does not belong to this gateway".into());
     }
-    // The variables it owns, plus (for a base gateway) any set variable with
-    // its prefix, unless another service reads it too.
-    let mut clear: Vec<String> = g["keys"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(String::from)).collect();
-    if g["base"] == true {
-        let prefix = format!("{}_", g["prefix"].as_str().unwrap_or(""));
-        let shared: Vec<String> = list
-            .iter()
-            .filter(|o| o["service"] != service)
-            .flat_map(|o| o["keys"].as_array().cloned().unwrap_or_default())
-            .filter_map(|k| k.as_str().map(String::from))
-            .collect();
-        clear.extend(env.keys().into_iter().filter(|k| k.starts_with(&prefix) && !shared.contains(k)));
-    }
-    clear.sort();
-    clear.dedup();
-    let cleared: Vec<String> = clear.into_iter().filter(|k| env.get(k).is_some()).collect();
+    let cleared: Vec<String> = strings(&g["clear"]).into_iter().filter(|k| env.get(k).is_some()).collect();
     for k in &cleared {
         env.unset(k);
     }
-    ctx.inst.save_env(&env)?;
     let c = ctx.inst.compose_cmd();
     let mut script = format!("{c} stop {service}\n");
     if !targets.is_empty() {
@@ -793,10 +884,21 @@ fn remove_gateway(ctx: &Ctx, body: &Value) -> ApiResult {
         ));
     }
     script.push_str(&format!("{c} up -d --remove-orphans\n"));
-    let mut v = start_job(ctx, &format!("Remove {service}"), &script)?;
+    let files = [(ctx.inst.env_path(), 0o600)];
+    let mut v = change_then_job(ctx, &files, || Ok(ctx.inst.save_env(&env)?), &format!("Remove {service}"), &script)?;
     v["cleared"] = json!(cleared);
+    let mut notes: Vec<String> = vec![];
+    if g["has_accounts"] == true {
+        notes.push(format!("Its settings stay in .env: the further accounts of {service} in docker-compose.override.yml read them too."));
+    }
+    if g["family"] == "mail" {
+        notes.push("The EMAIL_ settings stay: Retinue's own e-mail client reads them.".into());
+    }
     if g["base"] != true {
-        v["note"] = json!(format!("{service} is defined in docker-compose.override.yml: delete its service there too."));
+        notes.push(format!("{service} is defined in docker-compose.override.yml: delete its service there too."));
+    }
+    if !notes.is_empty() {
+        v["note"] = json!(notes.join(" "));
     }
     Ok(v)
 }

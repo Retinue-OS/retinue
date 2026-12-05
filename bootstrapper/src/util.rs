@@ -75,10 +75,15 @@ pub fn run(cmd: &str, args: &[&str], cwd: Option<&Path>) -> Result<String, Strin
 
 /// Write `data` to `path` through a temporary file and a rename, so a reader
 /// never sees half a file. `mode` applies on Unix.
+///
+/// The temporary file is a new sibling with a random name, created
+/// exclusively: a symlink planted at a predictable name (the checkout is
+/// writable from inside Retinue) is never followed.
 pub fn write_atomic(path: &Path, data: &str, mode: u32) -> io::Result<()> {
-    let tmp = path.with_extension("bootstrapper-tmp");
-    {
-        let mut f = fs::File::create(&tmp)?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{}.bootstrapper-tmp", random_hex(8)));
+    let result = (|| {
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -88,8 +93,13 @@ pub fn write_atomic(path: &Path, data: &str, mode: u32) -> io::Result<()> {
         let _ = mode;
         f.write_all(data.as_bytes())?;
         f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::rename(&tmp, path)
+    result
 }
 
 /// Seconds since the epoch.

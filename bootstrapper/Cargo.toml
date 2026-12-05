@@ -2,7 +2,7 @@
 name = "retinue-bootstrapper"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.74"
+rust-version = "1.89"
 description = "Installs a Retinue instance and edits its configuration through a local web page"
 license = "MIT"
 publish = false

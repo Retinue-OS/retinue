@@ -104,8 +104,35 @@ fn parse_args() -> Result<Options, String> {
 }
 
 #[cfg(unix)]
-fn bind_socket(path: &std::path::Path) -> Result<tiny_http::Server, String> {
+fn bind_socket(path: &std::path::Path) -> Result<(tiny_http::Server, std::fs::File), String> {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    // One bootstrapper per socket: the lock is held for the life of the
+    // process (and released by the kernel however it ends), so a socket
+    // found while holding it is a stale one from a run that is gone.
+    let lock_path = path.with_file_name(format!(
+        "{}.lock",
+        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    ));
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(format!(
+                "another bootstrapper is already running on {} (close its terminal first)",
+                path.display()
+            ))
+        }
+        Err(std::fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", lock_path.display())),
+    }
     // A socket left behind by an earlier run (killed, or replaced by a
     // self-update) would make the bind fail; anything else at that path is
     // not ours to remove.
@@ -116,16 +143,18 @@ fn bind_socket(path: &std::path::Path) -> Result<tiny_http::Server, String> {
             return Err(format!("{} exists and is not a socket", path.display()));
         }
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    }
     let server = tiny_http::Server::http_unix(path).map_err(|e| format!("{}: {e}", path.display()))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(server)
+    // Started through sudo, the socket also belongs to the user who logged
+    // in: sshd connects a forwarded socket as that user, not as root.
+    if let Some(uid) = std::env::var("SUDO_UID").ok().and_then(|u| u.parse::<u32>().ok()).filter(|u| *u != 0) {
+        std::os::unix::fs::chown(path, Some(uid), None).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok((server, lock))
 }
 
 #[cfg(not(unix))]
-fn bind_socket(_path: &std::path::Path) -> Result<tiny_http::Server, String> {
+fn bind_socket(_path: &std::path::Path) -> Result<(tiny_http::Server, std::fs::File), String> {
     Err("Unix sockets need a Unix system".into())
 }
 
@@ -140,14 +169,19 @@ fn main() {
     let token = std::env::var(TOKEN_ENV).ok().filter(|t| t.len() >= 32).unwrap_or_else(|| util::random_hex(24));
 
     let (server, port) = match &opts.socket {
-        Some(path) => (bind_socket(path), opts.port.unwrap_or(DEFAULT_PORT)),
+        Some(path) => (bind_socket(path).map(|(s, lock)| (s, Some(lock))), opts.port.unwrap_or(DEFAULT_PORT)),
         None => {
             let addr = opts.listen.clone().unwrap_or_else(|| format!("127.0.0.1:{DEFAULT_PORT}"));
             let port = addr.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
-            (tiny_http::Server::http(addr.as_str()).map_err(|e| format!("{addr}: {e}")), opts.port.unwrap_or(port))
+            (
+                tiny_http::Server::http(addr.as_str()).map(|s| (s, None)).map_err(|e| format!("{addr}: {e}")),
+                opts.port.unwrap_or(port),
+            )
         }
     };
-    let server = match server {
+    // `_lock` lives until main returns or execs (the lock file descriptor
+    // closes on exec, and the new binary takes the lock again).
+    let (server, _lock) = match server {
         Ok(s) => s,
         Err(e) => {
             eprintln!("retinue-bootstrapper: cannot listen: {e}");
