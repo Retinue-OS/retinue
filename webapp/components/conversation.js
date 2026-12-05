@@ -136,6 +136,7 @@ import {
 import {
   setVoiceActive, canPlaceCall, placeCall, onCall,
   hasKeyboard, keyboardOpen, onKeyboard, hasShellSettingsPage, openShellSettings,
+  requestMessageHealthSync,
 } from './shell.js';
 import * as kbd from './shell-keyboard.js';
 import { loadDraft, saveDraft, loadFiles, saveFiles } from './drafts.js';
@@ -3995,6 +3996,12 @@ async function sendMessage(id, text, files, seed, model, track, call) {
   const cancelled = !id ? null : own ? call : CANCELLED_CALLS.get(String(id));
   if (cancelled) body.cancelled_call = { number: cancelled.number, name: cancelled.name };
   if (id && !own) CANCELLED_CALLS.delete(String(id));
+  // Inside the Android shell, the phone syncs its health data at once, in
+  // parallel with the turn (RetinueShell/8): the message names the sync, so
+  // a turn that needs the data can wait for that one (health-sync-wait.py).
+  // Asked as the message leaves, never waited for.
+  const sync = requestMessageHealthSync();
+  if (sync) body.shell_health_sync = { id: sync };
   const url = id ? `/conversations/${encodeURIComponent(id)}/messages` : LIST_URL;
   const payload = JSON.stringify(body);
   const ms = REQUEST_TIMEOUT_MS + Math.ceil(payload.length / UPLOAD_BYTES_PER_SECOND) * 1000;

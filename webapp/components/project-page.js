@@ -30,6 +30,7 @@ import { shelf, goLive, takeRestore } from './shelf-store.js';
 // finished by the service worker (dictation.js), all of it back in its field
 // when the user returns.
 import { loadDraft, saveDraft } from './drafts.js';
+import { requestMessageHealthSync } from './shell.js';
 import { transcribe, handOff, adopt } from './dictation.js';
 import { dictateButtonHtml, wireDictation, DICTATE_CSS } from './dictate-field.js';
 
@@ -434,15 +435,20 @@ class RetinueProjectPage extends HTMLElement {
     this._cmdError = '';
     this.render();
     try {
+      const body = {
+        message: cmd,
+        kind: 'edit',
+        project: this._item.id,
+        project_title: this._item.title,
+        title: `Edit: ${this._item.title}`,
+      };
+      // Inside the Android shell the phone syncs its health data with every
+      // message, as from a thread's composer (shell.js, RetinueShell/8).
+      const sync = requestMessageHealthSync();
+      if (sync) body.shell_health_sync = { id: sync };
       const res = await fetch('/conversations', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: cmd,
-          kind: 'edit',
-          project: this._item.id,
-          project_title: this._item.title,
-          title: `Edit: ${this._item.title}`,
-        }),
+        body: JSON.stringify(body),
         keepalive,
       });
       if (!res.ok) throw new Error(String(res.status));
