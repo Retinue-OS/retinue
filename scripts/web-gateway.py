@@ -5865,8 +5865,29 @@ def _legacy_pending(accounts, wait: float | None = None) -> list[dict]:
             print(f"[web-gateway] pending scan for {label} still running after "
                   f"{wait:g}s: its last scan is shown", flush=True)
         with _legacy_pending_lock:
-            items.extend(_legacy_pending_last.get(label) or [])
+            items.extend(entry for entry in _legacy_pending_last.get(label) or []
+                         if (label, entry.get("request_id")) not in _legacy_pending_decided)
     return items
+
+
+# Requests the user decided here (approved or denied) a moment ago, by
+# (account label, request id) → when. A scan that is slow, or one that was
+# already running when the decision fell, can still hold the decided draft;
+# shown, it would send "next" (after a Deny) or "Skip" straight back to it —
+# a "Request not found" for a draft that is gone. Request ids are never
+# reused, so filtering them for a while is safe.
+_LEGACY_DECIDED_SECONDS = 3600.0
+_legacy_pending_decided: dict[tuple[str, str], float] = {}
+
+
+def _forget_legacy_pending(account, request_id: str) -> None:
+    """Leave a request the user just decided out of every scan shown from now."""
+    now = time.monotonic()
+    with _legacy_pending_lock:
+        for key, at in list(_legacy_pending_decided.items()):
+            if now - at > _LEGACY_DECIDED_SECONDS:
+                del _legacy_pending_decided[key]
+        _legacy_pending_decided[(account or "default", request_id)] = now
 
 
 def _all_pending() -> list[dict]:
@@ -19581,6 +19602,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:  # noqa: BLE001 - the report is optional, the denial is not
                     decided = None
                 ec.delete_pending_draft(cfg, request_id)
+            _forget_legacy_pending(account, request_id)
         except ec.EmailError as exc:
             if verb == "approve":
                 _report_failed_email_approval(account, request_id, str(exc))

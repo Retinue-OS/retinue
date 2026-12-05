@@ -811,6 +811,31 @@ def test_sent_mail_missing_from_sent_is_a_notice_and_no_outage():
     assert "unfiled" not in e.state["signal"]
 
 
+def test_unfiled_notice_retried_in_its_own_thread():
+    """A reminder the backend did not take is retried in the thread already
+    open — never a second thread beside it."""
+    n = FakeNotifier()
+    e = gm.MonitorEngine(n, fail_threshold=2, remind_seconds=3600)
+    late = gm.UNFILED_SECONDS
+
+    def check(now):
+        e.step("mail-gateway", "E-mail", "up", None, now=now, channel="email",
+               unfiled={"n": 1, "since": 0.0})
+
+    n.fail = True
+    check(late)                       # backend down at the first notice
+    assert n.opened == [] and not e.state["mail-gateway"]["unfiled"].get("thread_id")
+    n.fail = False
+    check(late + 60)                  # opened on the next tick
+    assert len(n.opened) == 1
+    n.fail = True
+    check(late + 60 + 3600)           # the reminder fails
+    assert e.state["mail-gateway"]["unfiled"]["thread_id"] == "thread1"
+    n.fail = False
+    check(late + 120 + 3600)
+    assert len(n.opened) == 1 and n.appended[-1][0] == "thread1", (n.opened, n.appended)
+
+
 def main() -> int:
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failures = 0

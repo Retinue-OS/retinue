@@ -493,13 +493,15 @@ class MonitorEngine:
         if seen.get("thread_id"):
             sent = self.notifier.append(seen["thread_id"], text)
         else:
-            sent = seen["thread_id"] = self.notifier.open_thread(
-                unfiled_title(label), text, attention=UNREAD_ATTENTION)
+            sent = self.notifier.open_thread(unfiled_title(label), text,
+                                             attention=UNREAD_ATTENTION)
+            if sent:
+                seen["thread_id"] = sent
         if sent:
             print(f"{LOG} {slug}: {unfiled['n']} sent mail(s) not in Sent", flush=True)
             seen["last_notice"] = now
-        else:
-            seen.pop("thread_id", None)  # backend unreachable — retry next tick
+        # else: backend unreachable — retry on the next tick, in the same
+        # thread where one is open (never a second thread beside it)
 
     def _tidy(self, slug: str) -> None:
         """Archive and mute the threads of healed outages (``cleanup``): the

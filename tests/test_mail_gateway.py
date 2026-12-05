@@ -3401,6 +3401,8 @@ def test_health_counts_sent_mail_not_in_sent():
         rows = {"a" * 32: dict(status="approved", sent_at=200.0, filed=False),
                 "b" * 32: dict(status="approved", sent_at=100.0),
                 "c" * 32: dict(status="approved", sent_at=50.0, filed=True, done=True),
+                # done is filed: an entry that says done is never counted
+                "e" * 32: dict(status="approved", sent_at=10.0, done=True),
                 "d" * 32: dict(status="pending")}
         for rid, row in rows.items():
             (d / f"{rid}.json").write_text(json.dumps({"id": rid, "created": 1.0, **row}))

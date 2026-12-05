@@ -9033,7 +9033,8 @@ class Sends:
         that stays here is a mailbox that will not take it — the mail went
         out, and the user's Sent folder does not show it."""
         sent = [entry for entry in self.entries()
-                if entry.get("status") == "approved" and not entry.get("filed")]
+                if entry.get("status") == "approved" and not entry.get("filed")
+                and not entry.get("done")]
         times = []
         for entry in sent:
             try:

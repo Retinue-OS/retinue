@@ -221,17 +221,34 @@ class Config:
 # A socket timeout for every IMAP connection: a server that stops answering
 # mid-session fails the call instead of holding it (and whoever waits on it)
 # for good.
-IMAP_TIMEOUT_SECONDS = float(os.environ.get("EMAIL_IMAP_TIMEOUT_SECONDS", "") or "60")
+def _imap_timeout() -> float:
+    # Unset or unreadable: 60 s; at least 5 s (a timeout of 0 would make the
+    # socket non-blocking, and every call would fail at once).
+    try:
+        value = float(os.environ.get("EMAIL_IMAP_TIMEOUT_SECONDS", "").strip() or "60")
+    except ValueError:
+        return 60.0
+    return max(5.0, value)
+
+
+IMAP_TIMEOUT_SECONDS = _imap_timeout()
 
 
 def imap_connect(cfg):
     ctx = ssl.create_default_context()
-    M = imaplib.IMAP4_SSL(cfg.imap_host, cfg.imap_port, ssl_context=ctx,
-                          timeout=IMAP_TIMEOUT_SECONDS)
+    try:
+        M = imaplib.IMAP4_SSL(cfg.imap_host, cfg.imap_port, ssl_context=ctx,
+                              timeout=IMAP_TIMEOUT_SECONDS)
+    except OSError as e:
+        # A server that does not answer (the timeout) or cannot be reached is
+        # an EmailError like any other, which every caller already handles.
+        die(f"cannot reach the IMAP server {cfg.imap_host}:{cfg.imap_port}: {e}")
     try:
         M.login(cfg.user, cfg.password)
     except imaplib.IMAP4.error as e:
         die(f"IMAP login failed: {e}")
+    except OSError as e:
+        die(f"the IMAP connection failed during login: {e}")
     return M
 
 
