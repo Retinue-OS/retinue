@@ -8,7 +8,7 @@
 // dynamic bottom bar that hides on scroll, and the frame is laid out for the
 // bar-hidden height while the bar is still showing. The bottom row — the
 // message field — then sits below the visible edge, and because the thread
-// swallows every drag (overscroll-behavior: contain, on purpose), only a drag
+// swallows every vertical drag (overscroll-behavior-y: contain, on purpose), only a drag
 // that starts on the header or on the chips above the field can scroll the
 // page enough to bring it into view. The on-screen keyboard can produce the
 // same mismatch where the browser shrinks only the visual viewport.
