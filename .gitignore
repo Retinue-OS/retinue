@@ -34,3 +34,6 @@ docker-compose.override.yml
 # YASGUI, fetched by scripts/vendor-yasgui.sh (the Dockerfile runs it at build
 # time; a checkout served directly runs it once by hand) — never committed.
 /webapp/vendor/
+
+# Build output of the bootstrapper (bootstrapper/)
+/bootstrapper/target/

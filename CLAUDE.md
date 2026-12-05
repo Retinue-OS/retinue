@@ -470,7 +470,7 @@ chambers; a chamber's `INSTRUCTIONS.md` says which of its paths are Tier 1/2):
   propose it, get explicit approval in conversation first; never use a PR for
   this.
 - **Tier 3 — PR required.** Changes to how the system itself works. Framework
-  repo: `CLAUDE.md`, `agents/*.md`, `scripts/`, `Dockerfile`,
+  repo: `CLAUDE.md`, `agents/*.md`, `scripts/`, `bootstrapper/`, `Dockerfile`,
   `docker-compose.yml`, `.claude/settings.json`, `.claude/skills/`,
   `.claude-plugin/marketplace.template.json`, `chambers.example.json`,
   `webapp/` and the gateway's serving logic. Chamber repos: `STRUCTURE.md`,
@@ -523,6 +523,7 @@ variable a session needs is named in `RETINUE_SESSION_ENV_EXTRA`
 | news ranking/ingestion/learning changes | `docs/news.md` |
 | the Ask-Ara connector | `docs/ask-ara.md` |
 | opening a framework PR, self-update, sign-in issues | `docs/contributing.md` |
+| the bootstrapper (installing and configuring an instance from outside it) | `bootstrapper/README.md` |
 | Claude auth internals | `docs/claude-auth.md` |
 
 ---
