@@ -41,6 +41,12 @@ complains that their messages go unanswered. This daemon closes that gap:
     these stand than the user was last told of, by UNREAD_STEP or more, a
     notice says so — a notice, never an outage: its own thread, lower in
     importance, at most one per reminder interval.
+  * The mail gateway also says how many mails it sent have no copy in the
+    Sent folder yet (``unfiled`` in its /health). The copy is filed at its
+    next turn at the mailbox; one that waits GATEWAY_MONITOR_UNFILED_SECONDS
+    (default 1 h) is a mailbox that will not take it — the mail went out,
+    and the user's Sent folder does not show it. A notice says so in a
+    thread of its own, reminded per interval, closed quietly once filed.
 
 Gateways that report ``configured: false`` (a channel the deployment simply
 does not use) are skipped, as are slugs listed in GATEWAY_MONITOR_IGNORE.
@@ -90,6 +96,11 @@ HEALTH_TIMEOUT = float(os.environ.get("GATEWAY_MONITOR_HEALTH_TIMEOUT", "") or "
 # may be unable to read (or be looking for again) before a notice says so
 # (see unread_message).
 UNREAD_STEP = 5
+# How long a mail the mail gateway sent may go without its copy in the Sent
+# folder before the user is told (see unfiled_message). The copy is filed at
+# the gateway's next turn at the mailbox, within minutes; one that waits an
+# hour is a mailbox that will not take it.
+UNFILED_SECONDS = float(os.environ.get("GATEWAY_MONITOR_UNFILED_SECONDS", "") or "3600")
 # Comma-separated slugs to exclude from monitoring (e.g. a deliberately
 # unlinked channel the deployment keeps around).
 IGNORE = {s.strip() for s in os.environ.get("GATEWAY_MONITOR_IGNORE", "").split(",") if s.strip()}
@@ -158,6 +169,21 @@ def unread_mail(body) -> dict | None:
     return {**counts, "why": {str(reason)[:80]: count for reason, count in why.items()
                               if isinstance(count, int) and not isinstance(count, bool)},
             "lost": lost}
+
+
+def sent_copies(body) -> dict | None:
+    """What a gateway's /health says of mail it sent whose copy is not in
+    Sent yet (the mail gateway's ``unfiled``: how many, since when the oldest
+    was sent), or None where it says nothing of the kind."""
+    seen = body.get("unfiled") if isinstance(body, dict) else None
+    if not isinstance(seen, dict):
+        return None
+    try:
+        n = max(0, int(seen.get("n") or 0))
+        since = float(seen["since"]) if seen.get("since") is not None else None
+    except (TypeError, ValueError):
+        return None
+    return {"n": n, "since": since}
 
 
 def repair_url() -> str:
@@ -337,6 +363,30 @@ def unread_message(label: str, unread: dict, channel: str | None = None) -> str:
     return "\n\n".join(lines)
 
 
+def unfiled_title(label: str) -> str:
+    return f"{label} gateway: sent mail missing from the Sent folder"
+
+
+def unfiled_message(label: str, unfiled: dict, now: float) -> str:
+    """The notice for sent mail whose copy has not reached the Sent folder.
+    The mail went out — that is not in doubt — and the gateway keeps trying
+    to file the copy; what the user should know is that their mailbox does
+    not show it yet, and that a mailbox refusing it for this long is the
+    mail server's trouble."""
+    hours = max(1, int((now - unfiled["since"]) // 3600)) if unfiled.get("since") else None
+    age = f" — the oldest for about {hours} hour(s)" if hours else ""
+    return (f"The {label} gateway sent {unfiled['n']} mail(s) whose copy is not in the "
+            f"Sent folder yet{age}. The mails went out; only the copy in the mailbox is "
+            f"missing, and the gateway keeps trying to file it at every turn at the "
+            f"mailbox. A copy that waits this long means the mail server will not take "
+            f"it (its log says why). {repair_link()} shows the gateway's status.")
+
+
+def unfiled_done_message(label: str) -> str:
+    return (f"The copies of the {label} gateway's sent mail are in the Sent folder now. "
+            f"No further action needed.")
+
+
 class MonitorEngine:
     """Per-gateway outage state machine, separated from I/O for testability.
 
@@ -366,6 +416,9 @@ class MonitorEngine:
       unread      what the user was told of mail the gateway cannot read (see
                   ``_note_unread``): ``told`` such mails, at ``last_notice``,
                   in ``thread_id``. Kept across outages: it is no part of one.
+      unfiled     what the user was told of sent mail with no copy in Sent
+                  (see ``_note_unfiled``): ``thread_id``, ``last_notice``.
+                  Kept across outages.
       cleanup     threads of healed outages still to archive and mute (the
                   call failed); retried every tick, kept across outages
     """
@@ -411,6 +464,43 @@ class MonitorEngine:
             seen.update(told=standing, last_notice=now)
         # else: backend unreachable — retry on the next tick
 
+    def _note_unfiled(self, slug: str, label: str, unfiled: dict | None,
+                      now: float) -> None:
+        """A gateway that is up, and what it says of mail it sent whose copy
+        is not in Sent (``sent_copies``). Told once the oldest has waited
+        ``UNFILED_SECONDS``, reminded every reminder interval while any still
+        wait that long; when none waits any more, said so quietly in the same
+        thread, which is archived (``cleanup``). Never an outage."""
+        entry = self.state[slug]
+        seen = entry.get("unfiled")
+        if unfiled is None:
+            return
+        late = bool(unfiled["n"] and unfiled.get("since") is not None
+                    and now - unfiled["since"] >= UNFILED_SECONDS)
+        if not late:
+            if seen and seen.get("thread_id") and not unfiled["n"]:
+                if self.notifier.append(seen["thread_id"], unfiled_done_message(label),
+                                        quiet=True):
+                    entry["cleanup"] = list(entry.get("cleanup") or []) + [seen["thread_id"]]
+                    entry.pop("unfiled", None)
+                    print(f"{LOG} {slug}: sent mail filed in Sent again", flush=True)
+            return
+        seen = entry.setdefault("unfiled", {})
+        last = seen.get("last_notice")
+        if last is not None and now - float(last) < self.remind_seconds:
+            return
+        text = unfiled_message(label, unfiled, now)
+        if seen.get("thread_id"):
+            sent = self.notifier.append(seen["thread_id"], text)
+        else:
+            sent = seen["thread_id"] = self.notifier.open_thread(
+                unfiled_title(label), text, attention=UNREAD_ATTENTION)
+        if sent:
+            print(f"{LOG} {slug}: {unfiled['n']} sent mail(s) not in Sent", flush=True)
+            seen["last_notice"] = now
+        else:
+            seen.pop("thread_id", None)  # backend unreachable — retry next tick
+
     def _tidy(self, slug: str) -> None:
         """Archive and mute the threads of healed outages (``cleanup``): the
         alert is obsolete, muted so nothing wakes it, and archiving settles
@@ -432,7 +522,7 @@ class MonitorEngine:
 
     def step(self, slug: str, label: str, verdict: str, reason: str | None,
              now: float | None = None, channel: str | None = None,
-             unread: dict | None = None) -> None:
+             unread: dict | None = None, unfiled: dict | None = None) -> None:
         if verdict == "unconfigured":
             left = self.state.pop(slug, None) or {}
             if left.get("cleanup"):
@@ -460,9 +550,11 @@ class MonitorEngine:
                 print(f"{LOG} {slug}: recovered", flush=True)
             self.state[slug] = {"status": "up", "fails": 0,
                                 **({"unread": entry["unread"]} if entry.get("unread") else {}),
+                                **({"unfiled": entry["unfiled"]} if entry.get("unfiled") else {}),
                                 **({"cleanup": entry["cleanup"]} if entry.get("cleanup") else {})}
             self._tidy(slug)
             self._note_unread(slug, label, unread, now, channel)
+            self._note_unfiled(slug, label, unfiled, now)
             return
 
         # verdict == "down", "blocked" or "faulty"
@@ -539,10 +631,11 @@ def _save_state(state: dict) -> None:
         print(f"{LOG} could not persist state: {exc}", flush=True)
 
 
-def check_gateway(gw: dict) -> tuple[str, str | None, dict | None]:
+def check_gateway(gw: dict) -> tuple:
     """GET <base_url>/health and classify the result: ``(verdict, reason,
-    unread)`` — the last is what the gateway says of mail it could not read
-    (``unread_mail``), None for one that says nothing of the kind."""
+    unread, unfiled)`` — what the gateway says of mail it could not read
+    (``unread_mail``) and of sent mail not in Sent yet (``sent_copies``),
+    each None for one that says nothing of the kind."""
     url = f"{gw['base_url']}/health"
     headers = {}
     if gw.get("token"):
@@ -551,11 +644,12 @@ def check_gateway(gw: dict) -> tuple[str, str | None, dict | None]:
         req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=HEALTH_TIMEOUT) as resp:
             body = json.loads(resp.read().decode("utf-8"))
-            return (*classify_health(resp.status, body), unread_mail(body))
+            return (*classify_health(resp.status, body), unread_mail(body),
+                    sent_copies(body))
     except urllib.error.HTTPError as exc:
-        return (*classify_health(exc.code, None), None)
+        return (*classify_health(exc.code, None), None, None)
     except Exception as exc:  # noqa: BLE001 - unreachable counts as down
-        return (*classify_health(None, None, error=str(exc)), None)
+        return (*classify_health(None, None, error=str(exc)), None, None)
 
 
 def main() -> None:
@@ -574,9 +668,10 @@ def main() -> None:
     while True:
         for slug, gw in watched.items():
             try:
-                verdict, reason, unread = check_gateway(gw)
+                verdict, reason, unread, *rest = check_gateway(gw)
                 engine.step(slug, gw.get("label") or slug.title(), verdict, reason,
-                            channel=gw.get("channel"), unread=unread)
+                            channel=gw.get("channel"), unread=unread,
+                            unfiled=rest[0] if rest else None)
             except Exception as exc:  # noqa: BLE001 - one gateway must not stall the loop
                 print(f"{LOG} error checking {slug}: {exc}\n{traceback.format_exc()}", flush=True)
         _save_state(engine.state)

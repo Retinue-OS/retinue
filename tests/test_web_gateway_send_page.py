@@ -817,6 +817,56 @@ def test_return_note_lapses_and_is_used_up():
         assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
+def test_a_hanging_imap_scan_does_not_hold_the_sends_pages():
+    """The legacy e-mail queue is read over IMAP; a mail server that hangs
+    used to hold every /sends page (list, approval page, status poll) with
+    it. A scan that is slower than the wait is answered with its account's
+    last scan, and finishes in the background for the next view."""
+    import threading
+    import time as _time
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _load_gateway(Path(tmp))
+        release = threading.Event()
+        calls = []
+
+        def slow_scan(cfg):
+            calls.append(1)
+            if not release.wait(5):
+                raise AssertionError("never released")
+            return [{"request_id": "7", "subject": "draft", "to": "a@b.example"}]
+
+        saved = (gw.ec.list_pending_sends, gw.ec.policy_accounts, gw._ec_config,
+                 gw._CHANNEL_GATEWAYS)
+        gw.ec.list_pending_sends = slow_scan
+        gw.ec.policy_accounts = lambda: [None, "work"]
+        gw._ec_config = lambda account: account
+        gw._CHANNEL_GATEWAYS = {}
+        try:
+            start = _time.monotonic()
+            assert gw._legacy_pending([None, "work"], wait=0.3) == []
+            took = _time.monotonic() - start
+            # Both accounts scanned at once: one shared wait, not one each.
+            assert took < 0.6, took
+            assert len(calls) == 2, calls
+            # A view while the scans still run starts no second scan.
+            assert gw._legacy_pending([None, "work"], wait=0.05) == []
+            assert len(calls) == 2, calls
+            release.set()
+            for _ in range(50):
+                if not gw._legacy_pending_running:
+                    break
+                _time.sleep(0.02)
+            # The finished scans are what the next view shows.
+            gw.ec.list_pending_sends = lambda cfg: [
+                {"request_id": "7", "subject": "draft", "to": "a@b.example"}]
+            got = gw._all_pending()
+            assert sorted(p["account"] for p in got) == ["default", "work"], got
+        finally:
+            release.set()
+            (gw.ec.list_pending_sends, gw.ec.policy_accounts, gw._ec_config,
+             gw._CHANNEL_GATEWAYS) = saved
+
+
 def main() -> int:
     tests = [test_sending_page_polls_with_spinner,
              test_sending_page_with_next_shows_button,
@@ -848,7 +898,8 @@ def main() -> int:
              test_approval_page_links_back_to_the_asking_thread,
              test_no_backlink_without_a_live_thread,
              test_thread_notes_where_an_approval_link_was_tapped,
-             test_return_note_lapses_and_is_used_up]
+             test_return_note_lapses_and_is_used_up,
+             test_a_hanging_imap_scan_does_not_hold_the_sends_pages]
     failures = 0
     for test in tests:
         try:
