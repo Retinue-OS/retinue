@@ -51,6 +51,10 @@
 // of them are sent as the `images` part of POST /chats/<id>/send — the key's
 // name predates the other file types.
 //
+// Every bubble with words offers what a thread's answers do: Copy, and a
+// reading aloud in the page's one player (readAloud, conversation.js), whose
+// bar sits above the chat's composer (_footHtml, _speakMsg).
+//
 // The companion pane is the chat's own conversation with Ara: an ordinary
 // dashboard conversation (kind `companion`), named by `companion` on the chat
 // summary and driven through the same /conversations endpoints the
@@ -149,7 +153,8 @@ import { UNDO_MS, offerUndo } from './swipe-rows.js';
 // The chat mirror renders no Markdown of its own — what other people sent is
 // shown as sent (linkify below) — so the Markdown renderer and its styles
 // belong to the element now, not to this page.
-import './conversation.js';
+import { readAloud, readingOf, onReadingChange, speakState } from './conversation.js';
+import { speechAvailable } from './speech.js';
 // Leaving the page never waits on the composer: what it holds is kept on the
 // device (drafts.js) and a dictation is finished by the service worker
 // (dictation.js), both waiting in the composer when the user comes back.
@@ -262,9 +267,10 @@ const FRAME_STUB_CHARS = 200;
 // The controls of a bubble that a re-render gives the focus back to, by kind
 // (_replaceBubble): the retry of a failed Original, the full header block's
 // disclosure, the Original control itself, and the controls of a mail that
-// was never confirmed.
+// was never confirmed, and every message's Copy and read aloud.
 const FOCUS_KINDS = ['[data-orig-retry]', '[data-orig-raw] > summary', '[data-orig-toggle]',
-                     '[data-recheck]', '[data-unsure-copy]', '[data-unsure-dismiss]'];
+                     '[data-recheck]', '[data-unsure-copy]', '[data-unsure-dismiss]',
+                     '[data-msg-copy]', '[data-msg-speak]'];
 
 function ownOriginal(url, chatId) {
   if (typeof url !== 'string' || !chatId) return '';
@@ -985,6 +991,8 @@ class RetinueChatPage extends HTMLElement {
     // straight onto Ara's pane, where her note on the chat is. A shelf
     // restore (a page brought back from the shelf) still says where it was.
     if (new URLSearchParams(location.search).get('pane') === 'ara') this._pane = 'companion';
+    // The read-aloud controls on the bubbles follow the page's one player.
+    if (!this._unwatchReading) this._unwatchReading = onReadingChange(() => this._applyReading());
     // Leaving with input in the composer: the words not yet saved go to the
     // server as the page unloads, and stay on the device in case they do not
     // get there (_keepLocal); a live recording is handed on to be transcribed
@@ -1108,6 +1116,8 @@ class RetinueChatPage extends HTMLElement {
   }
 
   disconnectedCallback() {
+    if (this._unwatchReading) this._unwatchReading();
+    this._unwatchReading = null;
     if (this._onLeave) window.removeEventListener('pagehide', this._onLeave);
     this._onLeave = null;
     if (this._onPageHide) window.removeEventListener('pagehide', this._onPageHide);
@@ -3501,6 +3511,9 @@ class RetinueChatPage extends HTMLElement {
     return `<div class="panes" data-panes>` +
       `<section class="pane pane-chat" aria-label="Chat">` +
       `<div class="thread" data-chat-thread>${this._chatThreadHtml()}</div>` +
+      // The player for this chat's own bubbles (_speakMsg): the companion's
+      // bar has Ara's answers, this one the chat's messages.
+      `<retinue-read-aloud here="${esc(this._readKey())}" only></retinue-read-aloud>` +
       this._gripHtml() +
       this._chatComposerHtml() +
       `</section>` +
@@ -3960,8 +3973,101 @@ class RetinueChatPage extends HTMLElement {
     }
     const refused = out ? this._refusedHtml(m.refused) : '';
     const group = unsure ? ` role="group" aria-label="Not confirmed yet: your ${mail ? 'mail' : 'message'}"` : '';
-    return `<div class="${cls}" data-mid="${esc(m.id)}"${group}>${head}<div class="bubble">${subject}${body}` +
-      `${state}${refused}${toggle}<span class="stamp">${esc(fmtTime(m.ts))}</span></div></div>`;
+    const reading = this._msgReading(m).loaded ? ' reading' : '';
+    return `<div class="${cls}${reading}" data-mid="${esc(m.id)}"${group}>${head}<div class="bubble">${subject}${body}` +
+      `${state}${refused}${toggle}${this._footHtml(m)}</div></div>`;
+  }
+
+  // ── Copy and read aloud, on every message with words ──────────────────────
+  // What a thread's answers offer (conversation.js), a chat's messages offer
+  // too: the words on the clipboard as they stand in the bubble, and a
+  // reading in the page's one player — the same engine, so a chat message
+  // and an answer of Ara's never talk over each other.
+
+  // The key this chat's readings go under in the player.
+  _readKey() {
+    return `chat:${this._id || ''}`;
+  }
+
+  _msgReading(m) {
+    return m && m.id != null ? readingOf(this._readKey(), m.id) : { loaded: false, playing: false };
+  }
+
+  // The bubble's time, with its controls before it where it has any — one
+  // footer, so they never wrap away from each other.
+  _footHtml(m) {
+    const stamp = `<span class="stamp">${esc(fmtTime(m.ts))}</span>`;
+    const acts = this._msgActsHtml(m);
+    return acts ? `<span class="foot">${acts}${stamp}</span>` : stamp;
+  }
+
+  // The bubble's two quiet controls, beside its time; none for a message
+  // without words (a picture alone, a voice note not yet transcribed).
+  _msgActsHtml(m) {
+    if (!m || m.removed || !(typeof m.text === 'string' && m.text.trim())) return '';
+    let speak = '';
+    if (speechAvailable()) {
+      const reading = this._msgReading(m);
+      const st = speakState(reading);
+      speak = `<button type="button" class="m-act m-speak${reading.loaded ? ' on' : ''}" data-msg-speak ` +
+        `title="${st.label}" aria-label="${st.label}">${st.glyph}</button>`;
+    }
+    return `<span class="msg-acts">${speak}` +
+      `<button type="button" class="m-act m-copy" data-msg-copy title="Copy the message text">Copy</button></span>`;
+  }
+
+  // The words a message's controls act on: its text as the bubble shows it.
+  _msgText(id) {
+    const m = this._messages.find((x) => x && x.id === id);
+    return m && !m.removed && typeof m.text === 'string' ? m.text : '';
+  }
+
+  async _copyMsg(id, btn) {
+    const text = this._msgText(id);
+    if (!text.trim()) return;
+    const ok = await toClipboard(text, this.shadowRoot);
+    if (!btn || !btn.isConnected) return;
+    btn.textContent = ok ? 'Copied \u2713' : 'Not copied';
+    btn.classList.toggle('done', ok);
+    clearTimeout(btn._reset);
+    btn._reset = setTimeout(() => {
+      if (!btn.isConnected) return;
+      btn.textContent = 'Copy';
+      btn.classList.remove('done');
+    }, 1500);
+  }
+
+  // Play the message, or pause/resume it when it is the one in the player.
+  _speakMsg(id) {
+    const m = this._messages.find((x) => x && x.id === id);
+    if (!m || m.removed) return;
+    const out = m.direction === 'out';
+    const who = out ? (m.author === 'agent' ? (m.agent || 'Ara') : 'You')
+      : (this._senderLabel(m) || (this._chat && this._chat.name) || '');
+    readAloud({
+      key: this._readKey(), id: m.id, text: this._msgText(id),
+      who, title: (this._chat && this._chat.name) || '', lang: m.lang,
+    });
+  }
+
+  // The player moved: every bubble's read-aloud control, in place — a
+  // re-render mid-reading would drop the composer's focus and the scroll.
+  _applyReading() {
+    const thread = this.shadowRoot && this.shadowRoot.querySelector('[data-chat-thread]');
+    if (!thread) return;
+    thread.querySelectorAll('[data-mid]').forEach((node) => {
+      const id = node.getAttribute('data-mid');
+      const m = this._messages.find((x) => x && x.id === id);
+      const st = this._msgReading(m);
+      if (node.classList) node.classList.toggle('reading', st.loaded);
+      const btn = node.querySelector && node.querySelector('[data-msg-speak]');
+      if (!btn) return;
+      const { label, glyph } = speakState(st);
+      if (btn.textContent !== glyph) btn.textContent = glyph;
+      btn.title = label;
+      btn.setAttribute('aria-label', label);
+      btn.classList.toggle('on', st.loaded);
+    });
   }
 
   _authorTag(m, author) {
@@ -4753,6 +4859,12 @@ class RetinueChatPage extends HTMLElement {
         if (btn) {
           this._openLightbox(btn.getAttribute('data-lightbox'),
             btn.getAttribute('data-alt') || 'Image');
+        } else if (at('[data-msg-copy]')) {
+          const id = mid();
+          if (id !== null) this._copyMsg(id, at('[data-msg-copy]'));
+        } else if (at('[data-msg-speak]')) {
+          const id = mid();
+          if (id !== null) this._speakMsg(id);
         } else if (at('[data-mark-read]')) {
           this._markRead();
         } else if (at('[data-mark-read-undo]')) {
@@ -6431,7 +6543,10 @@ const CSS = `
   }
 
   /* ── The mirror ──────────────────────────────────────────────────────────── */
-  .thread { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  /* The thread contains vertical overscroll only: a sideways swipe over the
+     messages is the phone's way between the panes, and \`contain\` on both
+     axes would stop it chaining to the strip (.panes). */
+  .thread { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain;
             display: flex; flex-direction: column; gap: 10px; padding: 12px 2px; }
   .day-sep, .unread-sep { display: flex; align-items: center; gap: 10px;
                           color: var(--muted, #8b93a3); font-size: .72rem; margin: 4px 0; }
@@ -6474,6 +6589,24 @@ const CSS = `
   .msg.by-agent .bubble a { color: var(--accent, #6ea8fe); }
   .stamp { display: inline-block; float: right; margin: 8px 0 0 8px;
            font-size: .66rem; opacity: .6; }
+  /* Copy and read aloud, quiet beside the time (_msgActsHtml). A finger-sized
+     target in a one-line footer: the negative margin lets the hit area
+     overhang the small text around it. */
+  .foot { float: right; display: inline-flex; align-items: center; gap: 4px; margin: 8px 0 0 8px; }
+  .foot .stamp { float: none; margin: 0; }
+  .msg-acts { display: inline-flex; align-items: center; gap: 2px; line-height: 1; }
+  .m-act { background: none; border: 0; padding: 0 4px; margin: -8px 0; min-width: 28px; height: 28px;
+           color: inherit; font: inherit; font-size: .66rem; opacity: .6; cursor: pointer;
+           display: inline-flex; align-items: center; justify-content: center; border-radius: 999px;
+           -webkit-tap-highlight-color: transparent; }
+  .m-act:hover, .m-act:focus-visible { opacity: 1; }
+  .m-act:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
+  .m-copy { text-decoration: underline; text-underline-offset: 2px; }
+  .m-copy.done { text-decoration: none; opacity: 1; }
+  .m-speak { font-size: .8rem; }
+  .m-speak.on { opacity: 1; background: rgba(110, 168, 254, .16); }
+  .msg.reading .bubble { outline: 1px solid var(--accent, #6ea8fe); }
+  .msg.out.reading .bubble { outline-color: var(--fg, #e7ebf2); }
   /* With intrinsic dimensions the true aspect box is reserved before the
      bytes arrive: the inline aspect-ratio + fixed-length width from
      _attachmentHtml size the element, height:auto follows the ratio, and
@@ -6653,6 +6786,14 @@ const CSS = `
     background: var(--accent, #6ea8fe); opacity: 1; }
   .grip:focus-visible { outline: none; }
   .composer { flex: none; padding: 2px 2px 2px; }
+  /* One surface, one gesture: what is pressed or typed into does not also
+     switch panes. A sideways swipe over the composer's controls stays put
+     (the thread above is where the panes swipe); set on the controls
+     themselves too, since a scrolling field (the textarea) would otherwise
+     re-enable panning for its own subtree. The chips row is a sideways
+     scroller of its own and keeps its pan. */
+  .composer, .composer :is(textarea, button, input, label, select) { touch-action: pan-y pinch-zoom; }
+  .composer :is(.chips, .qchip) { touch-action: auto; }
   /* A chat that cannot be written to (_canSend): the server's reason in the
      composer's place, one quiet line under the thread. */
   .composer-off { flex: none; padding: 8px 4px 4px;

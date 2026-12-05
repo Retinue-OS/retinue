@@ -863,18 +863,75 @@ function isLoaded(convId, m) {
 // ends instead would turn any message they play into a turn they never
 // asked to take.
 function playMessage(conv, m, fraction) {
-  if (!conv || !m || !speechAvailable()) return false;
-  const clean = plainForSpeech(m.text);
+  if (!conv || !m) return false;
+  return playInPlayer(playingInfo(conv, m), m.lang, m.text, fraction);
+}
+
+// The player takes `info` ({conv, ts, who, title}, `external` for a reading
+// that is not a thread's) with the text `text`, from `fraction` of it.
+function playInPlayer(info, lang, text, fraction) {
+  if (!speechAvailable()) return false;
+  const clean = plainForSpeech(text);
   if (!clean) return false;
-  if (CONT_READ && (CONT_READ.conv !== conv.id || CONT_READ.ts !== m.ts)) {
+  if (CONT_READ && (CONT_READ.conv !== info.conv || CONT_READ.ts !== info.ts)) {
     const el = LIVE.get(CONT_READ.conv);
     CONT_READ = null;
     if (el) el._contDisengage();
   }
-  PLAYING = playingInfo(conv, m);
-  if (!READER.load([{ id: m.ts, lang: m.lang, text: clean }], { fraction: fraction || 0 })) return false;
+  PLAYING = info;
+  if (!READER.load([{ id: info.ts, lang, text: clean }], { fraction: fraction || 0 })) return false;
   READER.resume();
   return true;
+}
+
+// ── Reading aloud for other surfaces ─────────────────────────────────────────
+// A messenger chat's bubbles (chat-page.js) are read in this same player —
+// speech is one thing per page, so a chat message and an answer of Ara's
+// can never talk over each other, and one bar pauses either. Such a reading
+// is keyed by the surface's own `key` (chat:<id>) and the message's `id`;
+// it is not a thread's, so no position is kept for it across page loads and
+// no bar offers it as a thread to open. A bar placed with `here` set to that
+// key shows it (see RetinueReadAloud); a thread's bar on the same page then
+// leaves it to that one.
+const READING_WATCHERS = new Set();
+
+// Read `item` ({key, id, text, who?, title?, lang?}) aloud, or pause/resume
+// it when it is the one in the player. Called from the tap: the first speak
+// of a page load must sit inside a user gesture on iOS. → whether it plays.
+export function readAloud(item) {
+  if (!item || !item.key || !item.id) return false;
+  const key = String(item.key);
+  const id = String(item.id);
+  if (readingOf(key, id).loaded) {
+    userReader(() => READER.toggle());
+    return READER.speaking;
+  }
+  return playInPlayer({
+    conv: key, ts: id, who: String(item.who || ''), title: String(item.title || ''), external: true,
+  }, item.lang, item.text, 0);
+}
+
+// Where the reading of message `id` under `key` stands: in the player at
+// all (`loaded`), and speaking right now (`playing`).
+export function readingOf(key, id) {
+  const p = PLAYING;
+  const loaded = !!(p && READER.loaded && p.conv === String(key) && p.ts === String(id));
+  return { loaded, playing: loaded && READER.speaking };
+}
+
+// `fn()` on every change of the player but its ticks, so a surface brings
+// its buttons in line in place. → a function that stops it.
+export function onReadingChange(fn) {
+  READING_WATCHERS.add(fn);
+  return () => READING_WATCHERS.delete(fn);
+}
+
+// The button a message's reading is driven by, as a thread's own looks:
+// 🔊 to start, ⏸ while it speaks, ▶ to resume.
+export function speakState(state) {
+  const label = state.playing ? 'Pause' : (state.loaded ? 'Resume reading' : 'Read aloud');
+  const glyph = state.playing ? '⏸' : (state.loaded ? '▶' : '\u{1F50A}');
+  return { label, glyph };
 }
 
 // The user's own pause or play/pause tap, told apart from a pause the
@@ -916,7 +973,7 @@ function savedPosition() {
 // keeping (nothing is lost by starting over), and one at the end is done.
 function savePosition(ev) {
   const p = PLAYING;
-  if (!p) return;
+  if (!p || p.external) return;
   try {
     if (!(ev.fraction > 0 && ev.fraction < 1)) { localStorage.removeItem(POSITION_KEY); return; }
     localStorage.setItem(POSITION_KEY, JSON.stringify({
@@ -929,10 +986,13 @@ function clearPosition() {
   try { localStorage.removeItem(POSITION_KEY); } catch (_e) { /* ignore */ }
 }
 
-// The ✕ on the bar: stop for good, and forget the place.
+// The ✕ on the bar: stop for good, and forget the place — a thread's place.
+// A surface's reading kept none, so the thread place saved before it stays.
+// Read before the stop, which forgets what was playing.
 function closePlayer() {
+  const external = !!(PLAYING && PLAYING.external);
   READER.stop();
-  clearPosition();
+  if (!external) clearPosition();
 }
 
 // Every reader transition lands here (and a tick every quarter second while
@@ -961,13 +1021,17 @@ function onReaderProgress(ev) {
     CONT_READ = null;
     if (el) el._contDisengage();
   }
-  if (ev.event === 'end') clearPosition();
+  // A surface's reading keeps no place, so its end is no thread's either.
+  if (ev.event === 'end') { if (!(PLAYING && PLAYING.external)) clearPosition(); }
   else if (ev.event === 'load' || ev.event === 'start' || ev.event === 'piece' ||
            ev.event === 'pause' || ev.event === 'seek') savePosition(ev);
   if (ev.event === 'stop') PLAYING = null;
   const tick = ev.event === 'tick';
   BARS.forEach((bar) => bar.sync(tick));
-  if (!tick) LIVE.forEach((el) => el._applyReading());
+  if (!tick) {
+    LIVE.forEach((el) => el._applyReading());
+    READING_WATCHERS.forEach((fn) => { try { fn(); } catch (_e) { /* a surface's own */ } });
+  }
 }
 
 function positionLabel(pr, fraction, previewing) {
@@ -987,7 +1051,9 @@ function positionLabel(pr, fraction, previewing) {
 // Empty (and invisible) while nothing is loaded, so a host can place it once
 // and the bar appears without a re-render. `here` names the conversation the
 // bar sits in; a reading from another thread names that thread and makes it a
-// way back (a tap dispatches `retinue-open`).
+// way back (a tap dispatches `retinue-open`). `here` may also name another
+// surface's key (a chat page's chat:<id>, see readAloud), and `only` keeps
+// the bar to the readings of its `here` alone.
 class RetinueReadAloud extends HTMLElement {
   connectedCallback() {
     if (!this.shadowRoot) this.attachShadow({ mode: 'open' });
@@ -996,31 +1062,50 @@ class RetinueReadAloud extends HTMLElement {
     this.shadowRoot.innerHTML = `<style>${BAR_CSS}</style><div class="host"></div>`;
     this._wire();
     this.sync(false);
+    // Which bar shows a surface's reading depends on the bars there are.
+    BARS.forEach((bar) => { if (bar !== this) bar.sync(false); });
   }
 
   disconnectedCallback() {
     BARS.delete(this);
+    BARS.forEach((bar) => bar.sync(false));
   }
 
   get here() { return this.getAttribute('here') || ''; }
+
+  // Whether this bar shows the reading in the player. A bar with `only`
+  // shows its own (`here`) readings and no other — the chat pane's, beside a
+  // companion whose bar has the threads. A surface's reading (readAloud) is
+  // left to the bar placed for it where the page has one, so two bars side
+  // by side never show the same reading.
+  _shows(p) {
+    if (p.conv === this.here) return true;
+    if (this.hasAttribute('only')) return false;
+    if (!p.external) return true;
+    for (const bar of BARS) {
+      if (bar !== this && bar.isConnected && bar.here === p.conv) return false;
+    }
+    return true;
+  }
 
   // What the bar's structure depends on; when it changes the bar is rebuilt,
   // otherwise only its slider and label move.
   _barKey() {
     const p = PLAYING;
-    if (!READER.loaded || !p) return 'idle';
+    if (!READER.loaded || !p || !this._shows(p)) return 'idle';
     return [READER.state, p.conv, p.ts, READER.error || '', p.conv === this.here ? 'here' : 'away'].join('|');
   }
 
   _html() {
     const p = PLAYING;
-    if (!READER.loaded || !p) return '';
+    if (!READER.loaded || !p || !this._shows(p)) return '';
     const playing = READER.speaking;
     // Read from another view (a list, or a different thread): name the thread
-    // too, and make it a way back to the message.
+    // too, and make it a way back to the message. A surface's reading is no
+    // thread to open: it is named, not linked.
     const elsewhere = p.conv !== this.here;
     const who = esc(p.who) + (elsewhere && p.title ? ` · ${esc(p.title)}` : '');
-    const whoEl = elsewhere
+    const whoEl = elsewhere && !p.external
       ? `<button type="button" class="p-who p-link" data-p-open="${esc(p.conv)}" ` +
         `title="Open this conversation">${who}</button>`
       : `<span class="p-who">${who}</span>`;
@@ -4076,7 +4161,7 @@ const CSS = `
      holding its content height and pushing the composer below the visible
      edge. Centred with auto margins, not justify-content, so a squeezed body
      clips at the bottom and scrolls, instead of losing its top unreachably. */
-  .empty { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  .empty { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain;
            display: flex; flex-direction: column; align-items: center;
            gap: 6px; color: var(--muted, #8b93a3); text-align: center; padding: 24px 12px; }
   .empty > :first-child { margin-top: auto; }
@@ -4097,7 +4182,10 @@ const CSS = `
   .empty p { margin: 0; max-width: 32ch; }
 
   /* ── Thread ────────────────────────────────────────────────────────────── */
-  .thread { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  /* Vertical overscroll only: where this element is a pane of a swipe strip
+     (the chat page's companion), a sideways swipe over the messages must
+     chain on to the strip — \`contain\` on both axes would swallow it. */
+  .thread { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain;
             display: flex; flex-direction: column; gap: 12px; padding: 12px 2px; }
   /* An open thread takes the whole frame, which on a wide display is far wider
      than a comfortable line. Centre the messages and the composer in a reading
@@ -4211,6 +4299,11 @@ const CSS = `
   /* ── Composer ──────────────────────────────────────────────────────────── */
   .composer { flex: none; margin-top: 4px; padding-top: 10px;
               border-top: 1px solid var(--line, rgba(231, 235, 242, .08)); }
+  /* One surface, one gesture: a sideways swipe over the field or a button
+     does not pan a swipe strip this element sits in (the chat page's panes);
+     the thread above is the surface that swipes. On the controls too, since
+     the scrolling textarea would otherwise re-enable panning for itself. */
+  .composer, .composer :is(textarea, button, input, label, select) { touch-action: pan-y pinch-zoom; }
   .row { display: flex; gap: 6px; align-items: flex-end; }
   .field { flex: 1; min-width: 0; position: relative; display: flex; }
   .row textarea { flex: 1; min-width: 0; min-height: 40px; max-height: 35vh; background: var(--card-2, #1c2230);

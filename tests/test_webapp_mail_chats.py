@@ -863,7 +863,7 @@ await ok('messenger chats are unchanged', async () => {
   await loading;
   clearInterval(el._pollTimer);
   const a = el._thread.node('a').html;
-  assert.ok(/^<div class="msg in" data-mid="a"><div class="bubble"><span class="txt">hi<br>there<\/span><span class="stamp">[^<]*<\/span><\/div><\/div>$/.test(a), a);
+  assert.ok(/^<div class="msg in" data-mid="a"><div class="bubble"><span class="txt">hi<br>there<\/span><span class="foot"><span class="msg-acts"><button type="button" class="m-act m-copy" data-msg-copy [^>]*>Copy<\/button><\/span><span class="stamp">[^<]*<\/span><\/span><\/div><\/div>$/.test(a), a);
   assert.ok(el._thread.node('b').html.includes('<small class="who">You &middot; phone</small>'));
   assert.ok(el._headHtml().includes('<small class="head-sub">via +41000</small>'));
   assert.equal(el._draft, 'hello', 'the draft is adopted');
