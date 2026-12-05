@@ -310,9 +310,23 @@ def test_a_vips_mail(w: World):
 def test_an_instructed_senders_verdicts(w: World):
     # Verdict 5: rings, once the turn is done.
     _reset()
-    TURN_GATE["during"] = w.verdict("i1@firm.example", 5)
-    w.arrives("i1@firm.example", sender="Clerk <clerk@firm.example>", subject="Urgent")
-    assert not PUSHES, "the ring waits for the verdict"
+    # The turn gives its verdict only once the test has looked: a turn that
+    # runs ahead of this thread (a loaded machine) must not make the ring
+    # look early when it is the verdict's own.
+    release = threading.Event()
+    verdict = w.verdict("i1@firm.example", 5)
+
+    def held_verdict(prompt):
+        release.wait(20)
+        verdict(prompt)
+
+    TURN_GATE["during"] = held_verdict
+    try:
+        w.arrives("i1@firm.example", sender="Clerk <clerk@firm.example>", subject="Urgent")
+        _wait(lambda: len(TURNS) == 1, "the instructed turn")
+        assert not PUSHES, "the ring waits for the verdict"
+    finally:
+        release.set()
     _wait(lambda: w.delivered("i1@firm.example"), "the instructed mail delivered")
     _wait(lambda: len(PUSHES) == 1, "the verdict's ring")
     assert w.doc("i1@firm.example")["instructed"]["delivery"] == "rang"
@@ -363,11 +377,15 @@ def test_a_turn_past_the_mail_timeout(w: World):
     assert w.wg.CHAT_INSTRUCTION_TIMEOUT >= 30, "the messengers' bound would ring first"
     TURN_GATE["hold"] = hold = threading.Event()
     try:
+        # The bound runs from the offer: whatever is seen within it is seen
+        # before the bound, however late a loaded machine gets to look.
+        offered = time.monotonic()
         w.arrives("i4@firm.example", sender="Clerk <clerk@firm.example>", subject="Slow")
         _wait(lambda: len(TURNS) == 1, "the slow turn")
         assert "runs past 1.5 seconds" in TURNS[0]["prompt"], "the turn is told its bound"
         time.sleep(0.5)
-        assert not PUSHES, "rung before the bound"
+        looked = time.monotonic() - offered          # read before PUSHES is
+        assert not PUSHES or looked >= 1.5, "rung before the bound"
         _wait(lambda: len(PUSHES) == 1, "the timeout's ring", 10)
         assert not w.delivered("i4@firm.example"), "delivered before the turn ended"
     finally:
