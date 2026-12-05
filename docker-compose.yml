@@ -422,6 +422,11 @@ services:
       - SEND_STRIP_HEADERS
       - EMAIL_BACKEND_TOKEN
       - EMAIL_ENV_FILE
+      # The socket timeout of email_client.py's IMAP connections (default 60
+      # s), and how long a /sends page waits for an account's Drafts scan
+      # before it shows that account's last scan (web-gateway.py, default 2 s).
+      - EMAIL_IMAP_TIMEOUT_SECONDS
+      - SENDS_IMAP_WAIT_SECONDS
       # Dashboard: the conversation backend token (auto-generated when unset),
       # the public base URLs links are built with, Web Push (the VAPID key
       # pair itself is a file on the /root volume, never an env var), the
@@ -560,6 +565,7 @@ services:
       - GATEWAY_MONITOR_REMIND_SECONDS
       - GATEWAY_MONITOR_STATE_DIR
       - GATEWAY_MONITOR_PUBLIC_BASE_URL
+      - GATEWAY_MONITOR_UNFILED_SECONDS
       - CALDAV_GATEWAY_CREATE_URL=http://caldav-gateway:8094/create-event
       # Base URL for the read side (scripts/caldav-read.py: /calendars, /events,
       # /event) — same gateway, same token, no approval flow: a read changes

@@ -841,6 +841,11 @@ def _health_snapshot() -> dict:
         # by its Message-ID: how many. Until one is found it is in no chat
         # (the gateway monitor reads this beside the placeholders).
         "lost": MIRROR.lost() if MIRROR is not None else 0,
+        # Sends that went out and have no copy in Sent yet: how many, and
+        # since when the oldest was sent (Sends.unfiled). A copy waits for the
+        # mirror loop's next turn at the mailbox; one that keeps waiting is a
+        # mailbox that will not take it (the gateway monitor reads this).
+        "unfiled": SENDS.unfiled(),
         "last_poll": state["last_poll"],
         "build": _build.build_info(),
     }
@@ -9020,6 +9025,23 @@ class Sends:
                 if (entry.get("status") in ("pending", "sending")
                     or (entry.get("status") == "error" and not entry.get("dismissed")))
                 and (chat is None or entry.get("chat") == chat)]
+
+    def unfiled(self) -> dict:
+        """The sends that went out and whose copy is not in Sent yet: how
+        many (``n``), and since when the oldest of them was sent (``since``).
+        Each is filed by the mirror loop at its next turn at the mailbox; one
+        that stays here is a mailbox that will not take it — the mail went
+        out, and the user's Sent folder does not show it."""
+        sent = [entry for entry in self.entries()
+                if entry.get("status") == "approved" and not entry.get("filed")
+                and not entry.get("done")]
+        times = []
+        for entry in sent:
+            try:
+                times.append(float(entry.get("sent_at") or entry.get("date")))
+            except (TypeError, ValueError):
+                pass
+        return {"n": len(sent), "since": min(times) if times else None}
 
     def by_key(self, key: str) -> dict | None:
         """The send a ``request_key`` stands for, while the key is

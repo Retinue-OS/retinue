@@ -657,10 +657,11 @@ def test_mail_the_gateway_cannot_read_is_a_notice_and_no_outage():
     gm.urllib.request.urlopen = lambda request, timeout=None: Answer()
     try:
         assert gm.check_gateway({"base_url": "http://mail-gateway:8096"}) == (
-            "up", None, gm.unread_mail(body))
+            "up", None, gm.unread_mail(body), None)
     finally:
         gm.urllib.request.urlopen = real
     assert gm.check_gateway({"base_url": "http://127.0.0.1:9"})[0::2] == ("down", None)
+    assert gm.check_gateway({"base_url": "http://127.0.0.1:9"})[3] is None
 
 
 def test_mail_whose_records_were_lost_is_counted_with_the_unread():
@@ -749,7 +750,7 @@ def test_the_loop_passes_the_registry_channel():
     gm.messenger_gateways.channel_gateways = lambda _prefix: {
         "mail-gateway": {"base_url": "http://mail-gateway:8096", "token": "",
                          "label": "E-mail", "channel": "email"}}
-    gm.check_gateway = lambda gw: ("down", "IMAP login refused", None)
+    gm.check_gateway = lambda gw: ("down", "IMAP login refused", None, None)
     gm.time.sleep = sleep
     gm.ConversationNotifier = lambda **_kw: n
     gm._load_state = dict
@@ -764,6 +765,75 @@ def test_the_loop_passes_the_registry_channel():
          gm.ConversationNotifier, gm._load_state, gm._save_state) = saved
     assert len(n.opened) == 1, n.opened
     assert "mail server" in n.opened[0][1] and "QR" not in n.opened[0][1], n.opened[0][1]
+
+
+def test_sent_mail_missing_from_sent_is_a_notice_and_no_outage():
+    """The mail gateway files the Sent copy of each mail it sent at its next
+    turn at the mailbox. One that waits an hour or more is a mailbox that
+    will not take it: the mail went out, the user's Sent folder does not
+    show it, and nothing else would say so while the gateway is connected.
+    Told once, reminded per interval, closed quietly when filed."""
+    assert gm.sent_copies({"unfiled": {"n": 2, "since": 100}}) == {"n": 2, "since": 100.0}
+    assert gm.sent_copies({"unfiled": {"n": 0, "since": None}}) == {"n": 0, "since": None}
+    for other in (None, {}, {"unfiled": "x"}, {"unfiled": {"n": "x"}}):
+        assert gm.sent_copies(other) is None, other
+
+    n = FakeNotifier()
+    e = gm.MonitorEngine(n, fail_threshold=2, remind_seconds=3600)
+    hour = gm.UNFILED_SECONDS
+
+    def check(now, count, since):
+        e.step("mail-gateway", "E-mail", "up", None, now=now, channel="email",
+               unfiled={"n": count, "since": since})
+
+    # A copy that waits for the next turn is the ordinary course.
+    check(1000, 1, 900)
+    check(1000 + hour / 2, 1, 900)
+    assert n.opened == [] and e.state["mail-gateway"]["status"] == "up"
+    # One that waits the hour is told — the mail went out, the copy did not.
+    check(900 + hour, 2, 900)
+    (title, notice), = n.opened
+    assert "Sent folder" in title, title
+    assert "2 mail(s)" in notice and "went out" in notice and "/gateways" in notice, notice
+    # Not again before the reminder interval.
+    check(900 + hour + 60, 2, 900)
+    assert len(n.opened) == 1 and n.appended == []
+    check(900 + hour + 3600, 1, 900)
+    assert len(n.appended) == 1 and "1 mail(s)" in n.appended[0][1]
+    # Filed: said quietly in the same thread, which is archived.
+    check(900 + hour + 3700, 0, None)
+    assert n.appended[-1][0] == "thread1" and n.quiet_flags[-1] is True
+    assert "unfiled" not in e.state["mail-gateway"]
+    check(900 + hour + 3760, 0, None)     # the next tick archives it
+    assert ("thread1", {"archived": True, "muted": True, "unless_starred": True}) in n.flagged
+    # A gateway that says nothing of it is left alone.
+    e.step("signal", "Signal", "up", None, now=99999, channel="signal", unfiled=None)
+    assert "unfiled" not in e.state["signal"]
+
+
+def test_unfiled_notice_retried_in_its_own_thread():
+    """A reminder the backend did not take is retried in the thread already
+    open — never a second thread beside it."""
+    n = FakeNotifier()
+    e = gm.MonitorEngine(n, fail_threshold=2, remind_seconds=3600)
+    late = gm.UNFILED_SECONDS
+
+    def check(now):
+        e.step("mail-gateway", "E-mail", "up", None, now=now, channel="email",
+               unfiled={"n": 1, "since": 0.0})
+
+    n.fail = True
+    check(late)                       # backend down at the first notice
+    assert n.opened == [] and not e.state["mail-gateway"]["unfiled"].get("thread_id")
+    n.fail = False
+    check(late + 60)                  # opened on the next tick
+    assert len(n.opened) == 1
+    n.fail = True
+    check(late + 60 + 3600)           # the reminder fails
+    assert e.state["mail-gateway"]["unfiled"]["thread_id"] == "thread1"
+    n.fail = False
+    check(late + 120 + 3600)
+    assert len(n.opened) == 1 and n.appended[-1][0] == "thread1", (n.opened, n.appended)
 
 
 def main() -> int:

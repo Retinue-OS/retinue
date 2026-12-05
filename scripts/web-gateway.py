@@ -5805,19 +5805,94 @@ def _channel_pending_sends(channel: str, gw: dict) -> list[dict]:
         return []
 
 
+# The legacy e-mail queue (a pending send kept as a draft in an account's
+# Drafts folder, email_client.py) is read over IMAP, and an IMAP server that
+# hangs — a provider having a bad day — used to hold every /sends page with
+# it: the list, each approval page (its "Skip" target) and the status poll
+# after an approval, though the mail itself came from a channel gateway in
+# milliseconds. So each account's scan runs in a worker of its own, and a
+# page waits for it at most PENDING_IMAP_WAIT_SECONDS: one that takes longer
+# is answered with that account's last scan (or nothing, before the first),
+# and the worker, still running, refreshes it for the next view. One scan
+# per account at a time — a server that hangs gathers no workers.
+PENDING_IMAP_WAIT_SECONDS = float(
+    os.environ.get("SENDS_IMAP_WAIT_SECONDS", "") or "2")
+_legacy_pending_lock = threading.Lock()
+_legacy_pending_last: dict[str, list[dict]] = {}
+_legacy_pending_running: dict[str, threading.Event] = {}
+
+
+def _scan_legacy_pending(account, label: str, done: threading.Event) -> None:
+    try:
+        cfg = _ec_config(account)
+        items = []
+        for entry in ec.list_pending_sends(cfg):
+            entry = dict(entry)
+            entry["account"] = label
+            items.append(entry)
+        with _legacy_pending_lock:
+            _legacy_pending_last[label] = items
+    except Exception as exc:  # noqa: BLE001 - the last scan stands
+        print(f"[web-gateway] pending scan failed for {label}: {exc}", flush=True)
+    finally:
+        with _legacy_pending_lock:
+            _legacy_pending_running.pop(label, None)
+        done.set()
+
+
+def _start_legacy_scan(account) -> tuple[str, threading.Event]:
+    """Start a scan of one account's Drafts unless one is running already."""
+    label = account or "default"
+    with _legacy_pending_lock:
+        done = _legacy_pending_running.get(label)
+        if done is None:
+            done = _legacy_pending_running[label] = threading.Event()
+            threading.Thread(target=_scan_legacy_pending, args=(account, label, done),
+                             daemon=True, name=f"pending-scan-{label}").start()
+    return label, done
+
+
+def _legacy_pending(accounts, wait: float | None = None) -> list[dict]:
+    """The legacy pending sends of these accounts: each account's fresh scan
+    where it answers within ``wait`` seconds (all scanned at once, so the
+    wait is shared), its last scan where it does not (see above)."""
+    wait = PENDING_IMAP_WAIT_SECONDS if wait is None else wait
+    scans = [_start_legacy_scan(account) for account in accounts]
+    deadline = time.monotonic() + wait
+    items: list[dict] = []
+    for label, done in scans:
+        if not done.wait(max(0.0, deadline - time.monotonic())):
+            print(f"[web-gateway] pending scan for {label} still running after "
+                  f"{wait:g}s: its last scan is shown", flush=True)
+        with _legacy_pending_lock:
+            items.extend(entry for entry in _legacy_pending_last.get(label) or []
+                         if (label, entry.get("request_id")) not in _legacy_pending_decided)
+    return items
+
+
+# Requests the user decided here (approved or denied) a moment ago, by
+# (account label, request id) → when. A scan that is slow, or one that was
+# already running when the decision fell, can still hold the decided draft;
+# shown, it would send "next" (after a Deny) or "Skip" straight back to it —
+# a "Request not found" for a draft that is gone. Request ids are never
+# reused, so filtering them for a while is safe.
+_LEGACY_DECIDED_SECONDS = 3600.0
+_legacy_pending_decided: dict[tuple[str, str], float] = {}
+
+
+def _forget_legacy_pending(account, request_id: str) -> None:
+    """Leave a request the user just decided out of every scan shown from now."""
+    now = time.monotonic()
+    with _legacy_pending_lock:
+        for key, at in list(_legacy_pending_decided.items()):
+            if now - at > _LEGACY_DECIDED_SECONDS:
+                del _legacy_pending_decided[key]
+        _legacy_pending_decided[(account or "default", request_id)] = now
+
+
 def _all_pending() -> list[dict]:
     """Aggregate pending send requests across e-mail accounts and every channel."""
-    items: list[dict] = []
-    for account in ec.policy_accounts():
-        label = account or "default"
-        try:
-            cfg = _ec_config(account)
-            for entry in ec.list_pending_sends(cfg):
-                entry = dict(entry)
-                entry["account"] = label
-                items.append(entry)
-        except ec.EmailError as exc:
-            print(f"[web-gateway] pending scan failed for {label}: {exc}", flush=True)
+    items = _legacy_pending(ec.policy_accounts())
     for channel, gw in _CHANNEL_GATEWAYS.items():
         items.extend(_channel_pending_sends(channel, gw))
     return items
@@ -19527,6 +19602,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:  # noqa: BLE001 - the report is optional, the denial is not
                     decided = None
                 ec.delete_pending_draft(cfg, request_id)
+            _forget_legacy_pending(account, request_id)
         except ec.EmailError as exc:
             if verb == "approve":
                 _report_failed_email_approval(account, request_id, str(exc))

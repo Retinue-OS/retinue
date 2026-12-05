@@ -267,7 +267,7 @@ gateway reads that before it falls back to reading a slug.
 `/health` answers `{configured, connected, mode: "inbox", account, error,
 blocked, needs_repair: false, build, backfill: {done, pending, days},
 placeholders: {standing, made, why}, lost, waiting: {rail, since, news,
-failing, failing_since}, can_send, cannot_send_reason,
+failing, failing_since}, unfiled: {n, since}, can_send, cannot_send_reason,
 rewritten_message_ids}` — `backfill.days` is the window fixed at the first
 run; `can_send` is false, with the reason, where no SMTP server is set, and
 `rewritten_message_ids` counts the gateway's own sends its provider was seen
@@ -286,7 +286,12 @@ connection monitor reads it: when five or more stand beyond those it last
 told the user of, it says so in a thread of its own — a notice, not an
 outage. `lost` counts the mails whose record is gone from the ledger and
 that are still looked for in the mailbox (below); the monitor counts them
-with the placeholders.
+with the placeholders. `unfiled` counts the sends that went out and whose
+copy is not in Sent yet, and since when the oldest was sent: the copy is filed
+at the mirror loop's next turn at the mailbox, so one that waits
+`GATEWAY_MONITOR_UNFILED_SECONDS` (an hour) is a mailbox that will not take
+it, and the monitor says so in a notice thread of its own — the mail went out,
+only the Sent folder does not show it — closed quietly once filed.
 An unconfigured gateway (`configured: false`) idles and is not an outage; so
 does one not opted in — no `MAIL_GATEWAY_TOKEN`, or the default account where
 `MESSENGER_BUILTIN_CHANNELS` is set without `email` — and `error` says which.

@@ -3389,6 +3389,28 @@ def test_a_token_that_is_not_ascii_is_just_a_wrong_token():
     print("ok: a bearer token with non-ASCII bytes is refused (or accepted) like any other")
 
 
+def test_health_counts_sent_mail_not_in_sent():
+    """/health says how many sent mails have no copy in Sent yet, and since
+    when the oldest was sent — the gateway monitor tells the user when one
+    waits too long (the mail went out; the Sent folder does not show it)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = load(tmp)
+        assert gw._health_snapshot()["unfiled"] == {"n": 0, "since": None}
+        d = Path(gw.MAIL_PENDING_SENDS_DIR)
+        d.mkdir(parents=True, exist_ok=True)
+        rows = {"a" * 32: dict(status="approved", sent_at=200.0, filed=False),
+                "b" * 32: dict(status="approved", sent_at=100.0),
+                "c" * 32: dict(status="approved", sent_at=50.0, filed=True, done=True),
+                # done is filed: an entry that says done is never counted
+                "e" * 32: dict(status="approved", sent_at=10.0, done=True),
+                "d" * 32: dict(status="pending")}
+        for rid, row in rows.items():
+            (d / f"{rid}.json").write_text(json.dumps({"id": rid, "created": 1.0, **row}))
+        snap = gw._health_snapshot()
+        assert snap["unfiled"] == {"n": 2, "since": 100.0}, snap["unfiled"]
+        json.dumps(snap)
+
+
 def main():
     tests = [v for k, v in globals().items() if k.startswith("test_") and callable(v)]
     failures = 0
