@@ -187,7 +187,11 @@ ssh -t -o ExitOnForwardFailure=yes -L 8787:/run/retinue-bootstrapper.sock root@2
 Open the link it prints. The page installs Docker and Retinue, sets the
 domain, the dashboard's sign-in and what runs, and starts the stack; later the
 same line brings it back to add or remove gateways and chambers, change any
-setting, and update. See [bootstrapper/README.md](bootstrapper/README.md).
+setting, and update.
+
+Step by step, from ordering a server to the first sign-in:
+[docs/installing.md](docs/installing.md). How the bootstrapper works:
+[bootstrapper/README.md](bootstrapper/README.md).
 
 ### By hand
 

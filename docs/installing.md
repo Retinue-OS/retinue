@@ -1,0 +1,197 @@
+# Installing Retinue on a rented server
+
+From ordering a server to the first sign-in on your dashboard. You type one
+line on your own computer; everything after that happens in your browser.
+
+You need:
+
+- a Claude account (Pro or Max), for the sign-in at the end;
+- a computer with Windows 10 or 11, macOS or Linux;
+- about €5–10 a month for the server;
+- about an hour, most of it waiting.
+
+## 1. Rent a server
+
+Order a virtual server (VPS) with at least:
+
+- **4 virtual CPUs and 8 GB of memory.** Speech-to-text runs on the server's
+  processor, so it should support AVX2; current AMD EPYC and Intel Xeon
+  servers do.
+- **50 GB of disk** or more.
+- **A public IPv4 address.** Some cheap plans come with IPv6 only; avoid them.
+- **Debian 12 or Ubuntu 24.04 LTS**, plain, without a control panel or
+  pre-installed apps.
+
+When the order form asks how you will log in, choose a **root password**
+(or let the provider generate one) and keep it in your password manager. If
+the form also offers an SSH key, you may leave that out: section 7 adds one
+later. If the provider *requires* a key, follow "If the provider wants an SSH
+key" below first.
+
+How the providers in the [installation wizard issue](https://github.com/Retinue-OS/retinue/issues/466)
+handle the first login, from their documentation in December 2026 (the order
+forms change; check yours):
+
+| Provider | The root password | Notes |
+|---|---|---|
+| Contabo | You choose it in the order form. Contabo neither stores nor e-mails it: save it before you order. | The e-mail "Your login data!" brings the address once the server is ready, usually within minutes. |
+| Netcup | Arrives by e-mail when the server is ready. | |
+| Hetzner Cloud | E-mailed if you choose no SSH key. You must change it at the first login (step 3). | Keep the IPv4 address ticked when creating the server: it can be left out, and costs a little extra. |
+| DigitalOcean | Choose *Password* (rather than *SSH keys*) when creating the droplet, and set it there. | The address appears in the control panel once the droplet is ready. |
+| UpCloud | None: Linux servers take an SSH key only. | Follow "If the provider wants an SSH key" before ordering. |
+
+
+Once the provider says the server is running, note its **IPv4 address**
+(four numbers such as `203.0.113.7`) and the **user name**, which is `root`
+unless your provider says otherwise.
+
+## 2. Open a terminal on your computer
+
+- **Windows:** open the Start menu, type `PowerShell` and open *Windows
+  PowerShell* (or *Terminal*). Not *Command Prompt*: the line below does not
+  work there.
+- **macOS:** press Cmd-Space, type `Terminal` and press Enter.
+- **Linux:** open your terminal.
+
+## 3. Paste the line
+
+Copy this line into a text editor first and replace `203.0.113.7` with your
+server's address (and `root` with your user name, if it differs):
+
+```sh
+ssh -t -o ExitOnForwardFailure=yes -L 8787:/run/retinue-bootstrapper.sock root@203.0.113.7 'B=/usr/local/bin/retinue-bootstrapper; S=; [ $(id -u) = 0 ] || S=sudo; [ -x $B ] || $S curl -fsSLo $B https://github.com/Retinue-OS/retinue/releases/download/bootstrapper/retinue-bootstrapper-$(uname -m) && $S chmod 755 $B && exec $S $B --socket /run/retinue-bootstrapper.sock --port 8787'
+```
+
+Then paste it into the terminal (Windows: right-click; macOS: Cmd-V; Linux:
+Ctrl-Shift-V) and press Enter. What follows:
+
+1. **The first time only**, ssh asks whether to trust the server:
+
+   ```
+   The authenticity of host '203.0.113.7 (203.0.113.7)' can't be established.
+   ED25519 key fingerprint is SHA256:….
+   Are you sure you want to continue connecting (yes/no/[fingerprint])?
+   ```
+
+   Type `yes` and press Enter. Your computer remembers the server from now on.
+2. **The password.** At `root@203.0.113.7's password:`, type or paste the
+   root password and press Enter. **Nothing appears while you type**, not even
+   dots; that is normal.
+3. **A forced password change**, with some providers on the first login:
+   ssh asks for the current password once more, then a new one twice.
+   **The connection then closes without installing anything**: ssh changes
+   the password and logs you out, by design. Press the Up arrow and Enter to
+   run the line again, and log in with the new password.
+4. **If your user is not `root`**, `sudo` asks for that user's password once
+   more.
+5. The bootstrapper is downloaded (a few megabytes) and prints:
+
+   ```
+   Open this link in your browser:
+
+       http://localhost:8787/#t=…
+   ```
+
+   Hold Ctrl (macOS: Cmd) and click the link, or copy it into your browser.
+   The link only works on this computer, and only while this terminal stays
+   open.
+
+## 4. In the browser
+
+1. **Overview → Install.** Installs Docker and downloads Retinue. A few
+   minutes; the log runs at the bottom of the page.
+2. **Essentials.**
+   - *Domain:* click the suggested name ending in `.nip.io`. It is built from
+     your server's address and needs no sign-up. You can switch to a domain of
+     your own later.
+   - *What runs:* keep Traefik and Forgejo ticked.
+   - *Dashboard sign-in:* a name and a password for your dashboard. Use a
+     **different password** from the server's.
+   - Save.
+3. **Overview → Start / apply changes.** The first start builds everything
+   and can take a quarter of an hour or more.
+4. **The dashboard.** Open `https://` followed by your domain (for example
+   `https://203-0-113-7.nip.io`) and sign in with the dashboard name and
+   password. The first visit may take a minute while the certificate is
+   issued.
+5. **Claude.** Overview → *Claude sign-in* opens the dashboard's
+   `/claude-auth` page: sign in with your Claude account there.
+6. **Gateways and chambers**, whenever you like: Signal, WhatsApp, Telegram,
+   e-mail and calendar on the Gateways page (linking an account by QR code
+   happens on the dashboard's `/gateways` page, which the bootstrapper links
+   to), and your chambers on the Chambers page.
+
+You can close the terminal once you are done: Retinue keeps running. Steps
+that are still running (installing, building) carry on too.
+
+## 5. Coming back later
+
+Run the same line again: on Windows and macOS the Up arrow in the terminal
+brings it back. It reuses the bootstrapper already on the server and opens
+the same page, for changing settings, adding or removing gateways and
+chambers, and updates.
+
+## 6. When something goes wrong
+
+| Message | What to do |
+|---|---|
+| `Connection timed out` or `Connection refused` | The server may still be setting up: wait a few minutes. Check the address. If you set up a firewall at the provider, it must allow port 22. |
+| `Permission denied, please try again.` | The password was wrong. Paste it rather than typing it. A Contabo password that is lost can be replaced in the customer panel (*Reset credentials*, which restarts the server). |
+| `Permission denied (publickey)` | The server accepts SSH keys only: see "If the provider wants an SSH key". |
+| `bind [127.0.0.1]:8787: Address already in use` or `Could not request local forwarding` | Port 8787 is taken on your computer. Replace both `8787` in the line with `8788`. |
+| `WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!` | Expected after reinstalling the server, otherwise a warning sign. If you reinstalled it: `ssh-keygen -R 203.0.113.7`, then run the line again. |
+| `ssh : The term 'ssh' is not recognized` (Windows) | Settings → Apps → Optional features → add *OpenSSH Client*. |
+| `curl: command not found` | Log in with `ssh root@203.0.113.7`, run `apt-get update && apt-get install -y curl`, type `exit`, then run the line again. |
+| `You must change your password now and log in again!`, then the connection closes | The forced password change of step 3: run the line again. |
+| The link shows "This page needs the link…" | Open the whole link, including the part after `#`. |
+
+## 7. Afterwards: an SSH key instead of the password
+
+A password that can log in as root is what attackers on the internet try to
+guess all day. Once Retinue runs, give your computer a key and switch
+password logins off.
+
+1. **Make a key** on your computer (all three systems), and press Enter at
+   every question:
+
+   ```sh
+   ssh-keygen -t ed25519
+   ```
+
+2. **Put it on the server.** macOS and Linux:
+
+   ```sh
+   ssh-copy-id root@203.0.113.7
+   ```
+
+   Windows (PowerShell):
+
+   ```powershell
+   type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh root@203.0.113.7 "mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys"
+   ```
+
+3. **Check it:** `ssh root@203.0.113.7` must now log in without asking for
+   the server's password. Stay logged in there.
+4. **Switch password logins off**, in that session:
+
+   ```sh
+   echo 'PasswordAuthentication no' > /etc/ssh/sshd_config.d/00-retinue.conf && systemctl reload ssh
+   ```
+
+5. **Check again**, in a second terminal, before you close the first:
+   `ssh root@203.0.113.7` still works with the key. If it does not, undo step
+   4 in the first terminal with `rm /etc/ssh/sshd_config.d/00-retinue.conf &&
+   systemctl reload ssh`.
+
+Keep the key safe: from now on it is the only way in, apart from the
+provider's web console.
+
+### If the provider wants an SSH key
+
+Do step 1 of section 7 before ordering, then paste the **public** key into
+the order form. It is the one line in this file:
+
+- Windows: `type $env:USERPROFILE\.ssh\id_ed25519.pub`
+- macOS and Linux: `cat ~/.ssh/id_ed25519.pub`
+
+ssh then logs in with the key and asks no password.

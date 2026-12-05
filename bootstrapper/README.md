@@ -18,6 +18,9 @@ chambers and itself.
 
 ## Starting it
 
+For a step-by-step guide that starts with ordering a server, see
+[docs/installing.md](../docs/installing.md).
+
 From your own computer, paste one line into a terminal: bash, zsh or
 PowerShell (not the classic `cmd.exe`). Replace `root@203.0.113.7` with your
 server's login:
