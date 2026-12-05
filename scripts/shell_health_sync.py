@@ -18,18 +18,23 @@ requested_at, state, updated_at} and, once final, `count`, `error` or
 `reason`. `state` is `requested` until the first final outcome, which is
 kept: the shell sends exactly one per id, and a second report cannot
 rewrite it. Records older than RETAIN_SECONDS are pruned whenever one is
-written.
+written. Every read-modify-write holds a lock (in-process, plus an flock on
+`<dir>/.lock` across processes), so two concurrent reports cannot both see
+`requested` and the later overwrite the first.
 
 Shared by scripts/web-gateway.py (writes) and scripts/health-sync-wait.py
 (reads); standard library only.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import re
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -63,6 +68,24 @@ def request_id(payload) -> str | None:
 def record_path(directory: Path, sid: str) -> Path:
     digest = hashlib.sha256(sid.encode("utf-8")).hexdigest()[:32]
     return Path(directory) / f"{digest}.json"
+
+
+_THREAD_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _locked(directory: Path):
+    """Serialize the record store's read-modify-writes: a thread lock for
+    the gateway's request threads, an flock for any other writer process."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    with _THREAD_LOCK:
+        with open(directory / ".lock", "a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
 
 
 def _now_iso() -> str:
@@ -120,13 +143,14 @@ def record_request(directory: Path, sid: str, thread: str, message: str) -> dict
     keeps the record, and the outcome, of the first)."""
     if not valid_id(sid):
         return None
-    existing = load(directory, sid)
-    if existing is not None:
-        return existing
-    now = _now_iso()
-    doc = {"id": sid, "thread": thread, "message": message,
-           "requested_at": now, "state": "requested", "updated_at": now}
-    _write(record_path(directory, sid), doc)
+    with _locked(directory):
+        existing = load(directory, sid)
+        if existing is not None:
+            return existing
+        now = _now_iso()
+        doc = {"id": sid, "thread": thread, "message": message,
+               "requested_at": now, "state": "requested", "updated_at": now}
+        _write(record_path(directory, sid), doc)
     prune(directory)
     return doc
 
@@ -157,12 +181,15 @@ def record_outcome(directory: Path, sid: str, outcome: dict) -> tuple[dict | Non
     """Store a final outcome on a known id. Returns (record, changed):
     (None, False) for an id never requested here. The first final outcome
     is kept, so a later one returns the record unchanged."""
-    doc = load(directory, sid)
-    if doc is None:
+    if not valid_id(sid):
         return None, False
-    if doc.get("state") in FINAL_STATES:
-        return doc, False
-    doc.update(outcome)
-    doc["updated_at"] = _now_iso()
-    _write(record_path(directory, sid), doc)
+    with _locked(directory):
+        doc = load(directory, sid)
+        if doc is None:
+            return None, False
+        if doc.get("state") in FINAL_STATES:
+            return doc, False
+        doc.update(outcome)
+        doc["updated_at"] = _now_iso()
+        _write(record_path(directory, sid), doc)
     return doc, True

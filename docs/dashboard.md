@@ -2984,7 +2984,7 @@ uploads next to nothing.
   neither.
 - **Ara** runs `scripts/health-sync-wait.py` before answering from the
   phone's Health Connect data (CLAUDE.md, Dashboard). It waits until the
-  sync's outcome is in, at most `--timeout` seconds (15) counted from the
+  sync's outcome is in, at most `--timeout` seconds (15, capped at 60) counted from the
   message's arrival — not from the call — and after `done` up to 5 s more
   until no file a chamber's `accepts` takes is left in the letterbox
   (waiting, claimed by the intake watcher, or still uploading; the

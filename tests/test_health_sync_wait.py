@@ -84,7 +84,8 @@ def test_store():
         rec = hs.record_request(d, "s1", "t" * 32, "m1")
         assert rec["state"] == "requested" and rec["thread"] == "t" * 32 and rec["message"] == "m1"
         # The id is never a file name of its own.
-        assert [p.name for p in d.iterdir()] == [hs.record_path(d, "s1").name]
+        assert [p.name for p in d.iterdir() if p.name.endswith(".json")] == \
+            [hs.record_path(d, "s1").name]
         assert "s1" not in hs.record_path(d, "s1").name
         # A second request under the same id keeps the first record.
         assert hs.record_request(d, "s1", "u" * 32, "m2")["message"] == "m1"
@@ -109,6 +110,43 @@ def test_store():
         os.utime(old, (past, past))
         assert hs.prune(d) == 1 and not old.exists() and hs.load(d, "s1")
     print("ok: the record store")
+
+
+def test_concurrent_outcomes_first_wins():
+    """Concurrent reports on one id: exactly one changes the record, and the
+    stored outcome is that one (the read-modify-write is serialized)."""
+    import threading
+    import time as _time
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        hs.record_request(d, "race", "t" * 32, "m1")
+        real_load = hs.load
+
+        def slow_load(directory, sid):
+            doc = real_load(directory, sid)
+            _time.sleep(0.02)   # widen the window between read and write
+            return doc
+
+        hs.load = slow_load
+        results: list = []
+        barrier = threading.Barrier(6)
+
+        def report(i):
+            barrier.wait()
+            results.append((i, hs.record_outcome(d, "race", {"state": "done", "count": i})))
+
+        try:
+            threads = [threading.Thread(target=report, args=(i,)) for i in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        finally:
+            hs.load = real_load
+        winners = [i for i, (_doc, changed) in results if changed]
+        assert len(winners) == 1, results
+        assert hs.load(d, "race")["count"] == winners[0]
+    print("ok: concurrent outcomes, the first one wins")
 
 
 def test_no_request():
@@ -193,6 +231,12 @@ def test_deadline_counts_from_the_request():
             with _env({**os.environ, hw.ENV_ID: "s-older", hw.ENV_DIR: str(d)}), \
                     contextlib.redirect_stdout(io.StringIO()):
                 assert hw.main(["--timeout", "15"]) == 2
+            # A huge --timeout, or a request time in the future, never holds
+            # the turn longer than MAX_TIMEOUT.
+            now = _requested(d, "s-cap", ago=-3600)
+            c = _clock(now)
+            assert hw.wait("s-cap", str(d), timeout=10 ** 6)["result"] == "timeout"
+            assert c.now <= now + hw.MAX_TIMEOUT + 0.5, c.now - now
     finally:
         hw.pending_uploads = real_pending
     print("ok: the deadline counts from the request, not the call")
@@ -253,6 +297,7 @@ def test_done_waits_for_the_letterbox():
 
 def main():
     test_store()
+    test_concurrent_outcomes_first_wins()
     test_no_request()
     test_done_skipped_error()
     test_deadline_counts_from_the_request()

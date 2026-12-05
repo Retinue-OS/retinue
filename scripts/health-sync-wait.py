@@ -19,7 +19,7 @@ app, or a phone that skipped it at once); 2 otherwise. On anything but
 `done`, check how fresh the data is as the chamber's instructions say, and
 tell the user.
 
-The deadline is `--timeout` seconds (default 15) counted from when the
+The deadline is `--timeout` seconds (default 15, at most 60) counted from when the
 message reached the gateway, not from this call: a turn that runs late has
 already had the time. After `done`, it waits up to `--settle` seconds
 (default 5, at most 5) until no file a chamber's `accepts` declaration takes
@@ -50,6 +50,8 @@ import shell_health_sync  # noqa: E402
 ENV_ID = "RETINUE_SHELL_HEALTH_SYNC"
 ENV_DIR = "RETINUE_SHELL_HEALTH_SYNC_DIR"
 DEFAULT_TIMEOUT = 15.0
+# A turn is never held longer than this, whatever --timeout asks.
+MAX_TIMEOUT = 60.0
 SETTLE_MAX = 5.0
 POLL = 0.25
 # Hidden names in the letterbox that are a document on its way: one the
@@ -136,13 +138,17 @@ def wait(sid: str | None, directory: str | None, timeout: float = DEFAULT_TIMEOU
     if not shell_health_sync.valid_id(sid) or not directory:
         return {"result": "error", "id": sid,
                 "line": "error: this turn's health-sync request is malformed"}
+    timeout = max(0.0, min(float(timeout), MAX_TIMEOUT))
     started = _now()
     rec = shell_health_sync.load(Path(directory), sid)
     if rec is None:
         return {"result": "error", "id": sid,
                 "line": "error: the gateway has no record of this message's health sync"}
     requested = _parse_time(rec.get("requested_at"))
-    deadline = (requested if requested is not None else started) + timeout
+    # From the request, but never later than `timeout` from now (a request
+    # time in the future, clock skew, must not stretch the wait).
+    deadline = min((requested if requested is not None else started) + timeout,
+                   started + timeout)
     while rec.get("state") not in shell_health_sync.FINAL_STATES:
         if _now() >= deadline:
             n = int(timeout) if float(timeout).is_integer() else timeout
@@ -176,7 +182,8 @@ def wait(sid: str | None, directory: str | None, timeout: float = DEFAULT_TIMEOU
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
-                    help="seconds from the message's arrival to wait for the phone (default 15)")
+                    help="seconds from the message's arrival to wait for the phone "
+                         "(default 15, at most 60)")
     ap.add_argument("--settle", type=float, default=SETTLE_MAX,
                     help="seconds to wait for the letterbox after `done` (default and maximum 5)")
     ap.add_argument("--json", action="store_true", help="print the outcome as JSON")
