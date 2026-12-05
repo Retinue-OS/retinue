@@ -1,0 +1,824 @@
+//! The web page and its JSON API.
+//!
+//! Every API call carries the one-time token in a header; the page itself
+//! is public to whoever reaches the listener, which is only root (the Unix
+//! socket) or this host's loopback. Requests whose Host is not a loopback
+//! name are refused, so a web page elsewhere cannot reach the API through a
+//! name that resolves to 127.0.0.1.
+
+use crate::chambers;
+use crate::envfile::{self, EnvFile};
+use crate::instance::Instance;
+use crate::jobs::Jobs;
+use crate::util::{self, has_command, run, sh_quote};
+use serde_json::{json, Map, Value};
+use std::io::{Cursor, Read};
+use std::path::PathBuf;
+use tiny_http::{Header, Method, Request, Response};
+
+const INDEX: &str = include_str!("../ui/index.html");
+const APP_JS: &str = include_str!("../ui/app.js");
+const STYLE: &str = include_str!("../ui/style.css");
+const MAX_BODY: u64 = 1024 * 1024;
+
+pub struct Ctx {
+    pub inst: Instance,
+    pub jobs: Jobs,
+    pub token: String,
+    pub release_url: String,
+}
+
+/// What the main loop does after answering.
+pub enum After {
+    Continue,
+    /// Replace this process with the (new) binary at the path.
+    Exec(PathBuf),
+}
+
+type Resp = Response<Cursor<Vec<u8>>>;
+
+struct ApiError(u16, String);
+
+impl From<String> for ApiError {
+    fn from(s: String) -> Self {
+        ApiError(400, s)
+    }
+}
+impl From<&str> for ApiError {
+    fn from(s: &str) -> Self {
+        ApiError(400, s.to_string())
+    }
+}
+
+type ApiResult = Result<Value, ApiError>;
+
+fn header(name: &str, value: &str) -> Header {
+    Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("valid header")
+}
+
+fn respond(status: u16, content_type: &str, body: Vec<u8>) -> Resp {
+    Response::from_data(body)
+        .with_status_code(status)
+        .with_header(header("Content-Type", content_type))
+        .with_header(header("Cache-Control", "no-store"))
+        .with_header(header("X-Content-Type-Options", "nosniff"))
+        .with_header(header("X-Frame-Options", "DENY"))
+        .with_header(header("Referrer-Policy", "no-referrer"))
+        .with_header(header(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        ))
+}
+
+fn json_resp(status: u16, v: &Value) -> Resp {
+    respond(status, "application/json", v.to_string().into_bytes())
+}
+
+fn header_value<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
+    req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str())
+}
+
+/// Host is a loopback name (with any port).
+fn loopback_host(host: &str) -> bool {
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host)
+    };
+    matches!(name, "localhost" | "127.0.0.1" | "::1")
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        (k == key).then(|| v.to_string())
+    })
+}
+
+pub fn handle(ctx: &Ctx, req: &mut Request) -> (Resp, After) {
+    if !header_value(req, "Host").is_some_and(loopback_host) {
+        return (json_resp(421, &json!({"error": "open the page through localhost"})), After::Continue);
+    }
+    let url = req.url().to_string();
+    let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
+    let method = req.method().clone();
+
+    if method == Method::Get {
+        match path {
+            "/" | "/index.html" => return (respond(200, "text/html; charset=utf-8", INDEX.into()), After::Continue),
+            "/app.js" => return (respond(200, "text/javascript; charset=utf-8", APP_JS.into()), After::Continue),
+            "/style.css" => return (respond(200, "text/css; charset=utf-8", STYLE.into()), After::Continue),
+            _ => {}
+        }
+    }
+    let Some(api) = path.strip_prefix("/api/") else {
+        return (json_resp(404, &json!({"error": "not found"})), After::Continue);
+    };
+    if !header_value(req, "X-Bootstrapper-Token").is_some_and(|t| util::same(t, &ctx.token)) {
+        return (json_resp(401, &json!({"error": "missing or wrong token: open the link the bootstrapper printed"})), After::Continue);
+    }
+
+    let body: Value = if method == Method::Post {
+        let mut text = String::new();
+        if req.as_reader().take(MAX_BODY).read_to_string(&mut text).is_err() {
+            return (json_resp(400, &json!({"error": "unreadable body"})), After::Continue);
+        }
+        if text.trim().is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(e) => return (json_resp(400, &json!({"error": format!("bad JSON: {e}")})), After::Continue),
+            }
+        }
+    } else {
+        Value::Null
+    };
+
+    let mut after = After::Continue;
+    let result: ApiResult = match (method, api) {
+        (Method::Get, "status") => status(ctx),
+        (Method::Post, "install") => install(ctx),
+        (Method::Post, "stack") => stack(ctx, &body),
+        (Method::Post, "update/check") => update_check(ctx),
+        (Method::Post, "update/framework") => update_framework(ctx),
+        (Method::Post, "update/chambers") => update_chambers(ctx, &body),
+        (Method::Post, "update/self") => match self_update(ctx) {
+            Ok(exe) => {
+                after = After::Exec(exe);
+                Ok(json!({"restarting": true}))
+            }
+            Err(e) => Err(ApiError(502, e)),
+        },
+        (Method::Get, "essentials") => essentials(ctx),
+        (Method::Post, "essentials") => save_essentials(ctx, &body),
+        (Method::Get, "settings") => settings(ctx),
+        (Method::Post, "settings") => save_settings(ctx, &body),
+        (Method::Get, "chambers") => list_chambers(ctx),
+        (Method::Post, "chambers") => save_chamber(ctx, &body),
+        (Method::Get, "gateways") => gateways(ctx),
+        (Method::Post, "gateways/remove") => remove_gateway(ctx, &body),
+        (Method::Get, "jobs") => Ok(json!({"jobs": ctx.jobs.list()})),
+        (Method::Get, "jobs/log") => {
+            let id = query_param(query, "id").unwrap_or_default();
+            let offset = query_param(query, "offset").and_then(|o| o.parse().ok()).unwrap_or(0);
+            ctx.jobs.log(&id, offset).map_err(|e| ApiError(404, e))
+        }
+        _ => Err(ApiError(404, "no such API call".into())),
+    };
+    match result {
+        Ok(v) => (json_resp(200, &v), after),
+        Err(ApiError(code, msg)) => (json_resp(code, &json!({"error": msg})), After::Continue),
+    }
+}
+
+fn is_root() -> bool {
+    run("id", &["-u"], None).map(|s| s.trim() == "0").unwrap_or(false)
+}
+
+/// The release asset suffix for this binary's architecture, as `uname -m`
+/// spells it (the one-line start command picks the download the same way).
+pub fn asset_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "arm" => "armv7l",
+        other => other,
+    }
+}
+
+fn status(ctx: &Ctx) -> ApiResult {
+    let inst = &ctx.inst;
+    let docker = has_command("docker");
+    let compose = if docker {
+        run("docker", &["compose", "version", "--short"], None).ok().map(|s| s.trim().to_string())
+    } else {
+        None
+    };
+    let env = inst.env().unwrap_or_default();
+    let containers: Vec<Value> = if compose.is_some() && inst.checked_out() {
+        inst.containers()
+            .iter()
+            .map(|c| {
+                json!({
+                    "service": c.get("Service").cloned().unwrap_or(Value::Null),
+                    "state": c.get("State").cloned().unwrap_or(Value::Null),
+                    "status": c.get("Status").cloned().unwrap_or(Value::Null),
+                    "health": c.get("Health").cloned().unwrap_or(Value::Null),
+                })
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    Ok(json!({
+        "version": crate::VERSION,
+        "commit": crate::COMMIT,
+        "dir": inst.dir,
+        "root": is_root(),
+        "arch": asset_arch(),
+        "docker": docker,
+        "compose": compose,
+        "git": has_command("git"),
+        "curl": has_command("curl"),
+        "checkout": inst.checked_out(),
+        "repo": inst.git_state(),
+        "env": inst.env_path().exists(),
+        "chambers": inst.chambers_path().exists(),
+        "override": {
+            "present": inst.override_path().exists(),
+            "mounts_chambers": inst.override_mounts_chambers(),
+        },
+        "domain": env.get("RETINUE_DOMAIN").unwrap_or_default(),
+        "profiles": inst.profiles(&env),
+        "containers": containers,
+        "job": ctx.jobs.running(),
+    }))
+}
+
+fn need_checkout(ctx: &Ctx) -> Result<(), ApiError> {
+    if ctx.inst.checked_out() {
+        Ok(())
+    } else {
+        Err(ApiError(409, "Retinue is not installed yet: run Install first".into()))
+    }
+}
+
+fn need_docker(ctx: &Ctx) -> Result<(), ApiError> {
+    need_checkout(ctx)?;
+    if has_command("docker") {
+        Ok(())
+    } else {
+        Err(ApiError(409, "Docker is not installed yet: run Install first".into()))
+    }
+}
+
+fn start_job(ctx: &Ctx, title: &str, script: &str) -> ApiResult {
+    ctx.jobs.start(title, script, &ctx.inst.dir).map(|j| json!({"job": j})).map_err(|e| ApiError(409, e))
+}
+
+fn install(ctx: &Ctx) -> ApiResult {
+    if !is_root() {
+        return Err(ApiError(403, "installing needs root: start the bootstrapper with sudo".into()));
+    }
+    ctx.jobs.start("Install Docker and Retinue", &ctx.inst.install_script(), std::path::Path::new("/"))
+        .map(|j| json!({"job": j}))
+        .map_err(|e| ApiError(409, e))
+}
+
+fn service_name(s: &str) -> Result<&str, ApiError> {
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') {
+        Ok(s)
+    } else {
+        Err("not a service name".into())
+    }
+}
+
+fn stack(ctx: &Ctx, body: &Value) -> ApiResult {
+    need_docker(ctx)?;
+    let c = ctx.inst.compose_cmd();
+    let action = body.get("action").and_then(Value::as_str).unwrap_or("");
+    let service = match body.get("service").and_then(Value::as_str) {
+        Some(s) => Some(service_name(s)?),
+        None => None,
+    };
+    let env = ctx.inst.env()?;
+    let profiles = ctx.inst.profiles(&env);
+    let edge = profiles.iter().any(|p| p == "edge");
+    if action == "start" && edge && env.get("RETINUE_DOMAIN").unwrap_or_default().is_empty() {
+        return Err("set the domain first (Essentials): the shipped Traefik needs it".into());
+    }
+    match (action, service) {
+        ("start", None) => {
+            let notes = ctx.inst.ensure_files()?;
+            let mut v = start_job(ctx, "Start Retinue", &format!("{c} up -d --build --remove-orphans"))?;
+            v["notes"] = json!(notes);
+            Ok(v)
+        }
+        ("restart", None) => start_job(ctx, "Restart Retinue", &format!("{c} restart")),
+        ("restart", Some(s)) => start_job(ctx, &format!("Restart {s}"), &format!("{c} restart {s}")),
+        ("stop", None) => start_job(ctx, "Stop Retinue", &format!("{c} stop")),
+        _ => Err("unknown action".into()),
+    }
+}
+
+fn git(ctx: &Ctx, args: &[&str]) -> Result<String, String> {
+    let dir = ctx.inst.dir.to_string_lossy().to_string();
+    let mut all = vec!["-C", dir.as_str()];
+    all.extend_from_slice(args);
+    run("git", &all, None).map(|s| s.trim().to_string())
+}
+
+fn update_check(ctx: &Ctx) -> ApiResult {
+    need_checkout(ctx)?;
+    let branch = git(ctx, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    if branch == "HEAD" {
+        return Ok(json!({
+            "detached": true,
+            "note": "This checkout is pinned to a commit (for example a submodule of a deployment repository): update it the way that deployment does.",
+        }));
+    }
+    git(ctx, &["fetch", "--quiet", "origin"]).map_err(|e| ApiError(502, format!("git fetch: {e}")))?;
+    let upstream = git(ctx, &["rev-parse", "--abbrev-ref", "@{u}"]).map_err(|_| ApiError(409, format!("branch {branch} tracks no remote branch")))?;
+    let log = git(ctx, &["log", "--format=%h %cs %s", "HEAD..@{u}"])?;
+    let ahead = git(ctx, &["rev-list", "--count", "@{u}..HEAD"]).unwrap_or_default();
+    let changes = git(ctx, &["status", "--porcelain", "--untracked-files=no"]).unwrap_or_default();
+    Ok(json!({
+        "detached": false,
+        "branch": branch,
+        "upstream": upstream,
+        "commits": log.lines().collect::<Vec<_>>(),
+        "local_commits": ahead.parse::<u64>().unwrap_or(0),
+        "local_changes": changes.lines().count(),
+    }))
+}
+
+fn update_framework(ctx: &Ctx) -> ApiResult {
+    need_docker(ctx)?;
+    let dir = sh_quote(&ctx.inst.dir.to_string_lossy());
+    let c = ctx.inst.compose_cmd();
+    start_job(
+        ctx,
+        "Update Retinue",
+        &format!("git -C {dir} pull --ff-only\ngit -C {dir} log -1 --format='Now at %h %cs %s'\n{c} up -d --build --remove-orphans"),
+    )
+}
+
+fn update_chambers(ctx: &Ctx, body: &Value) -> ApiResult {
+    need_docker(ctx)?;
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    if !name.is_empty() {
+        chambers::validate_name(name)?;
+    }
+    let inner = r#"for d in /workspace/chambers/*/; do
+  d=${d%/}; n=$(basename "$d")
+  [ -L "$d" ] && continue
+  [ -d "$d/.git" ] || continue
+  [ -z "$ONLY" ] || [ "$n" = "$ONLY" ] || continue
+  echo "== $n"
+  if git -C "$d" rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then
+    git -C "$d" pull --ff-only || echo "(not updated: see above)"
+  else
+    echo "(no upstream branch: nothing to pull)"
+  fi
+done"#;
+    let c = ctx.inst.compose_cmd();
+    let title = if name.is_empty() { "Update all chambers".to_string() } else { format!("Update chamber {name}") };
+    start_job(ctx, &title, &format!("{c} exec -T -e ONLY={} retinue sh -c {}", sh_quote(name), sh_quote(inner)))
+}
+
+/// Download the newest bootstrapper, check it, put it in place of this one.
+fn self_update(ctx: &Ctx) -> Result<PathBuf, String> {
+    if !has_command("curl") || !has_command("sha256sum") {
+        return Err("updating needs curl and sha256sum".into());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let name = exe.file_name().and_then(|n| n.to_str()).unwrap_or("retinue-bootstrapper").to_string();
+    let new = exe.with_file_name(format!(".{name}.new"));
+    let asset = format!("retinue-bootstrapper-{}", asset_arch());
+    let base = ctx.release_url.trim_end_matches('/');
+    let new_s = new.to_string_lossy().to_string();
+    run("curl", &["-fsSL", "-o", &new_s, &format!("{base}/{asset}")], None).map_err(|e| format!("download: {e}"))?;
+    let sums = run("curl", &["-fsSL", &format!("{base}/SHA256SUMS")], None).map_err(|e| format!("download SHA256SUMS: {e}"))?;
+    let expected = sums
+        .lines()
+        .find_map(|l| {
+            let mut parts = l.split_whitespace();
+            let (h, f) = (parts.next()?, parts.next()?);
+            (f.trim_start_matches('*') == asset).then(|| h.to_string())
+        })
+        .ok_or_else(|| format!("{asset} is not listed in SHA256SUMS"))?;
+    let actual = run("sha256sum", &[&new_s], None)?;
+    if actual.split_whitespace().next() != Some(expected.as_str()) {
+        let _ = std::fs::remove_file(&new);
+        return Err("the download does not match its checksum".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    }
+    let version = run(&new_s, &["--version"], None).map_err(|e| format!("the new binary does not run: {e}"))?;
+    if !version.starts_with("retinue-bootstrapper") {
+        return Err("the download is not a retinue-bootstrapper".into());
+    }
+    std::fs::rename(&new, &exe).map_err(|e| format!("replacing {}: {e}", exe.display()))?;
+    Ok(exe)
+}
+
+/// The users in TRAEFIK_BASIC_AUTH_USERS (`user:hash`, comma-separated).
+fn auth_users(env: &EnvFile) -> Vec<(String, String)> {
+    env.get("TRAEFIK_BASIC_AUTH_USERS")
+        .unwrap_or_default()
+        .split([',', '\n'])
+        .filter_map(|e| {
+            let (u, h) = e.trim().split_once(':')?;
+            (!u.trim().is_empty()).then(|| (u.trim().to_string(), h.trim().to_string()))
+        })
+        .collect()
+}
+
+fn essentials(ctx: &Ctx) -> ApiResult {
+    let env = ctx.inst.env()?;
+    let suggestions: Vec<String> = ctx.inst.addresses().iter().map(|a| format!("{}.nip.io", a.replace('.', "-"))).collect();
+    Ok(json!({
+        "domain": env.get("RETINUE_DOMAIN").unwrap_or_default(),
+        "suggestions": suggestions,
+        "profiles": ctx.inst.profiles(&env),
+        "acme_email": env.get("RETINUE_ACME_EMAIL").unwrap_or_default(),
+        "users": auth_users(&env).into_iter().map(|(u, _)| u).collect::<Vec<_>>(),
+        "forgejo_owner": env.get("FORGEJO_OWNER_USER").unwrap_or_default(),
+        "env_exists": ctx.inst.env_path().exists(),
+    }))
+}
+
+fn field<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
+    body.get(key).and_then(Value::as_str).map(str::trim)
+}
+
+fn simple_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+fn save_essentials(ctx: &Ctx, body: &Value) -> ApiResult {
+    need_checkout(ctx)?;
+    let mut env = ctx.inst.env()?;
+    let mut notes: Vec<String> = vec![];
+    let s = |k: &'static str| field(body, k);
+
+    if let Some(list) = body.get("profiles").and_then(Value::as_array) {
+        let mut profiles: Vec<String> = vec![];
+        for p in list {
+            let p = p.as_str().ok_or("profiles are names")?;
+            if !simple_name(p) {
+                return Err(format!("not a profile name: {p}").into());
+            }
+            if !profiles.iter().any(|q| q == p) {
+                profiles.push(p.to_string());
+            }
+        }
+        env.set("COMPOSE_PROFILES", &profiles.join(","));
+        let edge = profiles.iter().any(|p| p == "edge");
+        // With the shipped Traefik the dashboard trusts it by name; without
+        // it that name resolves to nothing, which would refuse every
+        // user-authority request (see .env.example, EDGE_PROXY_PEERS).
+        match (edge, env.get("EDGE_PROXY_PEERS").as_deref()) {
+            (true, None) => env.set("EDGE_PROXY_PEERS", "traefik"),
+            (false, Some("traefik")) => {
+                env.unset("EDGE_PROXY_PEERS");
+                notes.push("EDGE_PROXY_PEERS removed: it named the shipped Traefik, which is now off".into());
+            }
+            _ => {}
+        }
+    }
+    if let Some(domain) = s("domain") {
+        let domain = domain.to_ascii_lowercase();
+        if domain.is_empty() {
+            env.unset("RETINUE_DOMAIN");
+        } else if util::valid_domain(&domain) {
+            env.set("RETINUE_DOMAIN", &domain);
+        } else {
+            return Err(format!("not a usable host name: {domain}").into());
+        }
+    }
+    if let Some(email) = s("acme_email") {
+        if email.is_empty() {
+            env.unset("RETINUE_ACME_EMAIL");
+        } else if email.contains('@') && !email.contains(char::is_whitespace) {
+            env.set("RETINUE_ACME_EMAIL", email);
+        } else {
+            return Err("not an e-mail address".into());
+        }
+    }
+    if let Some(owner) = s("forgejo_owner") {
+        if owner.is_empty() {
+            env.unset("FORGEJO_OWNER_USER");
+        } else if owner == "retinue" || !simple_name(owner) {
+            return Err("Forgejo's owner is a plain user name, and not `retinue` (the agents' account)".into());
+        } else {
+            env.set("FORGEJO_OWNER_USER", owner);
+        }
+    }
+    let mut users = auth_users(&env);
+    let mut users_changed = false;
+    if let Some(gone) = s("remove_user").filter(|u| !u.is_empty()) {
+        users.retain(|(u, _)| u != gone);
+        users_changed = true;
+    }
+    if let Some(password) = body.get("password").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+        let user = s("user").unwrap_or("");
+        if !simple_name(user) {
+            return Err("the sign-in name is letters, digits, '.', '_' and '-'".into());
+        }
+        if password.chars().count() < 10 {
+            return Err("use a password of at least 10 characters".into());
+        }
+        let hash = crate::apr1::apr1(password, &crate::apr1::salt());
+        match users.iter_mut().find(|(u, _)| u == user) {
+            Some(entry) => entry.1 = hash,
+            None => users.push((user.to_string(), hash)),
+        }
+        users_changed = true;
+    }
+    if users_changed {
+        let joined = users.iter().map(|(u, h)| format!("{u}:{h}")).collect::<Vec<_>>().join(",");
+        if joined.is_empty() {
+            env.unset("TRAEFIK_BASIC_AUTH_USERS");
+        } else {
+            env.set("TRAEFIK_BASIC_AUTH_USERS", &joined);
+        }
+    }
+    // Shared secrets the stack needs and nobody should have to invent.
+    for key in ["UPDATER_TOKEN", "CHAT_ERASE_TOKEN"] {
+        if env.get(key).unwrap_or_default().is_empty() {
+            env.set(key, &util::random_hex(32));
+            notes.push(format!("generated {key}"));
+        }
+    }
+    ctx.inst.save_env(&env)?;
+    notes.extend(ctx.inst.ensure_files()?);
+    let mut v = essentials(ctx)?;
+    v["notes"] = json!(notes);
+    Ok(v)
+}
+
+/// The example's groups with the instance's values. Secret values are not
+/// sent: the page only learns whether they are set.
+fn groups_json(groups: &[envfile::Group], env: &EnvFile, only: Option<&[String]>) -> Vec<Value> {
+    groups
+        .iter()
+        .filter_map(|g| {
+            let keys: Vec<Value> = g
+                .keys
+                .iter()
+                .filter(|k| only.map_or(true, |o| o.contains(&k.name)))
+                .map(|k| {
+                    let value = env.get(&k.name);
+                    let secret = envfile::is_secret(&k.name);
+                    let set = value.is_some();
+                    let shown = if secret { None } else { value };
+                    let example = if secret { String::new() } else { k.example.clone() };
+                    json!({
+                        "name": k.name,
+                        "example": example,
+                        "hint": k.hint,
+                        "optional": k.optional,
+                        "secret": secret,
+                        "set": set,
+                        "value": shown,
+                    })
+                })
+                .collect();
+            if only.is_some() && keys.is_empty() {
+                return None;
+            }
+            Some(json!({"section": g.section, "help": g.help, "keys": keys}))
+        })
+        .collect()
+}
+
+fn example(ctx: &Ctx) -> Result<Vec<envfile::Group>, ApiError> {
+    need_checkout(ctx)?;
+    let text = std::fs::read_to_string(ctx.inst.example_path()).map_err(|e| ApiError(500, format!(".env.example: {e}")))?;
+    Ok(envfile::parse_example(&text))
+}
+
+fn settings(ctx: &Ctx) -> ApiResult {
+    let groups = example(ctx)?;
+    let env = ctx.inst.env()?;
+    let known: Vec<&str> = groups.iter().flat_map(|g| g.keys.iter().map(|k| k.name.as_str())).collect();
+    let other: Vec<Value> = env
+        .keys()
+        .into_iter()
+        .filter(|k| !known.contains(&k.as_str()))
+        .map(|k| {
+            let secret = envfile::is_secret(&k);
+            let shown = if secret { None } else { env.get(&k) };
+            json!({"name": k, "example": "", "hint": "", "optional": true, "secret": secret, "set": true, "value": shown})
+        })
+        .collect();
+    let mut out = groups_json(&groups, &env, None);
+    if !other.is_empty() {
+        out.push(json!({"section": "Not in .env.example", "help": "Set in this instance's .env but not described in .env.example.", "keys": other}));
+    }
+    Ok(json!({"groups": out}))
+}
+
+fn valid_key(k: &str) -> bool {
+    let mut b = k.bytes();
+    matches!(b.next(), Some(c) if c.is_ascii_uppercase())
+        && b.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+}
+
+fn save_settings(ctx: &Ctx, body: &Value) -> ApiResult {
+    need_checkout(ctx)?;
+    let mut env = ctx.inst.env()?;
+    let empty = Map::new();
+    let set = body.get("set").and_then(Value::as_object).unwrap_or(&empty);
+    for (k, v) in set {
+        let v = v.as_str().ok_or_else(|| format!("{k}: the value must be text"))?;
+        if !valid_key(k) {
+            return Err(format!("not a variable name: {k}").into());
+        }
+        if v.contains('\0') {
+            return Err(format!("{k}: invalid character").into());
+        }
+        if k == "RETINUE_DOMAIN" && !v.is_empty() && !util::valid_domain(v) {
+            return Err(format!("not a usable host name: {v}").into());
+        }
+        env.set(k, v);
+    }
+    if let Some(list) = body.get("unset").and_then(Value::as_array) {
+        for k in list.iter().filter_map(Value::as_str) {
+            if valid_key(k) {
+                env.unset(k);
+            }
+        }
+    }
+    ctx.inst.save_env(&env)?;
+    Ok(json!({"saved": true, "note": "Saved. Start / apply changes recreates the containers whose settings changed."}))
+}
+
+fn list_chambers(ctx: &Ctx) -> ApiResult {
+    need_checkout(ctx)?;
+    let doc = chambers::load(&ctx.inst.chambers_path())?;
+    let env = ctx.inst.env()?;
+    Ok(json!({
+        "exists": ctx.inst.chambers_path().exists(),
+        "chambers": doc["chambers"],
+        "forge": ctx.inst.profiles(&env).iter().any(|p| p == "forge"),
+        "mounted": ctx.inst.override_mounts_chambers(),
+    }))
+}
+
+fn retinue_running(ctx: &Ctx) -> bool {
+    ctx.inst.containers().iter().any(|c| {
+        c.get("Service").and_then(Value::as_str) == Some("retinue") && c.get("State").and_then(Value::as_str) == Some("running")
+    })
+}
+
+fn save_chamber(ctx: &Ctx, body: &Value) -> ApiResult {
+    need_checkout(ctx)?;
+    let path = ctx.inst.chambers_path();
+    let mut doc = chambers::load(&path)?;
+    let c = ctx.inst.compose_cmd();
+    match body.get("op").and_then(Value::as_str).unwrap_or("") {
+        "save" => {
+            let entry = body.get("entry").and_then(Value::as_object).ok_or("no entry")?;
+            let name = entry.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            let create = body.get("create").and_then(Value::as_bool).unwrap_or(false);
+            if create {
+                if chambers::get(&doc, &name).is_some() {
+                    return Err(format!("there is already a chamber {name}").into());
+                }
+                if !retinue_running(ctx) {
+                    return Err(ApiError(409, "a new chamber is created inside the running Retinue: start it first".into()));
+                }
+            }
+            chambers::upsert(&mut doc, entry)?;
+            chambers::save(&path, &doc)?;
+            if create {
+                let env = ctx.inst.env()?;
+                let forge = ctx.inst.profiles(&env).iter().any(|p| p == "forge");
+                let inner = format!(
+                    "set -e\nd=/workspace/chambers/{n}\nif [ -e \"$d\" ]; then echo \"$d exists already\"; exit 1; fi\n\
+                     mkdir -p \"$d\" && cd \"$d\"\ngit init -q -b main\n\
+                     printf '# %s\\n\\nA Retinue chamber.\\n' {n} > README.md\ngit add README.md\n\
+                     git -c user.name=Retinue -c user.email=retinue@localhost commit -q -m 'New chamber'\n\
+                     echo \"Created $d\"\n{forgejo}",
+                    n = sh_quote(&name),
+                    forgejo = if forge { "python3 /workspace/scripts/forgejo-chambers.py --once || true\n" } else { "" },
+                );
+                let mut v = start_job(ctx, &format!("Create chamber {name}"), &format!("{c} exec -T retinue sh -c {}\n{c} restart retinue", sh_quote(&inner)))?;
+                v["chambers"] = doc["chambers"].clone();
+                return Ok(v);
+            }
+            Ok(json!({"chambers": doc["chambers"], "restart": true}))
+        }
+        "remove" => {
+            let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+            chambers::validate_name(name)?;
+            let entry = chambers::get(&doc, name).cloned().ok_or("no such chamber")?;
+            let delete = body.get("delete_files").and_then(Value::as_bool).unwrap_or(false);
+            if delete && body.get("confirm").and_then(Value::as_str) != Some(name) {
+                return Err("type the chamber's name to confirm deleting its files".into());
+            }
+            chambers::remove(&mut doc, name);
+            chambers::save(&path, &doc)?;
+            if delete && entry.get("path").is_none() && retinue_running(ctx) {
+                let mut v = start_job(
+                    ctx,
+                    &format!("Delete chamber {name}"),
+                    &format!("{c} exec -T retinue rm -rf -- /workspace/chambers/{}\n{c} restart retinue", sh_quote(name)),
+                )?;
+                v["chambers"] = doc["chambers"].clone();
+                return Ok(v);
+            }
+            Ok(json!({"chambers": doc["chambers"], "restart": true}))
+        }
+        _ => Err("unknown operation".into()),
+    }
+}
+
+fn gateways(ctx: &Ctx) -> ApiResult {
+    need_docker(ctx)?;
+    let env = ctx.inst.env()?;
+    let groups = example(ctx)?;
+    let list = ctx.inst.gateways(&env).map_err(|e| ApiError(500, e))?;
+    let example_keys: Vec<String> = groups.iter().flat_map(|g| g.keys.iter().map(|k| k.name.clone())).collect();
+    let out: Vec<Value> = list
+        .into_iter()
+        .map(|mut g| {
+            let prefix = format!("{}_", g["prefix"].as_str().unwrap_or(""));
+            let mut form: Vec<String> = g["keys"].as_array().map(|a| a.iter().filter_map(|k| k.as_str().map(String::from)).collect()).unwrap_or_default();
+            if g["base"] == true {
+                form.extend(example_keys.iter().filter(|k| k.starts_with(&prefix)).cloned());
+            }
+            form.sort();
+            form.dedup();
+            g["groups"] = json!(groups_json(&groups, &env, Some(&form)));
+            g
+        })
+        .collect();
+    let domain = env.get("RETINUE_DOMAIN").unwrap_or_default();
+    let dashboard = if domain.is_empty() { Value::Null } else { json!(format!("https://{domain}/gateways")) };
+    Ok(json!({ "gateways": out, "dashboard": dashboard }))
+}
+
+fn remove_gateway(ctx: &Ctx, body: &Value) -> ApiResult {
+    need_docker(ctx)?;
+    let service = body.get("service").and_then(Value::as_str).unwrap_or("");
+    service_name(service)?;
+    if body.get("confirm").and_then(Value::as_str) != Some(service) {
+        return Err("type the gateway's name to confirm".into());
+    }
+    let mut env = ctx.inst.env()?;
+    let list = ctx.inst.gateways(&env).map_err(|e| ApiError(500, e))?;
+    let g = list.iter().find(|g| g["service"] == service).ok_or("no such gateway")?;
+    let chosen: Vec<&str> = body.get("volumes").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    let mut targets: Vec<String> = vec![];
+    for v in g["volumes"].as_array().into_iter().flatten() {
+        if chosen.contains(&v["name"].as_str().unwrap_or("")) {
+            targets.push(v["target"].as_str().unwrap_or("").to_string());
+        }
+    }
+    if targets.len() != chosen.len() {
+        return Err("a chosen volume does not belong to this gateway".into());
+    }
+    // The variables it owns, plus (for a base gateway) any set variable with
+    // its prefix, unless another service reads it too.
+    let mut clear: Vec<String> = g["keys"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(String::from)).collect();
+    if g["base"] == true {
+        let prefix = format!("{}_", g["prefix"].as_str().unwrap_or(""));
+        let shared: Vec<String> = list
+            .iter()
+            .filter(|o| o["service"] != service)
+            .flat_map(|o| o["keys"].as_array().cloned().unwrap_or_default())
+            .filter_map(|k| k.as_str().map(String::from))
+            .collect();
+        clear.extend(env.keys().into_iter().filter(|k| k.starts_with(&prefix) && !shared.contains(k)));
+    }
+    clear.sort();
+    clear.dedup();
+    let cleared: Vec<String> = clear.into_iter().filter(|k| env.get(k).is_some()).collect();
+    for k in &cleared {
+        env.unset(k);
+    }
+    ctx.inst.save_env(&env)?;
+    let c = ctx.inst.compose_cmd();
+    let mut script = format!("{c} stop {service}\n");
+    if !targets.is_empty() {
+        let quoted: Vec<String> = targets.iter().map(|t| sh_quote(t)).collect();
+        script.push_str(&format!(
+            "{c} run --rm --no-deps -T --entrypoint sh {service} -c 'for d in \"$@\"; do echo \"Emptying $d\"; find \"$d\" -mindepth 1 -delete; done' sh {}\n",
+            quoted.join(" ")
+        ));
+    }
+    script.push_str(&format!("{c} up -d --remove-orphans\n"));
+    let mut v = start_job(ctx, &format!("Remove {service}"), &script)?;
+    v["cleared"] = json!(cleared);
+    if g["base"] != true {
+        v["note"] = json!(format!("{service} is defined in docker-compose.override.yml: delete its service there too."));
+    }
+    Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosts() {
+        for ok in ["localhost", "localhost:8787", "127.0.0.1:8787", "[::1]:8787"] {
+            assert!(loopback_host(ok), "{ok}");
+        }
+        for bad in ["evil.example", "localhost.evil.example:8787", "127.0.0.1.nip.io", ""] {
+            assert!(!loopback_host(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn users() {
+        let env = EnvFile::parse("TRAEFIK_BASIC_AUTH_USERS='a:$apr1$x$y,b:$apr1$z$w'\n");
+        let u = auth_users(&env);
+        assert_eq!(u, vec![("a".into(), "$apr1$x$y".into()), ("b".into(), "$apr1$z$w".into())]);
+    }
+}

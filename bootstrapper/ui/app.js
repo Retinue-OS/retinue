@@ -1,0 +1,502 @@
+"use strict";
+
+// The one-time token arrives after `#` in the printed link (never sent to the
+// server in the URL); keep it for this tab and take it out of the address bar.
+const TOKEN_KEY = "retinue-bootstrapper-token";
+(() => {
+  const m = location.hash.match(/[#&]t=([0-9a-f]+)/);
+  if (m) {
+    sessionStorage.setItem(TOKEN_KEY, m[1]);
+    history.replaceState(null, "", location.pathname);
+  }
+})();
+
+const $ = (sel) => document.querySelector(sel);
+
+function el(tag, attrs, ...children) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === "class") n.className = v;
+    else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+    else if (k === "text") n.textContent = v;
+    else n.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of children.flat(Infinity)) {
+    if (c === null || c === undefined || c === false) continue;
+    n.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return n;
+}
+
+async function api(path, body) {
+  const opts = { headers: { "X-Bootstrapper-Token": sessionStorage.getItem(TOKEN_KEY) || "" } };
+  if (body !== undefined) {
+    opts.method = "POST";
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const r = await fetch("/api/" + path, opts);
+  let data = {};
+  try { data = await r.json(); } catch (_) { /* not JSON */ }
+  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+
+let toastTimer;
+function toast(msg, isError) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.className = isError ? "error" : "";
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, isError ? 8000 : 4000);
+}
+
+// Run an API call from a button: disable it meanwhile, show errors, follow a
+// job if one was started.
+async function act(button, path, body, done) {
+  if (button) button.disabled = true;
+  try {
+    const res = await api(path, body);
+    if (res.job) followJob(res.job.id);
+    for (const n of res.notes || []) toast(n);
+    if (res.note) toast(res.note);
+    if (done) await done(res);
+    return res;
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+// ---- Jobs: the long steps, with their log in the bottom panel ------------
+
+let jobPoll = null;
+async function followJob(id) {
+  clearTimeout(jobPoll);
+  const panel = $("#job"), log = $("#job-log");
+  panel.hidden = false;
+  log.textContent = "";
+  let offset = 0;
+  const tick = async () => {
+    try {
+      const r = await api(`jobs/log?id=${encodeURIComponent(id)}&offset=${offset}`);
+      $("#job-title").textContent = r.job.title;
+      const st = $("#job-state");
+      st.textContent = r.job.state + (r.job.exit !== null && r.job.exit !== 0 ? ` (exit ${r.job.exit})` : "");
+      st.className = "chip " + ({ done: "ok", failed: "bad", interrupted: "warn" }[r.job.state] || "");
+      if (r.text) {
+        const atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 8;
+        log.textContent += r.text;
+        if (atEnd) log.scrollTop = log.scrollHeight;
+      }
+      offset = r.next;
+      if (r.job.state === "running" || !r.eof) {
+        jobPoll = setTimeout(tick, r.eof ? 1000 : 50);
+      } else {
+        render();
+      }
+    } catch (e) {
+      $("#job-state").textContent = e.message;
+    }
+  };
+  tick();
+}
+$("#job-close").addEventListener("click", () => { clearTimeout(jobPoll); $("#job").hidden = true; });
+
+// ---- Setting fields, shared by All settings and Gateways -----------------
+
+function field(k) {
+  const input = el("input", {
+    type: k.secret ? "password" : "text",
+    autocomplete: "off",
+    spellcheck: "false",
+    placeholder: k.secret ? (k.set ? "set — type to replace" : "not set") : (k.example || (k.optional ? "not set" : "")),
+  });
+  if (!k.secret && k.value !== null && k.value !== undefined) input.value = k.value;
+  const box = el("div", { class: "field", "data-key": k.name });
+  box._original = input.value;
+  box._input = input;
+  input.addEventListener("input", () => {
+    box.classList.remove("cleared");
+    box.classList.toggle("changed", input.value !== box._original);
+  });
+  const clear = k.set
+    ? el("button", { class: "link", type: "button", text: "unset", onclick: () => {
+        box.classList.add("cleared");
+        box.classList.remove("changed");
+        input.value = "";
+      } })
+    : null;
+  const gen = k.secret
+    ? el("button", { class: "link", type: "button", text: "generate", onclick: () => {
+        const b = new Uint8Array(32);
+        crypto.getRandomValues(b);
+        input.value = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+        input.type = "text";
+        box.classList.add("changed");
+      } })
+    : null;
+  box.append(
+    el("div", { class: "row" }, el("span", { class: "name", text: k.name }),
+      k.set ? el("span", { class: "chip ok", text: "set" }) : null, clear, gen),
+    input,
+    k.hint ? el("div", { class: "hint", text: k.hint }) : null,
+  );
+  return box;
+}
+
+function groupBlock(g) {
+  return el("div", { class: "group" },
+    g.help ? el("div", { class: "help", text: g.help }) : null,
+    g.keys.map(field));
+}
+
+// The changes in the fields under `root`, as {set, unset}.
+function collect(root) {
+  const set = {}, unset = [];
+  for (const box of root.querySelectorAll(".field")) {
+    const key = box.dataset.key, input = box._input;
+    if (box.classList.contains("cleared")) unset.push(key);
+    else if (input.value !== box._original) set[key] = input.value;
+  }
+  return { set, unset };
+}
+
+// ---- Views ---------------------------------------------------------------
+
+let current = "overview";
+let lastStatus = null;
+
+function setView(name) {
+  current = name;
+  for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("active", b.dataset.view === name);
+  render();
+}
+for (const b of document.querySelectorAll("#tabs button")) b.addEventListener("click", () => setView(b.dataset.view));
+
+async function render() {
+  const view = $("#view");
+  if (!sessionStorage.getItem(TOKEN_KEY)) {
+    view.replaceChildren(el("div", { class: "card warning" },
+      el("p", { text: "This page needs the link the bootstrapper printed in your terminal (it ends in #t=…)." })));
+    return;
+  }
+  try {
+    const node = await VIEWS[current]();
+    view.replaceChildren(node);
+  } catch (e) {
+    view.replaceChildren(el("div", { class: "card" }, el("p", { class: "error", text: e.message })));
+  }
+}
+
+function dashboardLink(domain, path, text) {
+  return domain ? el("a", { href: `https://${domain}${path}`, target: "_blank", rel: "noopener", text: text || `https://${domain}${path}` }) : null;
+}
+
+const VIEWS = {
+  async overview() {
+    const s = await api("status");
+    lastStatus = s;
+    $("#instance").textContent = `${s.dir} · bootstrapper ${s.version}${s.commit ? " (" + s.commit + ")" : ""}`;
+    const installed = s.docker && s.compose && s.git && s.checkout;
+    const running = s.containers.filter((c) => c.state === "running").length;
+    const domainReady = s.domain || !s.profiles.includes("edge");
+    const mark = (ok) => el("span", { class: "mark", text: ok ? "✓" : "○" });
+
+    const steps = el("ol", { class: "steps" },
+      el("li", {}, mark(installed), el("div", { class: "what" },
+        el("strong", { text: "Install" }),
+        el("p", { class: "muted", text: `Docker${s.compose ? " " + s.compose : ""}: ${s.docker ? "yes" : "no"} · git: ${s.git ? "yes" : "no"} · Retinue checkout: ${s.checkout ? "yes" : "no"}` })),
+        installed ? null : el("button", { class: "primary", onclick: (e) => act(e.target, "install", {}) }, "Install")),
+      el("li", {}, mark(s.env && domainReady), el("div", { class: "what" },
+        el("strong", { text: "Essentials" }),
+        el("p", { class: "muted", text: s.domain ? `Domain ${s.domain}; profiles ${s.profiles.join(", ") || "none"}` : "Domain, what to run, the dashboard's sign-in." })),
+        el("button", { onclick: () => setView("essentials") }, "Open")),
+      el("li", {}, mark(running > 0), el("div", { class: "what" },
+        el("strong", { text: "Start" }),
+        el("p", { class: "muted", text: running ? `${running} of ${s.containers.length} containers running.` : "Builds the images and starts the stack (the first time takes a while)." })),
+        el("div", { class: "row" },
+          el("button", { class: "primary", disabled: !installed, onclick: (e) => act(e.target, "stack", { action: "start" }) }, "Start / apply changes"),
+          running ? el("button", { onclick: (e) => act(e.target, "stack", { action: "restart" }) }, "Restart") : null,
+          running ? el("button", { onclick: (e) => act(e.target, "stack", { action: "stop" }) }, "Stop") : null)),
+      el("li", {}, mark(false), el("div", { class: "what" },
+        el("strong", { text: "Claude sign-in" }),
+        el("p", { class: "muted" }, s.domain ? ["On the dashboard: ", dashboardLink(s.domain, "/claude-auth")] : "Once the domain is set and Retinue runs, on the dashboard's /claude-auth page."))),
+      el("li", {}, mark(false), el("div", { class: "what" },
+        el("strong", { text: "Gateways and chambers" }),
+        el("p", { class: "muted", text: "Messengers, e-mail and calendar; the chambers that hold your data." })),
+        el("div", { class: "row" },
+          el("button", { onclick: () => setView("gateways") }, "Gateways"),
+          el("button", { onclick: () => setView("chambers") }, "Chambers"))),
+    );
+
+    const warnings = [];
+    if (!s.root) warnings.push("The bootstrapper does not run as root: installing and Docker need it. Start it with sudo.");
+    if (s.override.present && s.override.mounts_chambers === false) {
+      warnings.push("docker-compose.override.yml does not mount ./chambers.json, so Retinue still reads the example manifest. Add `- ./chambers.json:/workspace/chambers.json:ro` under services › retinue › volumes.");
+    }
+    if (s.repo && s.repo.changes) warnings.push(`The checkout has ${s.repo.changes} locally changed file(s); an update keeps them only if they do not conflict.`);
+
+    const updates = el("div", { class: "card" },
+      el("h3", { text: "Updates" }),
+      el("p", { class: "muted", text: s.repo ? `Retinue ${s.repo.branch} at ${s.repo.commit} (${s.repo.date}): ${s.repo.subject}` : "Not installed yet." }),
+      el("div", { id: "update-result" }),
+      el("div", { class: "row" },
+        el("button", { disabled: !s.checkout, onclick: (e) => act(e.target, "update/check", {}, showUpdate) }, "Check for Retinue updates"),
+        el("button", { disabled: !running, onclick: (e) => act(e.target, "update/chambers", {}) }, "Update all chambers"),
+        el("button", { onclick: (e) => {
+          if (confirm("Download the newest bootstrapper and restart it? This page reconnects by itself.")) {
+            act(e.target, "update/self", {}, () => { toast("Restarting the bootstrapper…"); setTimeout(render, 3000); });
+          }
+        } }, "Update the bootstrapper")));
+
+    const containers = s.containers.length
+      ? el("div", { class: "card" }, el("h3", { text: "Containers" }),
+          el("table", {}, el("tr", {}, el("th", { text: "Service" }), el("th", { text: "State" }), el("th", { text: "Status" })),
+            s.containers.map((c) => el("tr", {},
+              el("td", { text: c.service }),
+              el("td", {}, el("span", { class: "chip " + (c.state === "running" ? (c.health === "unhealthy" ? "bad" : "ok") : "warn"), text: c.health ? `${c.state}, ${c.health}` : c.state })),
+              el("td", { class: "muted", text: c.status })))))
+      : null;
+
+    if (s.job) followJob(s.job.id);
+    return el("div", {},
+      warnings.map((w) => el("div", { class: "card warning" }, el("p", { text: w }))),
+      el("div", { class: "card" }, steps),
+      updates,
+      containers);
+  },
+
+  async essentials() {
+    const e = await api("essentials");
+    const domain = el("input", { type: "text", value: e.domain, placeholder: e.suggestions[0] || "retinue.example.org" });
+    const email = el("input", { type: "email", value: e.acme_email, placeholder: "optional" });
+    const owner = el("input", { type: "text", value: e.forgejo_owner, placeholder: "owner" });
+    const known = [
+      ["edge", "Traefik", "the public entrance: TLS certificates from Let's Encrypt, the dashboard at the domain. Leave it off only if this host already runs a reverse proxy."],
+      ["forge", "Forgejo", "a Git host for the chambers, at git.<domain>. Off: every chamber needs a remote elsewhere (GitHub, Codeberg …)."],
+      ["sms", "SMS", "the SMS gateway (an Android phone with the SMS Gateway app)."],
+    ];
+    const extra = e.profiles.filter((p) => !known.some(([k]) => k === p));
+    const fresh = !e.env_exists;
+    const boxes = known.map(([key, name, what]) => {
+      const cb = el("input", { type: "checkbox", value: key, checked: fresh ? key !== "sms" : e.profiles.includes(key) });
+      return el("label", { class: "check" }, cb, el("span", {}, el("strong", { text: name }), " — " + what));
+    });
+    const user = el("input", { type: "text", placeholder: "for example your first name", autocomplete: "username" });
+    const pw1 = el("input", { type: "password", autocomplete: "new-password" });
+    const pw2 = el("input", { type: "password", autocomplete: "new-password" });
+
+    const save = async (btn) => {
+      if (pw1.value !== pw2.value) return toast("The two passwords differ.", true);
+      if (pw1.value && !user.value.trim()) return toast("Give the sign-in a name.", true);
+      const profiles = boxes.map((b) => b.querySelector("input")).filter((c) => c.checked).map((c) => c.value).concat(extra);
+      const body = { domain: domain.value, acme_email: email.value, profiles, forgejo_owner: owner.value };
+      if (pw1.value) Object.assign(body, { user: user.value.trim(), password: pw1.value });
+      await act(btn, "essentials", body, () => render());
+    };
+
+    return el("div", {},
+      el("div", { class: "card" },
+        el("h3", { text: "Domain" }),
+        el("p", { class: "muted", text: "The dashboard is served at this name, the other services at its subdomains (git., inbox., …). Without a domain of your own, use the server's address as a nip.io name; with your own, point the name and *.name at this server." }),
+        domain,
+        e.suggestions.length ? el("div", { class: "row" }, el("span", { class: "muted", text: "Use:" }),
+          e.suggestions.map((s) => el("button", { class: "link", type: "button", onclick: () => { domain.value = s; } }, s))) : null,
+        el("label", { text: "E-mail for Let's Encrypt (optional)" }), email),
+      el("div", { class: "card" },
+        el("h3", { text: "What runs" }), boxes,
+        extra.length ? el("p", { class: "muted", text: `Also on: ${extra.join(", ")}` }) : null,
+        el("label", { text: "Forgejo's owner (your user name there)" }), owner),
+      el("div", { class: "card" },
+        el("h3", { text: "Dashboard sign-in" }),
+        e.users.length
+          ? el("p", {}, "Users: ", e.users.map((u) => el("span", { class: "row" }, el("code", { text: u }),
+              el("button", { class: "link", type: "button", onclick: (ev) => {
+                if (confirm(`Remove the sign-in ${u}?`)) act(ev.target, "essentials", { remove_user: u }, () => render());
+              } }, "remove"))))
+          : el("p", { class: "muted", text: "No password sign-in yet. Add one, or set up client certificates later." }),
+        el("label", { text: "Name" }), user,
+        el("label", { text: "Password (at least 10 characters)" }), pw1,
+        el("label", { text: "Password again" }), pw2,
+        el("p", { class: "muted", text: "Adding a name that exists changes its password." })),
+      el("div", { class: "row" }, el("button", { class: "primary", onclick: (ev) => save(ev.target) }, "Save")));
+  },
+
+  async gateways() {
+    const g = await api("gateways");
+    const cards = g.gateways.map((gw) => {
+      const form = el("div", { hidden: true },
+        gw.groups.length ? gw.groups.map(groupBlock) : el("p", { class: "muted", text: "No settings described for it in .env.example." }),
+        el("div", { class: "row" }, el("button", { class: "primary", onclick: (e) => {
+          const changes = collect(form);
+          act(e.target, "settings", changes, () => render());
+        } }, "Save")));
+      const vols = gw.volumes.map((v) => el("label", { class: "check" },
+        el("input", { type: "checkbox", value: v.name, checked: true }),
+        el("span", {}, el("code", { text: v.name }), el("span", { class: "muted", text: ` (${v.target})` }))));
+      const confirmName = el("input", { type: "text", placeholder: gw.service });
+      const removal = el("div", { hidden: true, class: "warning" },
+        el("p", {}, "Removing ", el("strong", { text: gw.service }),
+          " stops it, clears its settings in .env and empties the volumes ticked below. For a messenger that includes its session keys: linking it again means scanning a new QR code or entering a new login code. This cannot be undone."),
+        vols,
+        el("label", { text: `Type ${gw.service} to confirm` }), confirmName,
+        el("div", { class: "row" }, el("button", { class: "danger", onclick: (e) => {
+          const volumes = vols.map((l) => l.querySelector("input")).filter((c) => c.checked).map((c) => c.value);
+          act(e.target, "gateways/remove", { service: gw.service, confirm: confirmName.value, volumes }, (r) => {
+            if (r.cleared && r.cleared.length) toast("Cleared: " + r.cleared.join(", "));
+          });
+        } }, "Remove")));
+      const status = gw.configured ? el("span", { class: "chip ok", text: "set up" }) : el("span", { class: "chip", text: "not set up" });
+      const profileNote = gw.profiles.length ? el("span", { class: "muted", text: `needs the ${gw.profiles.join(", ")} profile` }) : null;
+      return el("div", { class: "card" },
+        el("div", { class: "row spread" },
+          el("div", { class: "row" }, el("h3", { text: gw.service }), status, profileNote),
+          el("div", { class: "row" },
+            el("button", { onclick: () => { form.hidden = !form.hidden; } }, "Settings"),
+            gw.configured || gw.volumes.length ? el("button", { class: "danger", onclick: () => { removal.hidden = !removal.hidden; } }, "Remove…") : null)),
+        form, removal);
+    });
+    return el("div", {},
+      el("div", { class: "card" },
+        el("p", {}, "Set a gateway up here, then Start / apply changes. Linking an account (Signal and WhatsApp by QR code, Telegram by login code) happens on the dashboard's gateways page",
+          g.dashboard ? [": ", el("a", { href: g.dashboard, target: "_blank", rel: "noopener", text: g.dashboard })] : " (set the domain first)", ".")),
+      cards);
+  },
+
+  async chambers() {
+    const c = await api("chambers");
+    const name = el("input", { type: "text", placeholder: "lowercase, e.g. life" });
+    const kind = el("select", {},
+      c.forge ? el("option", { value: "new", text: "New, empty (kept in Forgejo)" }) : el("option", { value: "new", text: "New, empty" }),
+      el("option", { value: "url", text: "Clone from a Git URL" }),
+      el("option", { value: "url_env", text: "Git URL from a setting (url_env)" }),
+      el("option", { value: "path", text: "A folder in the Retinue checkout (path)" }));
+    const source = el("input", { type: "text", placeholder: "https://… or a setting name or a folder" });
+    const contacts = el("input", { type: "text", placeholder: "optional: its address book folder (default contacts/)" });
+    const sourceLabel = el("label", { text: "Source" });
+    const syncKind = () => { const n = kind.value === "new"; source.hidden = n; sourceLabel.hidden = n; };
+    kind.addEventListener("change", syncKind);
+    syncKind();
+
+    const restartNote = el("div", { hidden: true, class: "card warning" },
+      el("p", { text: "Retinue mounts chambers when it starts." }),
+      el("button", { class: "primary", onclick: (e) => act(e.target, "stack", { action: "restart", service: "retinue" }) }, "Restart Retinue now"));
+    const afterSave = (r) => { if (r.restart) restartNote.hidden = false; render(); };
+
+    const rows = c.chambers.map((ch) => {
+      const src = ch.url ? ch.url : ch.url_env ? `$${ch.url_env}` : ch.path ? `path ${ch.path}` : "in the chambers volume";
+      const del = el("input", { type: "checkbox" });
+      const confirmName = el("input", { type: "text", placeholder: ch.name });
+      const removal = el("div", { hidden: true, class: "warning" },
+        el("p", { text: "Removes the chamber from chambers.json." }),
+        ch.path ? null : el("label", { class: "check" }, del, el("span", { text: "Also delete its files in the chambers volume. Commits not pushed to a remote are lost." })),
+        ch.path ? null : el("label", { text: `Type ${ch.name} to confirm deleting files` }), ch.path ? null : confirmName,
+        el("button", { class: "danger", onclick: (e) => act(e.target, "chambers",
+          { op: "remove", name: ch.name, delete_files: del.checked, confirm: confirmName.value }, afterSave) }, "Remove"));
+      return [
+        el("tr", {},
+          el("td", {}, el("strong", { text: ch.name })),
+          el("td", { class: "muted", text: src + (ch.contacts ? ` · contacts ${ch.contacts}` : "") }),
+          el("td", {}, el("div", { class: "row" },
+            ch.path ? null : el("button", { onclick: (e) => act(e.target, "update/chambers", { name: ch.name }) }, "Update"),
+            el("button", { class: "link", onclick: () => { removal.hidden = !removal.hidden; } }, "Remove…")))),
+        el("tr", {}, el("td", { colspan: 3 }, removal)),
+      ];
+    });
+
+    const add = async (btn) => {
+      const entry = { name: name.value.trim() };
+      if (kind.value !== "new") entry[kind.value] = source.value.trim();
+      if (contacts.value.trim()) entry.contacts = contacts.value.trim();
+      await act(btn, "chambers", { op: "save", entry, create: kind.value === "new" }, afterSave);
+    };
+
+    return el("div", {},
+      c.mounted === false ? el("div", { class: "card warning" }, el("p", { text: "docker-compose.override.yml does not mount ./chambers.json: Retinue does not see these entries." })) : null,
+      restartNote,
+      el("div", { class: "card" },
+        el("h3", { text: "Chambers" }),
+        c.chambers.length
+          ? el("table", {}, el("tr", {}, el("th", { text: "Name" }), el("th", { text: "Source" }), el("th", {})), rows)
+          : el("p", { class: "muted", text: "No chambers yet." })),
+      el("div", { class: "card" },
+        el("h3", { text: "Add a chamber" }),
+        el("label", { text: "Name" }), name,
+        el("label", { text: "Kind" }), kind,
+        sourceLabel, source,
+        el("label", { text: "Address book" }), contacts,
+        el("p", { class: "muted", text: "A new empty chamber is created inside the running Retinue. A cloned one is fetched when Retinue restarts; a private repository needs its credentials (GITHUB_TOKEN for GitHub)." }),
+        el("div", { class: "row" }, el("button", { class: "primary", onclick: (e) => add(e.target) }, "Add"))));
+  },
+
+  async settings() {
+    const s = await api("settings");
+    const search = el("input", { type: "text", placeholder: "Filter settings by name or text" });
+    const sections = [];
+    for (const g of s.groups) {
+      let sec = sections.find((x) => x.title === g.section);
+      if (!sec) sections.push(sec = { title: g.section, groups: [] });
+      sec.groups.push(g);
+    }
+    const blocks = sections.map((sec) => {
+      const d = el("details", {}, el("summary", { text: `${sec.title} (${sec.groups.reduce((n, g) => n + g.keys.length, 0)})` }),
+        sec.groups.map((g) => { const b = groupBlock(g); b._text = (g.help + " " + g.keys.map((k) => k.name).join(" ")).toLowerCase(); return b; }));
+      return d;
+    });
+    const root = el("div", {}, blocks);
+    search.addEventListener("input", () => {
+      const q = search.value.trim().toLowerCase();
+      for (const d of blocks) {
+        let any = false;
+        for (const b of d.querySelectorAll(".group")) {
+          const hit = !q || b._text.includes(q);
+          b.hidden = !hit;
+          any = any || hit;
+        }
+        d.hidden = !any;
+        d.open = !!q && any;
+      }
+    });
+    return el("div", {},
+      el("div", { class: "sticky-save row" }, search,
+        el("button", { class: "primary", onclick: (e) => act(e.target, "settings", collect(root), () => render()) }, "Save changes")),
+      el("p", { class: "muted", text: "Every setting in .env.example, with its description. Changed fields are outlined; only those are written. Secret values are never shown." }),
+      root);
+  },
+
+  async jobs() {
+    const j = await api("jobs");
+    return el("div", { class: "card" },
+      el("h3", { text: "Steps" }),
+      j.jobs.length
+        ? el("table", {}, el("tr", {}, el("th", { text: "Started" }), el("th", { text: "Step" }), el("th", { text: "State" }), el("th", {})),
+            j.jobs.map((x) => el("tr", {},
+              el("td", { class: "muted", text: new Date(x.started * 1000).toLocaleString() }),
+              el("td", { text: x.title }),
+              el("td", {}, el("span", { class: "chip " + ({ done: "ok", failed: "bad", interrupted: "warn" }[x.state] || ""), text: x.state })),
+              el("td", {}, el("button", { class: "link", onclick: () => followJob(x.id) }, "Log")))))
+        : el("p", { class: "muted", text: "Nothing has run yet." }));
+  },
+};
+
+function showUpdate(r) {
+  const box = $("#update-result");
+  if (!box) return;
+  if (r.detached) {
+    box.replaceChildren(el("p", { class: "muted", text: r.note }));
+    return;
+  }
+  const items = r.commits.length
+    ? el("ul", {}, r.commits.map((c) => el("li", {}, el("code", { text: c }))))
+    : el("p", { class: "muted", text: `Up to date with ${r.upstream}.` });
+  box.replaceChildren(
+    items,
+    r.local_commits ? el("p", { class: "warning", text: `This checkout has ${r.local_commits} commit(s) of its own; the update only fast-forwards.` }) : null,
+    r.commits.length ? el("button", { class: "primary", onclick: (e) => act(e.target, "update/framework", {}) }, `Update to ${r.upstream} and rebuild`) : null);
+}
+
+setView("overview");

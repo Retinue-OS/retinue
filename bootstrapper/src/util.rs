@@ -1,0 +1,159 @@
+//! Small helpers shared by the modules: randomness, shell quoting, running
+//! commands, atomic file writes.
+
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+/// `n` random bytes from the kernel.
+pub fn random_bytes(n: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; n];
+    let ok = fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut buf));
+    if ok.is_err() {
+        // No /dev/urandom is not a system this tool can install on anyway;
+        // fail loudly rather than hand out a predictable token.
+        panic!("cannot read /dev/urandom");
+    }
+    buf
+}
+
+/// `n` random bytes as lowercase hex.
+pub fn random_hex(n: usize) -> String {
+    random_bytes(n).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Quote `s` for a POSIX shell.
+pub fn sh_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./:@=+,".contains(&b))
+    {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Whether `name` is an executable on PATH.
+pub fn has_command(name: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else { return false };
+    std::env::split_paths(&path).any(|dir| {
+        let p = dir.join(name);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            p.metadata().map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            p.is_file()
+        }
+    })
+}
+
+/// Run a command to completion; Ok(stdout) on success, Err(stderr or the
+/// reason it could not start) otherwise.
+pub fn run(cmd: &str, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
+    let mut c = Command::new(cmd);
+    c.args(args).stdin(Stdio::null());
+    if let Some(dir) = cwd {
+        c.current_dir(dir);
+    }
+    c.env_remove(crate::TOKEN_ENV);
+    match c.output() {
+        Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(if err.is_empty() {
+                format!("{cmd} exited with {}", out.status)
+            } else {
+                err
+            })
+        }
+        Err(e) => Err(format!("cannot run {cmd}: {e}")),
+    }
+}
+
+/// Write `data` to `path` through a temporary file and a rename, so a reader
+/// never sees half a file. `mode` applies on Unix.
+pub fn write_atomic(path: &Path, data: &str, mode: u32) -> io::Result<()> {
+    let tmp = path.with_extension("bootstrapper-tmp");
+    {
+        let mut f = fs::File::create(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        f.write_all(data.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)
+}
+
+/// Seconds since the epoch.
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Constant-time comparison of two strings.
+pub fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Whether `domain` is a host name the shipped Traefik accepts (the same
+/// rules as deploy/traefik/edge/render.sh).
+pub fn valid_domain(domain: &str) -> bool {
+    if domain.is_empty() || domain.len() > 253 || domain.starts_with('.') || domain.ends_with('.') {
+        return false;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoting() {
+        assert_eq!(sh_quote("abc/def"), "abc/def");
+        assert_eq!(sh_quote(""), "''");
+        assert_eq!(sh_quote("a b"), "'a b'");
+        assert_eq!(sh_quote("it's"), r"'it'\''s'");
+        assert_eq!(sh_quote("$(x)"), "'$(x)'");
+    }
+
+    #[test]
+    fn domains() {
+        assert!(valid_domain("203-0-113-7.nip.io"));
+        assert!(valid_domain("retinue.example.org"));
+        for bad in ["", "org", ".org", "org.", "a..b", "-a.org", "a-.org", "A.org", "a_b.org",
+                    "a.org/x", "a.org\n"] {
+            assert!(!valid_domain(bad), "{bad:?}");
+        }
+        assert!(!valid_domain(&format!("{}.org", "x".repeat(64))));
+    }
+
+    #[test]
+    fn comparison() {
+        assert!(same("abc", "abc"));
+        assert!(!same("abc", "abd"));
+        assert!(!same("abc", "ab"));
+    }
+}

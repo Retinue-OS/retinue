@@ -174,6 +174,23 @@ Your chamber data lives in separate repositories and is cloned into the shared
 
 ## Installation
 
+### With the bootstrapper
+
+On a Linux server you can reach over SSH, paste this line into a terminal on
+your own computer (bash, zsh or PowerShell), with your server's login in place
+of `root@203.0.113.7`:
+
+```sh
+ssh -t -o ExitOnForwardFailure=yes -L 8787:/run/retinue-bootstrapper.sock root@203.0.113.7 'B=/usr/local/bin/retinue-bootstrapper; S=; [ $(id -u) = 0 ] || S=sudo; [ -x $B ] || $S curl -fsSLo $B https://github.com/Retinue-OS/retinue/releases/download/bootstrapper/retinue-bootstrapper-$(uname -m) && $S chmod 755 $B && exec $S $B --socket /run/retinue-bootstrapper.sock --port 8787'
+```
+
+Open the link it prints. The page installs Docker and Retinue, sets the
+domain, the dashboard's sign-in and what runs, and starts the stack; later the
+same line brings it back to add or remove gateways and chambers, change any
+setting, and update. See [bootstrapper/README.md](bootstrapper/README.md).
+
+### By hand
+
 ```bash
 git clone https://github.com/retinue-os/retinue.git
 cd retinue

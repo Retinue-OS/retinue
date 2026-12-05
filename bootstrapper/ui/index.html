@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Retinue bootstrapper</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>Retinue bootstrapper</h1>
+  <p id="instance" class="muted"></p>
+  <nav id="tabs">
+    <button data-view="overview">Overview</button>
+    <button data-view="essentials">Essentials</button>
+    <button data-view="gateways">Gateways</button>
+    <button data-view="chambers">Chambers</button>
+    <button data-view="settings">All settings</button>
+    <button data-view="jobs">Steps</button>
+  </nav>
+</header>
+<main id="view" aria-live="polite"></main>
+<section id="job" hidden>
+  <div class="job-head">
+    <strong id="job-title"></strong>
+    <span id="job-state" class="chip"></span>
+    <button id="job-close" class="link" type="button">Hide</button>
+  </div>
+  <pre id="job-log"></pre>
+</section>
+<div id="toast" role="status" hidden></div>
+</body>
+</html>

@@ -1,0 +1,130 @@
+# Builds retinue-bootstrapper (bootstrapper/) as static Linux binaries and,
+# on main, publishes them on the rolling pre-release `bootstrapper`, the one
+# place the one-line start command downloads from:
+#   https://github.com/<repo>/releases/download/bootstrapper/retinue-bootstrapper-<uname -m>
+# The tag is fixed and the files are replaced on every build, so that URL
+# never changes; being a pre-release, it never becomes the repository's
+# "latest" release either. The release notes say which commit was built.
+#
+# .env.example is in the paths because the bootstrapper's tests parse it:
+# the settings page is built from it.
+name: bootstrapper
+
+on:
+  push:
+    branches: [main]
+    paths: ["bootstrapper/**", ".github/workflows/bootstrapper.yml", ".env.example"]
+  pull_request:
+    paths: ["bootstrapper/**", ".github/workflows/bootstrapper.yml", ".env.example"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bootstrapper
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      # Until bootstrapper/Cargo.lock is committed, resolve one here and
+      # keep it as an artifact (to be committed); afterwards every build is
+      # --locked to it.
+      - name: Lockfile
+        run: |
+          if [ -f Cargo.lock ]; then echo "LOCKED=--locked" >> "$GITHUB_ENV"
+          else cargo generate-lockfile && echo "LOCKED=" >> "$GITHUB_ENV"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Cargo.lock
+          path: bootstrapper/Cargo.lock
+      - name: Tests
+        run: cargo test $LOCKED
+      - name: Lints
+        run: cargo clippy $LOCKED --all-targets -- -D warnings
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # `asset` is what `uname -m` prints on that machine: the one-line
+          # start command picks the download by it.
+          - target: x86_64-unknown-linux-musl
+            asset: x86_64
+          - target: aarch64-unknown-linux-musl
+            asset: aarch64
+          - target: armv7-unknown-linux-musleabihf
+            asset: armv7l
+    defaults:
+      run:
+        working-directory: bootstrapper
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain and target
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup target add ${{ matrix.target }}
+      # Until bootstrapper/Cargo.lock is committed, resolve one here and
+      # keep it as an artifact (to be committed); afterwards every build is
+      # --locked to it.
+      - name: Lockfile
+        run: |
+          if [ -f Cargo.lock ]; then echo "LOCKED=--locked" >> "$GITHUB_ENV"
+          else cargo generate-lockfile && echo "LOCKED=" >> "$GITHUB_ENV"; fi
+      # Zig as the cross linker: fully static musl binaries without Docker.
+      - name: cargo-zigbuild
+        run: pip install cargo-zigbuild
+      - name: Build
+        run: |
+          export BOOTSTRAPPER_COMMIT="${GITHUB_SHA::7}"
+          cargo zigbuild $LOCKED --release --target ${{ matrix.target }}
+          cp target/${{ matrix.target }}/release/retinue-bootstrapper ../retinue-bootstrapper-${{ matrix.asset }}
+      - name: Check the binary
+        working-directory: .
+        run: |
+          file retinue-bootstrapper-${{ matrix.asset }}
+          file retinue-bootstrapper-${{ matrix.asset }} | grep -q 'statically linked\|static-pie linked'
+          ls -l retinue-bootstrapper-${{ matrix.asset }}
+          if [ "${{ matrix.asset }}" = x86_64 ]; then ./retinue-bootstrapper-x86_64 --version; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: retinue-bootstrapper-${{ matrix.asset }}
+          path: retinue-bootstrapper-${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: retinue-bootstrapper-*
+          merge-multiple: true
+          path: dist
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum retinue-bootstrapper-* | tee SHA256SUMS
+      - name: Publish on the rolling pre-release
+        run: |
+          notes="Built from ${GITHUB_SHA} on $(date -u +%Y-%m-%d). Start it on a server from your own computer (see bootstrapper/README.md):
+
+              ssh -t -o ExitOnForwardFailure=yes -L 8787:/run/retinue-bootstrapper.sock root@SERVER 'B=/usr/local/bin/retinue-bootstrapper; S=; [ \$(id -u) = 0 ] || S=sudo; [ -x \$B ] || \$S curl -fsSLo \$B https://github.com/${GH_REPO}/releases/download/bootstrapper/retinue-bootstrapper-\$(uname -m) && \$S chmod 755 \$B && exec \$S \$B --socket /run/retinue-bootstrapper.sock --port 8787'"
+          if ! gh release view bootstrapper >/dev/null 2>&1; then
+            gh release create bootstrapper --prerelease --target "$GITHUB_SHA" \
+              --title "retinue-bootstrapper (rolling)" --notes "$notes"
+          fi
+          gh release upload bootstrapper dist/* --clobber
+          gh release edit bootstrapper --prerelease --notes "$notes"
