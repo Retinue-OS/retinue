@@ -324,6 +324,30 @@ def test_the_user_turn_proof_is_set_per_spawn_only():
     print("ok: the user-turn proof is set per spawn, never inherited")
 
 
+def test_the_health_sync_is_set_per_spawn_only():
+    """RETINUE_SHELL_HEALTH_SYNC names the phone's health sync one message
+    started; only the turn answering that message carries it, with its
+    record directory. Never inherited (a later session would wait on another
+    message's sync), not even through the escape hatch."""
+    src = _source(RETINUE_SHELL_HEALTH_SYNC="stale-id",
+                  RETINUE_SHELL_HEALTH_SYNC_DIR="/stale")
+    env = se.build(src)
+    assert "RETINUE_SHELL_HEALTH_SYNC" not in env and "RETINUE_SHELL_HEALTH_SYNC_DIR" not in env
+    for extra in ("RETINUE_SHELL_HEALTH_SYNC", "RETINUE_*"):
+        hatch = {**src, "RETINUE_SESSION_ENV_EXTRA": extra}
+        assert "RETINUE_SHELL_HEALTH_SYNC" not in se.build(hatch), extra
+        assert not se.allowed("RETINUE_SHELL_HEALTH_SYNC_DIR", hatch), extra
+    env = se.build(src, shell_health_sync="abc-123", shell_health_sync_dir="/state/hs")
+    assert env["RETINUE_SHELL_HEALTH_SYNC"] == "abc-123"
+    assert env["RETINUE_SHELL_HEALTH_SYNC_DIR"] == "/state/hs"
+    for none in (None, ""):
+        env = se.build(src, shell_health_sync=none, shell_health_sync_dir="/state/hs")
+        assert "RETINUE_SHELL_HEALTH_SYNC" not in env and "RETINUE_SHELL_HEALTH_SYNC_DIR" not in env
+    # The letterbox location passes, for the wait on the filing.
+    assert se.build(_source(LETTERBOX_DIR="/lb"))["LETTERBOX_DIR"] == "/lb"
+    print("ok: the health-sync id is set per spawn, never inherited")
+
+
 def test_email_goes_through_the_gateway_backend():
     # The spawner holds the token: the session is pointed at the backend, and
     # a stale inherited URL does not survive.
@@ -418,6 +442,7 @@ def main():
     test_per_spawn_stamps_are_never_inherited()
     test_the_arrival_turn_token_is_set_per_spawn_only()
     test_the_user_turn_proof_is_set_per_spawn_only()
+    test_the_health_sync_is_set_per_spawn_only()
     test_email_goes_through_the_gateway_backend()
     test_escape_hatch_admits_what_a_deployment_names()
     test_default_source_is_the_process_environment()

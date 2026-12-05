@@ -544,7 +544,8 @@ def _stub_send_message(prompt, display_question=None, session_key=None,
                        model=None, restart_message=None, resume=True,
                        reply_attachments=False, reply_shell_actions=None,
                        thread_id=None, prompt_builder=None,
-                       display_message_id=None, arrival_turn=None, user_turn=None):
+                       display_message_id=None, arrival_turn=None, user_turn=None,
+                       **_kw):
     TURNS.append({"prompt": prompt, "question": display_question,
                   "session": session_key, "resume": resume, "token": arrival_turn,
                   "user_turn": user_turn})

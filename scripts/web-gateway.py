@@ -96,6 +96,12 @@ Projects (dashboard project pages):
                                          stored on it for Ara's later turns; a
                                          sensitive text reported typed is
                                          deleted from the stored reply at once.
+  POST /shell-health-sync/<id>        -> the dashboard reports the final outcome
+                                         of the phone's health sync a message
+                                         started (body {state, count?, error?,
+                                         reason?}; RetinueShell/8), for
+                                         scripts/health-sync-wait.py; known ids
+                                         only, through the reverse proxy.
   POST /internal/conversations/<id>/redact
                                       -> a retinue agent redacts one of the
                                          user's messages (body {message_id}),
@@ -549,6 +555,7 @@ import send_origin
 import inbound_store
 import session_env
 import shell_actions
+import shell_health_sync
 import thread_index
 import gateway_auth
 import instance_branding
@@ -1694,6 +1701,17 @@ _ATTENTION_POST_RE = re.compile(r"^/attention/(?:items/)?(mode|modes|permits|adm
 # volume; see scripts/push_notify.py. Push is optional: with pywebpush absent the
 # endpoints report disabled and the dashboard hides its opt-in button.
 PUSH_DIR = Path(os.environ.get("PUSH_DIR", str(CONVERSATIONS_DIR.parent / "push")))
+
+# ── The phone's health sync with a message (RetinueShell/8) ──────────────────
+# A dashboard message sent inside the Android shell names the Health Connect
+# sync the shell started with it (`shell_health_sync: {id}`); one small record
+# per id lives here, beside the conversations, and the page reports the sync's
+# final outcome to POST /shell-health-sync/<id>. The turn answering the
+# message is handed the id; scripts/health-sync-wait.py waits on the record
+# only when the turn needs the data (scripts/shell_health_sync.py).
+SHELL_HEALTH_SYNC_DIR = Path(os.environ.get(
+    "SHELL_HEALTH_SYNC_DIR", str(CONVERSATIONS_DIR.parent / "shell-health-sync")))
+_SHELL_HEALTH_SYNC_RE = re.compile(r"^/shell-health-sync/([A-Za-z0-9._:%-]{1,192})/?$")
 push_notify.init(PUSH_DIR)
 
 # What the browsers report of the Content-Security-Policy (POST /csp-report,
@@ -3789,7 +3807,8 @@ def _new_conv(initiator: str, owner: str, title: str | None,
               agent: str | None = None,
               context: str | None = None,
               chat: str | None = None,
-              via_edge: bool = False) -> dict:
+              via_edge: bool = False,
+              shell_health_sync_id: str | None = None) -> dict:
     now = datetime.now(timezone.utc).isoformat()
     cid = uuid.uuid4().hex
     first_msg = {"role": first_role, "text": first_text, "ts": now,
@@ -3799,6 +3818,9 @@ def _new_conv(initiator: str, owner: str, title: str | None,
         # by an in-container caller: only such a message may start a turn
         # that types on their device (_conv_turn_may_type).
         first_msg["via_edge"] = True
+    if shell_health_sync_id:
+        # The phone's health sync this message started (_conv_note_health_sync).
+        first_msg["shell_health_sync"] = shell_health_sync_id
     atts = _store_attachments(cid, first_attachments or [])
     if atts:
         first_msg["attachments"] = atts
@@ -3879,7 +3901,8 @@ def _conv_add_message(cid: str, role: str, text: str, *,
                       reply_to: str | None = None,
                       via_edge: bool = False,
                       wake: bool = False,
-                      arrival: bool = False) -> dict | None:
+                      arrival: bool = False,
+                      shell_health_sync_id: str | None = None) -> dict | None:
     """Append a message to a thread and update its flags. Returns the thread.
 
     `model_name`/`cost_usd` carry the answering turn's metadata (short model
@@ -3926,6 +3949,8 @@ def _conv_add_message(cid: str, role: str, text: str, *,
                    "id": uuid.uuid4().hex[:12]}
         if via_edge:
             message["via_edge"] = True   # see _new_conv
+        if shell_health_sync_id:
+            message["shell_health_sync"] = shell_health_sync_id   # see _new_conv
         lang = _detect_lang(text)
         if lang:
             message["lang"] = lang
@@ -5378,6 +5403,9 @@ def _conv_worker(cid: str, session_key: str, *, arrival: str | None = None,
         typing_ok = [may_type]
 
         covered: list = [None]
+        # The phone's health sync the answered message started (RetinueShell/8),
+        # set once build_prompt knows which message that is.
+        health_sync: list = [None]
 
         def build_prompt(fresh_now: bool) -> str | None:
             # Read again once the turn holds the session lock: what it waited
@@ -5399,6 +5427,7 @@ def _conv_worker(cid: str, session_key: str, *, arrival: str | None = None,
                     and (m.get("via_edge") is True) == may_type]
             covered[0] = (_conv_message_id(same[-1])
                           if same and not arrival else None)
+            health_sync[0] = _conv_turn_health_sync(msgs, covered[0])
             # Another turn replied after this turn's message without answering
             # it (it was of the other kind, or it failed): a resumed session's
             # "what is new since your last reply" would then be that reply, so
@@ -5433,7 +5462,8 @@ def _conv_worker(cid: str, session_key: str, *, arrival: str | None = None,
                                   reply_shell_actions=lambda: may_type and typing_ok[0],
                                   thread_id=cid, prompt_builder=build_prompt,
                                   display_message_id=target_id, arrival_turn=arrival_turn,
-                                  user_turn=user_turn)
+                                  user_turn=user_turn,
+                                  shell_health_sync_id=lambda: health_sync[0])
         finally:
             _user_turn_end(user_turn)
         if result.get("skipped"):
@@ -5565,6 +5595,35 @@ def _conv_latest_user_message(messages: list) -> dict | None:
     for m in reversed(messages or []):
         if isinstance(m, dict) and m.get("role") == "user":
             return m
+    return None
+
+
+def _conv_note_health_sync(conv: dict | None, sid: str | None) -> None:
+    """Record the phone's health sync the thread's newest message started
+    (RetinueShell/8), keyed by its id, for the turn that answers it
+    (scripts/shell_health_sync.py). Best effort: the message never fails
+    on it."""
+    if not conv or not sid:
+        return
+    msg = (conv.get("messages") or [{}])[-1]
+    if not isinstance(msg, dict) or msg.get("shell_health_sync") != sid:
+        return
+    try:
+        shell_health_sync.record_request(SHELL_HEALTH_SYNC_DIR, sid, str(conv.get("id") or ""),
+                                         _conv_message_id(msg))
+    except OSError as exc:
+        print(f"[web-gateway] could not record health sync {sid!r}: {exc}", flush=True)
+
+
+def _conv_turn_health_sync(messages: list, message_id: str | None) -> str | None:
+    """The health sync a turn may wait for: the one the user message it
+    answers started, if that message carried one."""
+    if not message_id:
+        return None
+    for m in reversed(messages or []):
+        if isinstance(m, dict) and _conv_message_id(m) == message_id:
+            sid = m.get("shell_health_sync")
+            return sid if shell_health_sync.valid_id(sid) else None
     return None
 
 
@@ -7224,7 +7283,8 @@ def send_message(message: str, display_question: str | None = None,
                  prompt_builder=None,
                  display_message_id: str | None = None,
                  arrival_turn: str | None = None,
-                 user_turn: str | None = None) -> dict:
+                 user_turn: str | None = None,
+                 shell_health_sync_id=None) -> dict:
     """Send message to the session for `session_key` (resume or new) and return result.
 
     `prompt_builder(fresh)` (a dashboard thread's), when given, builds the
@@ -7299,6 +7359,13 @@ def send_message(message: str, display_question: str | None = None,
     every spawn as RETINUE_USER_TURN and sent by scripts/chat-flags.py too —
     what gives a flags call the user's semantics on a mail thread a turn is
     working (_handle_internal_chat_flags).
+
+    `shell_health_sync_id` is the id of the phone's health sync the user's
+    message started (RetinueShell/8), handed to every spawn as
+    RETINUE_SHELL_HEALTH_SYNC with the record directory as
+    RETINUE_SHELL_HEALTH_SYNC_DIR, for scripts/health-sync-wait.py. It may be
+    a callable, asked once `prompt_builder` has built the prompt (which
+    message the turn answers is known only then).
     """
     # Hold the per-session lock first (so the same key's messages stay ordered
     # and queued requests don't occupy a worker slot), then acquire a worker slot
@@ -7380,6 +7447,8 @@ def send_message(message: str, display_question: str | None = None,
             action_manifests: list[Path] = []
             if callable(reply_shell_actions):
                 reply_shell_actions = bool(reply_shell_actions())
+            if callable(shell_health_sync_id):
+                shell_health_sync_id = shell_health_sync_id()
             want_shell_actions = (reply_attachments if reply_shell_actions is None
                                   else reply_shell_actions)
 
@@ -7414,7 +7483,10 @@ def send_message(message: str, display_question: str | None = None,
                     reply_attachments_file=manifest,
                     reply_shell_actions_file=action_manifest,
                     thread_id=thread_id, arrival_turn=arrival_turn,
-                    user_turn=user_turn)
+                    user_turn=user_turn,
+                    shell_health_sync=shell_health_sync_id or None,
+                    shell_health_sync_dir=(SHELL_HEALTH_SYNC_DIR
+                                           if shell_health_sync_id else None))
                 return _run_claude(cmd, capture_output=True, text=True,
                                    cwd="/workspace", env=env)
 
@@ -19499,6 +19571,10 @@ class Handler(BaseHTTPRequestHandler):
         if model_match:
             self._handle_conversation_model(model_match.group(1))
             return
+        health_sync_match = _SHELL_HEALTH_SYNC_RE.match(self.path.split("?", 1)[0])
+        if health_sync_match:
+            self._handle_shell_health_sync(health_sync_match.group(1))
+            return
         shell_outcome_match = _CONV_SHELL_OUTCOME_RE.match(self.path)
         if shell_outcome_match:
             self._handle_conversation_shell_outcome(shell_outcome_match.group(1),
@@ -23204,10 +23280,13 @@ class Handler(BaseHTTPRequestHandler):
         # refresh: the user just picked this id, so a cache miss warrants one
         # upstream re-check before dropping it.
         model = _valid_model_id(payload.get("model"), refresh=True)
+        sync_id = shell_health_sync.request_id(payload)
         conv = _new_conv("user", owner, title, "user", message,
                          first_attachments=attachments, kind=kind,
                          project=project, project_title=project_title,
-                         model=model, via_edge=self._via_edge())
+                         model=model, via_edge=self._via_edge(),
+                         shell_health_sync_id=sync_id)
+        _conv_note_health_sync(conv, sync_id)
         _start_conv_turn(conv["id"])
         self._send_json(201, _conv_set_flags(conv["id"], pending=True) or conv)
 
@@ -23225,13 +23304,16 @@ class Handler(BaseHTTPRequestHandler):
         if not message and not (isinstance(attachments, list) and attachments):
             self._send_json(400, {"error": "empty message"})
             return
+        sync_id = shell_health_sync.request_id(payload)
         conv = _conv_add_message(cid, "user", message, unread=False,
                                  attachments=attachments,
                                  context=_cancelled_call_context(payload.get("cancelled_call")),
-                                 via_edge=self._via_edge())
+                                 via_edge=self._via_edge(),
+                                 shell_health_sync_id=sync_id)
         if conv is None:
             self._send_conv_missing(cid)
             return
+        _conv_note_health_sync(conv, sync_id)
         _start_conv_turn(cid)
         self._send_json(200, _load_conv(cid) or conv)
 
@@ -23275,6 +23357,44 @@ class Handler(BaseHTTPRequestHandler):
             self._send_conv_missing(cid)
             return
         self._send_json(200, {"status": "ok"})
+
+    def _handle_shell_health_sync(self, raw_id: str) -> None:
+        """The dashboard reports the final outcome of the phone's health sync
+        a message started (RetinueShell/8): body {"state": "done" | "error" |
+        "skipped", "count"?, "error"?, "reason"?}. Only for an id a message
+        recorded (404 otherwise: the page tries again a moment later, since
+        the outcome can beat its message here); the first outcome is kept.
+        Behind the dashboard's own auth, and like the shell-action outcome
+        only through the reverse proxy and from the dashboard's own origin:
+        what the phone reported is the page's to say."""
+        if not self._claude_auth_same_origin():
+            self._send_json(403, {"error": "cross-site request rejected"})
+            return
+        ok, reason = self._request_from_edge("health-sync outcome")
+        if not ok:
+            self._send_json(403, {"error": "forbidden", "reason": reason})
+            return
+        sid = urllib.parse.unquote(raw_id)
+        if not shell_health_sync.valid_id(sid):
+            self._send_json(400, {"error": "invalid id"})
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            self._send_json(400, {"error": "invalid JSON"})
+            return
+        outcome = shell_health_sync.normalize_outcome(payload)
+        if outcome is None:
+            self._send_json(400, {"error": "invalid outcome"})
+            return
+        try:
+            doc, changed = shell_health_sync.record_outcome(SHELL_HEALTH_SYNC_DIR, sid, outcome)
+        except OSError as exc:
+            self._send_json(500, {"error": "could not store", "detail": str(exc)})
+            return
+        if doc is None:
+            self._send_json(404, {"error": "unknown id"})
+            return
+        self._send_json(200, {"status": "ok", "state": doc.get("state"), "changed": changed})
 
     def _handle_conversation_model(self, cid: str) -> None:
         """Switch a thread's model mid-conversation; takes effect next turn.
