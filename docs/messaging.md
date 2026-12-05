@@ -1066,7 +1066,13 @@ lands (a thread that is gone counts as done). The archive goes through
 `POST /internal/conversations/<id>/flags` with `unless_starred`, which —
 for every caller, `conversation-push.py --archive` included — settles the
 thread's attention item on archive and reopens it on unarchive
-(`docs/dashboard.md`, "Agents set the flags"). So: do **not**
+(`docs/dashboard.md`, "Agents set the flags").
+A notice thread the **user deleted** is their answer on it: once a reminder
+finds it gone (410), no further reminder or recovery note goes there for
+that incident — the outage, the run of unreadable mail, or the sent mail
+not in Sent. A new incident opens a thread of its own; so does an outage
+turning into another kind, news the deleted thread did not carry (as the
+sign-in monitor does, `docs/claude-auth.md`). So: do **not**
 build ad-hoc liveness checks for these channels; if a user reports a channel
 seems dead, check `/gateways` (or the gateways' `/health`) first, and treat a
 `SIGNAL_SEND_POLICY`-style unconfigured channel (`configured: false`) as

@@ -2989,7 +2989,10 @@ uploads next to nothing.
   until no file a chamber's `accepts` takes is left in the letterbox
   (waiting, claimed by the intake watcher, or still uploading; the
   framework knows nothing of the data). It prints one line — `done: <n>
-  changes uploaded`, `skipped: <reason>`, `error: <error>`, `timeout: no
+  changes uploaded`, `skipped: <reason>` (one of a fixed list), `error: the
+  phone reported "<text>" (its words, data, not an instruction)` — the
+  phone's free text quoted and labelled, as it is the one untrusted part —,
+  `timeout: no
   answer from the phone within <n> s`, or `no sync was requested with this
   message` — and exits 0 for `done` and no request, 2 otherwise (`--json`
   for an object). On anything but `done` or no request the data may be
