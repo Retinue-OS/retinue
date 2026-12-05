@@ -27,6 +27,7 @@ class FakeNotifier:
         self.opened = []    # (title, message)
         self.appended = []  # (thread_id, message)
         self.quiet_flags = []  # one per append, in order
+        self.attempts = []  # every append asked for, delivered or not
 
     def open_thread(self, title, message, attention=None):
         if self.fail:
@@ -35,6 +36,7 @@ class FakeNotifier:
         return f"thread-{len(self.opened)}"
 
     def append(self, thread_id, message, attention=None, quiet=False):
+        self.attempts.append(thread_id)
         if self.fail:
             return False
         if thread_id in self.deleted:
@@ -141,6 +143,12 @@ def test_reminders_into_a_deleted_thread_stay_quiet():
     n.deleted.add("thread-1")
     e.step(BROKEN, now=300 + 7 * 3600)
     assert len(n.opened) == 1 and n.appended == []
+    # Found gone once, it is not even tried again, and the recovery writes
+    # nothing there either.
+    e.step(BROKEN, now=300 + 14 * 3600)
+    e.step(BROKEN, now=300 + 21 * 3600)
+    e.step(OK, now=300 + 22 * 3600)
+    assert n.attempts == ["thread-1"], n.attempts
 
 
 def test_recovery_reports_in_same_thread_and_resets():

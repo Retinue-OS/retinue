@@ -421,6 +421,12 @@ class MonitorEngine:
                   Kept across outages.
       cleanup     threads of healed outages still to archive and mute (the
                   call failed); retried every tick, kept across outages
+      deleted     the user deleted this incident's thread: their answer on it.
+                  No reminder and no recovery note goes there any more; a
+                  change of kind is news the thread did not carry and opens a
+                  thread of its own (as claude-auth-monitor does). The same
+                  key in ``unread`` and ``unfiled`` silences those notices
+                  until their incident is over.
     """
 
     def __init__(self, notifier, state: dict | None = None,
@@ -447,6 +453,12 @@ class MonitorEngine:
         if not unread or not (standing or entry.get("unread")):
             return
         seen = entry.setdefault("unread", {})
+        if seen.get("deleted"):
+            # The user deleted the notice: no more reminders for this run of
+            # unreadable mail. Once none stands, a later run is news again.
+            if not standing:
+                entry.pop("unread", None)
+            return
         seen["told"] = min(int(seen.get("told", 0)), standing)
         last = seen.get("last_notice")
         if standing - seen["told"] < self.unread_step \
@@ -455,6 +467,11 @@ class MonitorEngine:
         text = unread_message(label, unread, channel)
         if seen.get("thread_id"):
             sent = self.notifier.append(seen["thread_id"], text)
+            if sent == conversation_notify.DELETED:
+                seen["deleted"] = True
+                print(f"{LOG} {slug}: the user deleted the unread-mail notice; "
+                      "no more reminders for it", flush=True)
+                return
         else:
             sent = seen["thread_id"] = self.notifier.open_thread(
                 unread_title(label), text, attention=UNREAD_ATTENTION)
@@ -477,6 +494,13 @@ class MonitorEngine:
             return
         late = bool(unfiled["n"] and unfiled.get("since") is not None
                     and now - unfiled["since"] >= UNFILED_SECONDS)
+        if seen and seen.get("deleted"):
+            # The user deleted the notice: no reminders, and no "filed again"
+            # note to a thread that is gone. Once none waits, a later delay
+            # is news again.
+            if not unfiled["n"]:
+                entry.pop("unfiled", None)
+            return
         if not late:
             if seen and seen.get("thread_id") and not unfiled["n"]:
                 if self.notifier.append(seen["thread_id"], unfiled_done_message(label),
@@ -492,6 +516,11 @@ class MonitorEngine:
         text = unfiled_message(label, unfiled, now)
         if seen.get("thread_id"):
             sent = self.notifier.append(seen["thread_id"], text)
+            if sent == conversation_notify.DELETED:
+                seen["deleted"] = True
+                print(f"{LOG} {slug}: the user deleted the unfiled-mail notice; "
+                      "no more reminders for it", flush=True)
+                return
         else:
             sent = self.notifier.open_thread(unfiled_title(label), text,
                                              attention=UNREAD_ATTENTION)
@@ -538,7 +567,8 @@ class MonitorEngine:
 
         if verdict == "up":
             if entry.get("status") == "down":
-                if entry.get("notified") and entry.get("thread_id"):
+                if entry.get("notified") and entry.get("thread_id") \
+                        and not entry.get("deleted"):
                     self.notifier.append(
                         entry["thread_id"],
                         recovery_message(label, channel, blocked=entry.get("told")),
@@ -592,10 +622,26 @@ class MonitorEngine:
             if entry.get("turning") != verdict:
                 entry.update(turning=verdict, turned=0, turn_since=now)
             entry["turned"] = int(entry.get("turned", 0)) + 1
-            if entry["turned"] >= self.fail_threshold and entry.get("thread_id") \
-                    and self.notifier.append(
+            if entry["turned"] < self.fail_threshold:
+                return
+            sent = (conversation_notify.DELETED if entry.get("deleted")
+                    else self.notifier.append(
                         entry["thread_id"],
-                        outage_message(label, reason, None, channel, blocked=verdict)):
+                        outage_message(label, reason, None, channel, blocked=verdict))
+                    if entry.get("thread_id") else False)
+            if sent == conversation_notify.DELETED:
+                # The thread the user deleted did not carry this: a change of
+                # kind is news, told in a thread of its own.
+                thread_id = self.notifier.open_thread(
+                    outage_title(label, verdict),
+                    outage_message(label, reason, entry["turn_since"], channel,
+                                   blocked=verdict),
+                    attention=OUTAGE_ATTENTION)
+                sent = bool(thread_id)
+                if thread_id:
+                    entry["thread_id"] = thread_id
+                    entry.pop("deleted", None)
+            if sent:
                 print(f"{LOG} {slug}: {told.upper()} turned {verdict.upper()} ({reason})",
                       flush=True)
                 entry.update(told=verdict, since=entry["turn_since"], last_notice=now)
@@ -607,11 +653,18 @@ class MonitorEngine:
         for key in ("turning", "turned", "turn_since"):
             entry.pop(key, None)
 
+        if entry.get("deleted"):
+            return  # the user deleted the incident's thread: no reminders
         if now - float(entry.get("last_notice", 0)) >= self.remind_seconds:
-            if entry.get("thread_id") and self.notifier.append(
-                    entry["thread_id"], reminder_message(label, entry.get("since", now),
-                                                         channel, reason=reason,
-                                                         blocked=told)):
+            sent = entry.get("thread_id") and self.notifier.append(
+                entry["thread_id"], reminder_message(label, entry.get("since", now),
+                                                     channel, reason=reason,
+                                                     blocked=told))
+            if sent == conversation_notify.DELETED:
+                entry["deleted"] = True
+                print(f"{LOG} {slug}: the user deleted the outage thread; "
+                      "no more reminders for this outage", flush=True)
+            elif sent:
                 entry["last_notice"] = now
 
 
