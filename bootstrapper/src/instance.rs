@@ -121,25 +121,24 @@ impl Instance {
     /// passes the variables the manifest names in `url_env` into `retinue`,
     /// whose environment is an allowlist.
     pub fn override_text(url_envs: &[String]) -> String {
+        // Each line ends in `\n\`, so the source indentation stays out of the
+        // YAML: `services:` must start in column one.
         let mut text = format!(
-            "{OVERRIDE_MARK}, which rewrites it while this first line
-             # stays. To make changes of your own, delete this line: from then on the
-             # bootstrapper leaves the file alone and tells you what to add.
-             #
-             # It mounts this instance's chambers.json over the example manifest and
-             # passes the variables chambers.json names in url_env into retinue.
-             services:
-  retinue:
-    volumes:
-      - ./chambers.json:/workspace/chambers.json:ro
-"
+            "{OVERRIDE_MARK}, which rewrites it while this first line\n\
+             # stays. To make changes of your own, delete this line: from then on the\n\
+             # bootstrapper leaves the file alone and tells you what to add.\n\
+             #\n\
+             # It mounts this instance's chambers.json over the example manifest and\n\
+             # passes the variables chambers.json names in url_env into retinue.\n\
+             services:\n\
+             \x20 retinue:\n\
+             \x20   volumes:\n\
+             \x20     - ./chambers.json:/workspace/chambers.json:ro\n"
         );
         if !url_envs.is_empty() {
-            text.push_str("    environment:
-");
+            text.push_str("    environment:\n");
             for k in url_envs {
-                text.push_str(&format!("      - {k}
-"));
+                text.push_str(&format!("      - {k}\n"));
             }
         }
         text
@@ -407,5 +406,20 @@ mod tests {
         assert_eq!(gateway_parts("web-gateway"), None);
         assert_eq!(gateway_parts("retinue"), None);
         assert_eq!(gateway_parts("-gateway"), None);
+    }
+
+    #[test]
+    fn override_is_valid_yaml_layout() {
+        let text = Instance::override_text(&["GIT_TOKEN_X".to_string()]);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].starts_with(OVERRIDE_MARK));
+        // Comments and the top-level key start in column one.
+        let top = lines.iter().position(|l| *l == "services:").expect("services: in column one");
+        for l in &lines[1..top] {
+            assert!(l.starts_with('#'), "{l:?}");
+        }
+        assert!(text.ends_with(
+            "services:\n  retinue:\n    volumes:\n      - ./chambers.json:/workspace/chambers.json:ro\n    environment:\n      - GIT_TOKEN_X\n"
+        ));
     }
 }
