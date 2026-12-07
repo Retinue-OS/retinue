@@ -234,18 +234,61 @@ def _outbound_policy_category() -> str:
     return wildcard if wildcard is not None else DEFAULT_SEND_CATEGORY
 
 
+# How often the gateway checks that the calendar server still takes its
+# login, in seconds (0 switches the check off: /health then reports no link
+# state, which reads as up).
+CALDAV_PROBE_SECONDS = float(os.environ.get("CALDAV_PROBE_SECONDS", "900"))
+
+# The last login check: None before the first one, then whether it worked,
+# the error it met, and when.
+_probe = {"ok": None, "error": None, "at": None}
+_probe_lock = threading.Lock()
+
+
+def _probe_once() -> None:
+    """Log in to the calendar server (finding the principal is one small
+    request) and note the outcome for /health."""
+    try:
+        _connect_principal()
+        ok, error = True, None
+    except Exception as exc:  # any failure is the server's answer to us
+        ok, error = False, f"{type(exc).__name__}: {exc}"[:300]
+    with _probe_lock:
+        was = _probe["ok"]
+        _probe.update(ok=ok, error=error, at=time.time())
+    if ok is not was:
+        print(f"[caldav-gateway] calendar server {'reachable' if ok else 'NOT reachable: ' + str(error)}", flush=True)
+
+
+def _probe_loop() -> None:
+    while True:
+        _probe_once()
+        time.sleep(CALDAV_PROBE_SECONDS)
+
+
 def _health_snapshot() -> dict:
-    """No persistent link/session exists for CalDAV (unlike the phone-linked
-    messenger gateways), so there is nothing to poll continuously — a write's
-    own success/failure is what proves reachability, and that is exactly what
-    surfaces on /sends per event. /health only reports whether this gateway is
-    configured at all; a gateway that answers with configured != false counts
-    as up (see gateway-monitor.py's classify_health)."""
-    return {
+    """CalDAV holds no link to a phone, so there is nothing to re-pair: what
+    can break is the server's answer to the login (a revoked app password, a
+    moved URL) or the server itself. A light check every CALDAV_PROBE_SECONDS
+    reports that as ``connected``, with the error, and ``needs_repair: false``
+    tells the dashboard that no QR code fixes it. Before the first check, and
+    with the check off, no link state is reported, which counts as up (see
+    gateway-monitor.py's classify_health)."""
+    configured = bool(CALDAV_SERVER_URL and CALDAV_USERNAME and CALDAV_PASSWORD)
+    out = {
         "status": "ok",
-        "configured": bool(CALDAV_SERVER_URL and CALDAV_USERNAME and CALDAV_PASSWORD),
+        "configured": configured,
         "account": CALDAV_ACCOUNT,
+        "needs_repair": False,
     }
+    with _probe_lock:
+        probe = dict(_probe)
+    if configured and probe["ok"] is not None:
+        out["connected"] = probe["ok"]
+        out["last_ok_age"] = round(time.time() - probe["at"]) if probe["ok"] else None
+        if not probe["ok"]:
+            out["error"] = probe["error"]
+    return out
 
 
 # ── Event creation (generic CalDAV client — no provider-specific code) ────────
@@ -1245,6 +1288,8 @@ def main() -> None:
               "(health reports unconfigured)", flush=True)
     else:
         print(f"[caldav-gateway] started (account={CALDAV_ACCOUNT}, server={CALDAV_SERVER_URL})", flush=True)
+        if CALDAV_PROBE_SECONDS > 0:
+            threading.Thread(target=_probe_loop, name="caldav-probe", daemon=True).start()
     _serve_http()
 
 

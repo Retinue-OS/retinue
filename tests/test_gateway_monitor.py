@@ -703,6 +703,28 @@ def test_mail_whose_records_were_lost_is_counted_with_the_unread():
     print("ok: mail whose records the gateway lost is counted with the mail it cannot read")
 
 
+def test_sms_and_calendar_notices_never_talk_about_pairing():
+    """Neither SMS (the user's own phone checks in) nor a calendar (a CalDAV
+    login) has a code to scan; their notices say what to check instead. A
+    CalDAV gateway declares no channel: the monitor reads its slug."""
+    assert gm.calendar_channel("caldav-gateway", None) == "calendar"
+    assert gm.calendar_channel("caldav-gateway-work", None) == "calendar"
+    assert gm.calendar_channel("signal-gateway", None) is None
+    assert gm.calendar_channel("mail-gateway", "email") == "email"
+    for channel, must in (("sms", "SMS Gateway app"), ("calendar", "calendar server")):
+        notices = [
+            gm.outage_message("X", "down", since=1000, channel=channel),
+            gm.reminder_message("X", 1000, channel=channel),
+            gm.recovery_message("X", channel=channel),
+        ]
+        # SMS may name the phone: it is what to check, not what to re-pair.
+        words = [w for w in _PAIRING_WORDS if not (channel == "sms" and w == "phone")]
+        for text in notices:
+            for word in words:
+                assert word.lower() not in text.lower(), (channel, word, text)
+        assert must in notices[0], notices[0]
+
+
 def test_messenger_notices_keep_their_wording():
     for channel in (None, "signal", "telegram", "unknown"):
         outage = gm.outage_message("Signal", "unlinked", channel=channel)
