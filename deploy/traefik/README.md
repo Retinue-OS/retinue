@@ -193,8 +193,12 @@ creates the client CA on first use, keeps its key root-only under
 `/var/lib/retinue-bootstrapper/<instance>/client-ca/` (outside the checkout,
 which the `retinue` container mounts read-write), publishes `ca.crt` as
 `dynamic/retinue-client-ca.crt`, restarts Traefik once so the edge entrypoint
-switches `retinue-mtls` on, and hands each device its `.p12` with a one-time
-passphrase through the SSH tunnel. Its *revoke* writes the certificate's
+switches `retinue-mtls` on, and signs each device's certificate. The device's
+key never reaches the server: the browser makes it (WebCrypto), sends a
+certificate request, and puts the `.p12` together itself, with a one-time
+passphrase (node-forge, vendored in `bootstrapper/ui/vendor/`). The server
+checks the request's signature and key size and sets the subject itself.
+Its *revoke* writes the certificate's
 SHA-256 fingerprint to `dynamic/revoked-client-certs.txt`; the gateway's
 `/auth` re-reads that file when it changes and answers a revoked certificate
 with 403 (Traefik itself checks no revocation lists).

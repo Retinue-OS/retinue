@@ -214,8 +214,10 @@ client certificate cannot: the device proves itself, and the browser asks for
 nothing.
 
 1. In the bootstrapper, **Essentials → Devices**: name the device (`phone`,
-   `laptop`) and click *Issue certificate*. The file `retinue-phone.p12`
-   downloads, and the page shows its passphrase **once**: note it.
+   `laptop`) and click *Issue certificate*. Your browser makes the device's
+   key; the server only signs it and never sees it. The page shows the
+   passphrase of the file `retinue-phone.p12` **once**: note it, then
+   download the file.
 2. Install the file on that device; *Installing the certificate* on the page
    says how for Android, iPhone, Firefox, Windows, macOS and the Ara app.
 3. Open the dashboard: the browser offers the certificate; choose it.

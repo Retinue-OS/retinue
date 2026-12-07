@@ -141,68 +141,71 @@ impl Certs {
         Ok(true)
     }
 
-    /// Issue a certificate for the device `name`. Returns the device record,
-    /// the .p12 (base64) and its passphrase, and whether the CA was published
-    /// just now.
-    pub fn issue(&self, name: &str, domain: &str) -> Result<Value, String> {
+    /// Sign the browser's certificate request (PEM) for the device `name`.
+    /// The key pair was made in the browser and stays there: what comes here
+    /// is the public key, with the proof that its holder has the private one
+    /// (the request's self-signature, checked). The subject is set here, not
+    /// taken from the request. Returns the device record, the certificate
+    /// and the CA certificate (PEM) for the browser's .p12, its friendly
+    /// name, and whether the CA was published just now.
+    pub fn sign(&self, name: &str, csr_pem: &str, domain: &str) -> Result<Value, String> {
         if !util::has_command("openssl") {
             return Err("issuing certificates needs openssl: apt-get install openssl".into());
+        }
+        if !csr_pem.trim_start().starts_with("-----BEGIN CERTIFICATE REQUEST-----") || csr_pem.len() > 16 * 1024 {
+            return Err("not a certificate request".into());
         }
         if self.devices().iter().any(|d| d["name"] == name && d["revoked"].is_null()) {
             return Err(format!("a device named {name} already has a certificate: revoke it first, or choose another name"));
         }
         let ca_changed = self.ensure_ca(domain)?;
-        let tmp = self.dir.join(format!("issue-{}", util::random_hex(6)));
+        let tmp = self.dir.join(format!("sign-{}", util::random_hex(6)));
         fs::create_dir(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        let result = self.issue_in(&tmp, name, domain);
+        let result = self.sign_in(&tmp, name, csr_pem);
         let _ = fs::remove_dir_all(&tmp);
-        let (device, p12, passphrase) = result?;
+        let (device, cert) = result?;
         let mut devices = self.devices();
         devices.push(device.clone());
         self.save_devices(&devices)?;
-        Ok(json!({ "device": device, "p12": p12, "passphrase": passphrase, "ca_published": ca_changed }))
+        let ca = fs::read_to_string(self.ca_crt()).map_err(|e| format!("ca.crt: {e}"))?;
+        // What the browser's certificate list shows: with the domain, so that
+        // several instances' certificates can be told apart. ASCII only: the
+        // .p12's friendly name does not travel well otherwise.
+        let friendly = if util::valid_domain(domain) { format!("Retinue {domain} - {name}") } else { format!("Retinue - {name}") };
+        Ok(json!({ "device": device, "certificate": cert, "ca": ca, "friendly_name": friendly, "ca_published": ca_changed }))
     }
 
-    fn issue_in(&self, tmp: &Path, name: &str, domain: &str) -> Result<(Value, String, String), String> {
+    fn sign_in(&self, tmp: &Path, name: &str, csr_pem: &str) -> Result<(Value, String), String> {
         let p = |f: &str| path_str(&tmp.join(f));
-        let (key, csr, ext, crt, pass, p12) = (p("device.key"), p("device.csr"), p("device.ext"), p("device.crt"), p("pass"), p("device.p12"));
-        run("openssl", &["genrsa", "-out", &key, "2048"], None)?;
-        run("openssl", &["req", "-new", "-key", &key, "-subj", &format!("/CN={name}/O=Retinue"), "-out", &csr], None)?;
+        let (csr, ext, crt) = (p("device.csr"), p("device.ext"), p("device.crt"));
+        fs::write(&csr, csr_pem).map_err(|e| e.to_string())?;
+        // The self-signature proves the requester holds the private key.
+        run("openssl", &["req", "-in", &csr, "-noout", "-verify"], None).map_err(|e| format!("the request does not verify: {e}"))?;
+        let text = run("openssl", &["req", "-in", &csr, "-noout", "-text"], None)?;
+        if !strong_key(&text) {
+            return Err("the request's key is too weak: RSA of 2048 bits or more, or EC P-256/P-384".into());
+        }
         fs::write(&ext, "extendedKeyUsage = clientAuth\nkeyUsage = critical, digitalSignature\n").map_err(|e| e.to_string())?;
+        let subject = format!("/CN={name}/O=Retinue");
         run(
             "openssl",
-            &["x509", "-req", "-in", &csr, "-CA", &path_str(&self.ca_crt()), "-CAkey", &path_str(&self.ca_key()),
+            &["x509", "-req", "-in", &csr, "-subj", &subject, "-CA", &path_str(&self.ca_crt()), "-CAkey", &path_str(&self.ca_key()),
               "-CAserial", &path_str(&self.dir.join("ca.srl")), "-CAcreateserial",
               "-days", DEVICE_DAYS, "-sha256", "-extfile", &ext, "-out", &crt],
             None,
         )?;
-        let passphrase = util::random_hex(10);
-        write_atomic(Path::new(&pass), &passphrase, 0o600).map_err(|e| e.to_string())?;
-        // ASCII only: the legacy .p12 encoding mangles anything else.
-        // What the browser's certificate list shows: with the domain, so that
-        // several instances' certificates can be told apart.
-        let friendly = if util::valid_domain(domain) { format!("Retinue {domain} - {name}") } else { format!("Retinue - {name}") };
-        let pass_arg = format!("file:{pass}");
-        let ca_crt = path_str(&self.ca_crt());
-        let export = |legacy: bool| {
-            let mut args = vec!["pkcs12", "-export"];
-            // RC2/SHA1, the encoding older Android and iOS import; OpenSSL 3
-            // needs the legacy provider for it, and may lack it.
-            if legacy {
-                args.push("-legacy");
-            }
-            args.extend_from_slice(&["-inkey", &key, "-in", &crt, "-certfile", &ca_crt,
-                                     "-name", &friendly, "-passout", &pass_arg, "-out", &p12]);
-            run("openssl", &args, None)
-        };
-        export(true).or_else(|_| export(false))?;
-        let p12_b64 = run("openssl", &["base64", "-A", "-in", &p12], None)?.trim().to_string();
+        // An openssl that ignored -subj would have copied the request's.
+        let got = run("openssl", &["x509", "-in", &crt, "-noout", "-subject", "-nameopt", "RFC2253"], None)?;
+        if got.trim().trim_start_matches("subject=") != format!("O=Retinue,CN={name}") {
+            return Err(format!("openssl set the wrong subject ({})", got.trim()));
+        }
         let fingerprint = fingerprint_of(&run("openssl", &["x509", "-in", &crt, "-noout", "-fingerprint", "-sha256"], None)?)
             .ok_or("openssl printed no fingerprint")?;
         let expires = run("openssl", &["x509", "-in", &crt, "-noout", "-enddate"], None)?
             .trim()
             .trim_start_matches("notAfter=")
             .to_string();
+        let cert = fs::read_to_string(&crt).map_err(|e| e.to_string())?;
         let device = json!({
             "name": name,
             "fingerprint": fingerprint,
@@ -210,7 +213,7 @@ impl Certs {
             "expires": expires,
             "revoked": null,
         });
-        Ok((device, p12_b64, passphrase))
+        Ok((device, cert))
     }
 
     /// Replace the CA: the old one is kept aside, every certificate it
@@ -280,6 +283,16 @@ fn shared_name(subject: &str) -> bool {
     cn.as_deref() == Some("Retinue Client CA")
 }
 
+/// Whether `openssl req -text` shows an RSA key of 2048 bits or more, or a
+/// P-256/P-384 EC key.
+fn strong_key(text: &str) -> bool {
+    let bits = text.split("Public-Key: (").nth(1).and_then(|r| r.split(' ').next()).and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+    if text.contains("rsaEncryption") {
+        return bits >= 2048;
+    }
+    text.contains("id-ecPublicKey") && (text.contains("prime256v1") || text.contains("secp384r1"))
+}
+
 /// `sha256 Fingerprint=AB:CD:…` (the wording varies by version) → `abcd…`.
 fn fingerprint_of(openssl_out: &str) -> Option<String> {
     let hex = openssl_out.trim().split_once('=')?.1.replace(':', "").to_ascii_lowercase();
@@ -328,45 +341,51 @@ mod tests {
         assert_eq!(c.public_ca(), Path::new("/opt/retinue/deploy/traefik/dynamic/retinue-client-ca.crt"));
     }
 
+    /// A certificate request as a browser would send it (made with openssl).
+    fn request(dir: &Path, cn: &str, key: &str) -> String {
+        let (k, r) = (path_str(&dir.join(format!("{cn}.key"))), path_str(&dir.join(format!("{cn}.csr"))));
+        run("openssl", &["req", "-new", "-newkey", key, "-nodes", "-keyout", &k, "-subj", &format!("/CN={cn}"), "-out", &r], None).unwrap();
+        fs::read_to_string(r).unwrap()
+    }
+
     /// The whole round trip with the real openssl, in a temporary store.
     #[test]
-    fn issue_and_revoke() {
+    fn sign_and_revoke() {
         if !util::has_command("openssl") {
             return;
         }
         let base = std::env::temp_dir().join(format!("certs-test-{}", util::random_hex(4)));
+        fs::create_dir_all(&base).unwrap();
         let c = Certs { dir: base.join("private"), public: base.join("public") };
-        let r = c.issue("phone", "203-0-113-7.nip.io").expect("issue");
+        let d = "203-0-113-7.nip.io";
+        // The request's own subject is ignored: the device's name is set here.
+        let r = c.sign("phone", &request(&base, "evil", "rsa:2048"), d).expect("sign");
         let subject = c.ca_subject().unwrap();
         assert!(subject.contains("Retinue Client CA 203-0-113-7.nip.io "), "{subject}");
         assert!(!shared_name(&subject));
         assert_eq!(r["ca_published"], true);
-        assert!(r["p12"].as_str().unwrap().len() > 1000);
-        assert_eq!(r["passphrase"].as_str().unwrap().len(), 20);
-        // The .p12 opens with its passphrase and holds a key and the device's certificate.
-        let b64 = base.join("p.b64");
-        fs::write(&b64, r["p12"].as_str().unwrap()).unwrap();
-        let der = path_str(&base.join("p.p12"));
-        run("openssl", &["base64", "-d", "-A", "-in", &path_str(&b64), "-out", &der], None).unwrap();
-        let pass = format!("pass:{}", r["passphrase"].as_str().unwrap());
-        let mut args = vec!["pkcs12", "-in", &der, "-passin", &pass, "-nodes"];
-        let out = run("openssl", &args, None).or_else(|_| {
-            args.push("-legacy");
-            run("openssl", &args, None)
-        });
-        let out = out.expect("the .p12 opens");
-        assert!(out.contains("PRIVATE KEY") && (out.contains("CN=phone") || out.contains("CN = phone")), "{out}");
-        assert!(c.issue("phone", "203-0-113-7.nip.io").is_err(), "a second active certificate for one name");
-        let second = c.issue("laptop", "203-0-113-7.nip.io").expect("issue");
+        assert_eq!(r["friendly_name"], "Retinue 203-0-113-7.nip.io - phone");
+        let crt = base.join("phone.crt");
+        fs::write(&crt, r["certificate"].as_str().unwrap()).unwrap();
+        let subj = run("openssl", &["x509", "-in", &path_str(&crt), "-noout", "-subject", "-nameopt", "RFC2253"], None).unwrap();
+        assert_eq!(subj.trim(), "subject=O=Retinue,CN=phone");
+        assert!(run("openssl", &["verify", "-CAfile", &path_str(&c.ca_crt()), &path_str(&crt)], None).is_ok());
+        assert!(c.sign("phone", &request(&base, "p2", "rsa:2048"), d).is_err(), "a second active certificate for one name");
+        assert!(c.sign("weak", &request(&base, "weak", "rsa:1024"), d).is_err(), "a weak key");
+        assert!(c.sign("x", "-----BEGIN CERTIFICATE REQUEST-----\nAAAA\n-----END CERTIFICATE REQUEST-----\n", d).is_err());
+        let ec_key = path_str(&base.join("ec.key"));
+        let ec_csr = path_str(&base.join("ec.csr"));
+        run("openssl", &["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", &ec_key, "-subj", "/CN=x", "-out", &ec_csr], None).unwrap();
+        let second = c.sign("laptop", &fs::read_to_string(&ec_csr).unwrap(), d).expect("EC P-256");
         assert_eq!(second["ca_published"], false, "the CA is created once");
         c.revoke("phone").expect("revoke");
         let revoked = fs::read_to_string(c.revoked_path()).unwrap();
         let fp = r["device"]["fingerprint"].as_str().unwrap();
         assert!(revoked.contains(&format!("{fp} phone")));
         assert!(!revoked.contains(second["device"]["fingerprint"].as_str().unwrap()));
-        assert!(c.issue("phone", "203-0-113-7.nip.io").is_ok(), "a revoked name can be issued again");
+        assert!(c.sign("phone", &request(&base, "p3", "rsa:2048"), d).is_ok(), "a revoked name can be issued again");
         // Replacing the CA revokes everything it signed and names a new one.
-        c.replace_ca("203-0-113-7.nip.io").expect("replace");
+        c.replace_ca(d).expect("replace");
         assert!(c.devices().iter().all(|d| !d["revoked"].is_null()));
         assert_ne!(c.ca_subject().unwrap(), subject);
         let _ = fs::remove_dir_all(&base);

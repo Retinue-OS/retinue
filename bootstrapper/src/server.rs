@@ -19,6 +19,7 @@ use tiny_http::{Header, Method, Request, Response};
 const INDEX: &str = include_str!("../ui/index.html");
 const APP_JS: &str = include_str!("../ui/app.js");
 const STYLE: &str = include_str!("../ui/style.css");
+const FORGE_JS: &str = include_str!("../ui/vendor/forge.min.js"); // node-forge 1.4.4, ui/vendor/forge.LICENSE
 const MAX_BODY: u64 = 1024 * 1024;
 
 pub struct Ctx {
@@ -108,6 +109,7 @@ pub fn handle(ctx: &Ctx, req: &mut Request) -> (Resp, After) {
             "/" | "/index.html" => return (respond(200, "text/html; charset=utf-8", INDEX.into()), After::Continue),
             "/app.js" => return (respond(200, "text/javascript; charset=utf-8", APP_JS.into()), After::Continue),
             "/style.css" => return (respond(200, "text/css; charset=utf-8", STYLE.into()), After::Continue),
+            "/vendor/forge.min.js" => return (respond(200, "text/javascript; charset=utf-8", FORGE_JS.into()), After::Continue),
             _ => {}
         }
     }
@@ -576,7 +578,8 @@ fn check_mailbox(ctx: &Ctx) -> ApiResult {
     Ok(result)
 }
 
-/// The Devices card: issue a client certificate, or revoke one.
+/// The Devices card: sign a device's certificate request (its key is made
+/// in the browser and never comes here), or revoke a certificate.
 fn devices(ctx: &Ctx, body: &Value) -> ApiResult {
     need_checkout(ctx)?;
     let certs = crate::certs::Certs::new(&ctx.inst.dir);
@@ -587,8 +590,9 @@ fn devices(ctx: &Ctx, body: &Value) -> ApiResult {
         return Err("a device name is letters, digits, '.', '_' and '-'".into());
     }
     match op {
-        "issue" => {
-            let mut v = certs.issue(name, &domain)?;
+        "sign" => {
+            let csr = body.get("csr").and_then(Value::as_str).unwrap_or("");
+            let mut v = certs.sign(name, csr, &domain)?;
             if v["ca_published"] == true {
                 let (note, job) = restart_traefik_for_ca(ctx);
                 v["note"] = json!(note);

@@ -119,7 +119,10 @@ Dependencies are kept to three crates: `tiny_http` (a blocking HTTP server,
 also on a Unix socket), `serde_json` and `md-5` (for `$apr1$` hashes). There
 is no async runtime and no TLS stack; downloads go through the host's `curl`.
 The web page (`ui/`) is plain HTML, CSS and JavaScript, compiled into the
-binary.
+binary. One library is vendored with it: node-forge 1.4.4
+(`ui/vendor/forge.min.js`, BSD-3-Clause, `ui/vendor/forge.LICENSE`), with
+which the Devices card builds a device's certificate request and `.p12` in
+the browser, so that the device's key never reaches the server.
 
 ## Not yet
 
@@ -127,5 +130,5 @@ binary.
   bootstrapper from inside Retinue.
 - The forms come from `.env.example` as it is. Per-gateway schemas (types,
   validation, which settings belong together) are a later step.
-- Client certificates (`scripts/gen-client-cert.sh`) and the deSEC or own-domain
-  DNS setup are still done by hand (`deploy/traefik/README.md`).
+- The deSEC or own-domain DNS setup is still done by hand
+  (`deploy/traefik/README.md`).

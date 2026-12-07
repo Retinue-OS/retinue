@@ -416,14 +416,51 @@ const INSTALL_HINTS = [
   ["Ara app", "In the app's settings, edit the server's entry and choose the file as its client certificate."],
 ];
 
-function downloadP12(name, b64) {
-  const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+function downloadP12(name, der) {
+  const bytes = Uint8Array.from(der, (c) => c.charCodeAt(0));
   const url = URL.createObjectURL(new Blob([bytes], { type: "application/x-pkcs12" }));
   const a = el("a", { href: url, download: `retinue-${name}.p12` });
   document.body.append(a);
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+// The device's key is made here, in the browser, and never leaves it: the
+// bootstrapper gets a certificate request (the public key, signed with the
+// private one) and returns the certificate. The .p12 is put together here
+// too, so the private key reaches only the file the user downloads.
+async function newDeviceKey(name) {
+  const pair = await crypto.subtle.generateKey(
+    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true, ["sign", "verify"]);
+  const pkcs8 = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
+  const key = forge.pki.privateKeyFromAsn1(forge.asn1.fromDer(forge.util.binary.raw.encode(pkcs8)));
+  const csr = forge.pki.createCertificationRequest();
+  csr.publicKey = forge.pki.setRsaPublicKey(key.n, key.e);
+  csr.setSubject([{ name: "commonName", value: name }]);
+  csr.sign(key, forge.md.sha256.create());
+  return { key, csr: forge.pki.certificationRequestToPem(csr) };
+}
+
+// A passphrase of 20 letters and digits, without look-alikes.
+function newPassphrase() {
+  const abc = "abcdefghijkmnpqrstuvwxyzACDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const out = [];
+  while (out.length < 20) {
+    const b = crypto.getRandomValues(new Uint8Array(32));
+    for (const x of b) if (x < 256 - (256 % abc.length) && out.length < 20) out.push(abc[x % abc.length]);
+  }
+  return out.join("").replace(/(.{5})(?!$)/g, "$1-");
+}
+
+// The .p12 (DER, as a binary string). 3DES and SHA-1, so that every
+// importer opens it: Android, iOS and Windows still refuse AES-protected ones.
+function buildP12(key, certPem, caPem, passphrase, friendlyName) {
+  const asn1 = forge.pkcs12.toPkcs12Asn1(key,
+    [forge.pki.certificateFromPem(certPem), forge.pki.certificateFromPem(caPem)],
+    passphrase, { algorithm: "3des", friendlyName });
+  return forge.asn1.toDer(asn1).getBytes();
 }
 
 function devicesCard(d) {
@@ -433,19 +470,26 @@ function devicesCard(d) {
   const issue = async (btn) => {
     const n = name.value.trim();
     if (!n) return toast("Name the device.", true);
-    const r = await act(btn, "devices", { op: "issue", name: n });
+    if (!window.crypto || !crypto.subtle || typeof forge === "undefined") {
+      return toast("This browser cannot make keys here: open the bootstrapper in a current browser, through the SSH tunnel (http://localhost).", true);
+    }
+    let made;
+    try { made = await newDeviceKey(n); } catch (e) { return toast(`Making the key failed: ${e.message || e}`, true); }
+    const r = await act(btn, "devices", { op: "sign", name: n, csr: made.csr });
     if (!r) return;
-    // The passphrase first, the file on a click: a save dialog opened at
-    // once would cover the passphrase, which is shown only here.
-    const pass = el("code", { class: "secret", text: r.passphrase });
+    const passphrase = newPassphrase();
+    let p12;
+    try { p12 = buildP12(made.key, r.certificate, r.ca, passphrase, r.friendly_name); } catch (e) { return toast(`Building the file failed: ${e.message || e}`, true); }
+    made = null;
+    const pass = el("code", { class: "secret", text: passphrase });
     box.replaceChildren(el("div", { class: "card warning" },
-      el("p", {}, el("strong", { text: `Certificate for ${n} issued.` }), " Note the import passphrase now: it is shown only here, and nowhere stored."),
+      el("p", {}, el("strong", { text: `Certificate for ${n} issued.` }), " Its key was made in this browser and is only in the file below. Note the import passphrase now: it is shown only here, and nowhere stored."),
       el("p", {}, "Passphrase: ", pass, " ",
         el("button", { class: "link", type: "button", onclick: async (ev) => {
-          try { await navigator.clipboard.writeText(r.passphrase); ev.target.textContent = "copied"; } catch (_) { toast("Copying is not allowed here: select it by hand.", true); }
+          try { await navigator.clipboard.writeText(passphrase); ev.target.textContent = "copied"; } catch (_) { toast("Copying is not allowed here: select it by hand.", true); }
         } }, "copy")),
       el("div", { class: "row" },
-        el("button", { class: "primary", type: "button", onclick: () => downloadP12(n, r.p12) }, `Download retinue-${n}.p12`),
+        el("button", { class: "primary", type: "button", onclick: () => downloadP12(n, p12) }, `Download retinue-${n}.p12`),
         el("button", { type: "button", onclick: () => render() }, "Done"))));
     box.scrollIntoView({ block: "center" });
   };
@@ -462,7 +506,7 @@ function devicesCard(d) {
         } }, "revoke"))));
   return el("div", { class: "card" },
     el("h3", { text: "Devices" }),
-    el("p", { class: "muted", text: "A client certificate signs a device in without the password: nothing to guess, nothing to phish. Issue one per device. The file comes to you through this SSH tunnel and never crosses the internet; the password keeps working beside it." }),
+    el("p", { class: "muted", text: "A client certificate signs a device in without the password: nothing to guess, nothing to phish. Issue one per device. Its key is made in this browser and goes only into the file you download; the server signs, and never sees it. The password keeps working beside it." }),
     d.openssl ? null : el("p", { class: "warning", text: "Issuing needs openssl on the server: apt-get install openssl." }),
     d.ca_shared_name ? el("div", { class: "card warning" },
       el("p", { text: "This CA has the name every Retinue's CA had until now, so browsers offer other instances' certificates here too, of which only this one's work. A new CA with a name of its own fixes that. Its certificates stop working: issue your devices' certificates again afterwards." }),
