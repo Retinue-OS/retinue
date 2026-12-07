@@ -872,6 +872,34 @@ def test_chat_messages_contract(base, wg):
     print("PASS test_chat_messages_contract")
 
 
+def test_chat_messages_carry_lang(base, wg):
+    """Every chat message with words says its language, as a thread message
+    does — the dashboard reads it aloud with a matching voice instead of the
+    phone's default one. Too little text says nothing rather than guess."""
+    de = ("Lieber Reto, die Rechnung vom Oktober ist bezahlt und sollte "
+          "spätestens morgen ankommen. Es tut mir leid, dass es so lange dauerte.")
+    en = ("Dear Reto, the October invoice has been paid and should arrive "
+          "tomorrow at the latest. I am sorry it took so long.")
+    STATE["msg_rows"] = [
+        _lit_row(m="urn:retinue:inbound:signal:013", type=T_IN, text="ok",
+                 sender=MARA, mid="913", ts=TS3),
+        _lit_row(m="urn:retinue:outbound:signal:012", type=T_OUT, text=en,
+                 author="user", mid="912", ts=TS2),
+        _lit_row(m="urn:retinue:inbound:signal:011", type=T_IN, text=de,
+                 sender=MARA, mid="911", ts=TS1),
+    ]
+    try:
+        status, body = _http(base, "GET", "/chats/" + _quote(CHAT1) + "/messages")
+    finally:
+        STATE["msg_rows"] = None
+    assert status == 200, body
+    by_id = {m["id"]: m for m in body["messages"]}
+    assert by_id["911"].get("lang") == "de", by_id["911"]
+    assert by_id["912"].get("lang") == "en", by_id["912"]
+    assert "lang" not in by_id["913"], "too short to tell: no guess"
+    print("PASS test_chat_messages_carry_lang")
+
+
 def test_messages_before_paging(base, wg):
     path = "/chats/" + _quote(CHAT1) + "/messages?before=" + urllib.parse.quote(TS1)
     status, body = _http(base, "GET", path)
@@ -2925,6 +2953,7 @@ def main():
         test_chat_list_filter_facts(base, wg)
         test_contact_chats(base, wg)
         test_chat_messages_contract(base, wg)
+        test_chat_messages_carry_lang(base, wg)
         test_messages_before_paging(base, wg)
         test_read_watermark(base, wg)
         test_draft_guard(base, wg)

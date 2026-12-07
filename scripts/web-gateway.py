@@ -533,6 +533,7 @@ import urllib.error
 import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -3886,6 +3887,18 @@ def _detect_lang(text: str) -> str | None:
     except Exception:
         return None
     return code or None
+
+
+@lru_cache(maxsize=4096)
+def _chat_text_lang(text: str) -> str | None:
+    """_detect_lang for a chat message's text, remembered by the text.
+
+    A thread message is tagged once, when it is stored; a chat message is
+    shaped anew on every GET /chats/<id>/messages — up to CHAT_PAGE_MESSAGES
+    of them per poll — so the detection is cached rather than repeated. The
+    answer depends on the text alone (the detector is seeded), so a cached
+    one is never stale."""
+    return _detect_lang(text)
 
 
 def _conv_add_message(cid: str, role: str, text: str, *,
@@ -9360,6 +9373,12 @@ def _shape_chat_message(chat_id: str, channel: str, *, direction: str,
         "text": text or "",
         "ts": ts,
     }
+    # The language the dashboard reads the message aloud in, as a thread
+    # message carries it (_conv_add_message): without it the phone falls
+    # back to its default voice, whatever language the message is in.
+    lang = _chat_text_lang(text) if text else None
+    if lang:
+        msg["lang"] = lang
     if direction == "out":
         msg["author"] = author if author in chat_state_mod.AUTHORS else "agent"
         if agent:
