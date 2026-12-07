@@ -194,21 +194,25 @@ fn status(ctx: &Ctx) -> ApiResult {
         None
     };
     let env = inst.env().unwrap_or_default();
-    let containers: Vec<Value> = if compose.is_some() && inst.checked_out() {
-        inst.containers()
-            .iter()
-            .map(|c| {
-                json!({
-                    "service": c.get("Service").cloned().unwrap_or(Value::Null),
-                    "state": c.get("State").cloned().unwrap_or(Value::Null),
-                    "status": c.get("Status").cloned().unwrap_or(Value::Null),
-                    "health": c.get("Health").cloned().unwrap_or(Value::Null),
-                })
+    let raw = if compose.is_some() && inst.checked_out() { inst.containers() } else { vec![] };
+    // Which services the configuration runs, and which of them are one-off
+    // jobs (restart "no", Compose's default): only asked once something runs.
+    let services = if raw.is_empty() { vec![] } else { service_kinds(inst) };
+    let containers: Vec<Value> = raw
+        .iter()
+        .map(|c| {
+            let service = c.get("Service").and_then(Value::as_str).unwrap_or("");
+            json!({
+                "service": service,
+                "state": c.get("State").cloned().unwrap_or(Value::Null),
+                "status": c.get("Status").cloned().unwrap_or(Value::Null),
+                "health": c.get("Health").cloned().unwrap_or(Value::Null),
+                "exit_code": c.get("ExitCode").cloned().unwrap_or(Value::Null),
+                "job": services.iter().any(|(n, job)| n == service && *job),
             })
-            .collect()
-    } else {
-        vec![]
-    };
+        })
+        .collect();
+    let stack = stack_summary(&services, &containers);
     Ok(json!({
         "version": crate::VERSION,
         "commit": crate::COMMIT,
@@ -229,10 +233,75 @@ fn status(ctx: &Ctx) -> ApiResult {
         },
         "domain": env.get("RETINUE_DOMAIN").unwrap_or_default(),
         "profiles": inst.profiles(&env),
+        "stack": stack,
         "claude": claude_state(inst, &containers),
         "containers": containers,
         "job": ctx.jobs.running(),
     }))
+}
+
+/// The services the resolved configuration runs, each with whether it is a
+/// one-off job (restart policy "no" or none, Compose's default). Empty when
+/// the configuration cannot be read.
+fn service_kinds(inst: &Instance) -> Vec<(String, bool)> {
+    let Ok(cfg) = inst.config() else { return vec![] };
+    let Some(services) = cfg.get("services").and_then(Value::as_object) else { return vec![] };
+    services
+        .iter()
+        .map(|(name, svc)| {
+            let restart = svc.get("restart").and_then(Value::as_str).unwrap_or("no");
+            (name.clone(), restart == "no")
+        })
+        .collect()
+}
+
+/// One verdict on the whole stack, so the overview need not leave a reader
+/// to work out what "17 of 19" means:
+///   stopped  — no container runs;
+///   problem  — a service stopped, restarts or is unhealthy, or a job failed
+///              (`problems` names them);
+///   starting — a service has no container yet, is created or still starting
+///              its health check, or a job still runs;
+///   running  — every service runs (healthy where it has a check) and every
+///              job has finished with exit code 0.
+fn stack_summary(services: &[(String, bool)], containers: &[Value]) -> Value {
+    if !containers.iter().any(|c| c["state"] == "running") {
+        return json!({"state": "stopped", "problems": [], "waiting": []});
+    }
+    let mut problems = Vec::new();
+    let mut waiting = Vec::new();
+    for c in containers {
+        let name = c["service"].as_str().unwrap_or("").to_string();
+        let state = c["state"].as_str().unwrap_or("");
+        let health = c["health"].as_str().unwrap_or("");
+        if c["job"] == true {
+            match state {
+                "exited" if c["exit_code"].as_i64() == Some(0) => {}
+                "exited" | "dead" => problems.push(name),
+                _ => waiting.push(name),
+            }
+        } else {
+            match (state, health) {
+                ("running", "unhealthy") | ("restarting", _) | ("exited", _) | ("dead", _) => problems.push(name),
+                ("running", "starting") | ("created", _) => waiting.push(name),
+                ("running", _) => {}
+                _ => waiting.push(name),
+            }
+        }
+    }
+    for (name, _) in services {
+        if !containers.iter().any(|c| c["service"] == name.as_str()) {
+            waiting.push(name.clone());
+        }
+    }
+    let state = if !problems.is_empty() {
+        "problem"
+    } else if !waiting.is_empty() {
+        "starting"
+    } else {
+        "running"
+    };
+    json!({"state": state, "problems": problems, "waiting": waiting})
 }
 
 /// Asks the running `retinue` container for its Claude sign-in, through the
@@ -928,6 +997,27 @@ fn remove_gateway(ctx: &Ctx, body: &Value) -> ApiResult {
 
 #[cfg(test)]
 mod tests {
+    fn ctr(service: &str, state: &str, health: &str, exit: i64, job: bool) -> Value {
+        json!({"service": service, "state": state, "health": health, "exit_code": exit, "job": job})
+    }
+
+    #[test]
+    fn stack_verdict() {
+        let svc = vec![("retinue".to_string(), false), ("forgejo-init".to_string(), true)];
+        let ok = [ctr("retinue", "running", "", 0, false), ctr("forgejo-init", "exited", "", 0, true)];
+        assert_eq!(stack_summary(&svc, &ok)["state"], "running");
+        let failed = [ctr("retinue", "running", "", 0, false), ctr("forgejo-init", "exited", "", 1, true)];
+        assert_eq!(stack_summary(&svc, &failed)["problems"], json!(["forgejo-init"]));
+        let starting = [ctr("retinue", "running", "starting", 0, false)];
+        let v = stack_summary(&svc, &starting);
+        assert_eq!(v["state"], "starting");
+        assert_eq!(v["waiting"], json!(["retinue", "forgejo-init"]));
+        let sick = [ctr("retinue", "running", "unhealthy", 0, false), ctr("forgejo-init", "exited", "", 0, true)];
+        assert_eq!(stack_summary(&svc, &sick)["state"], "problem");
+        let down = [ctr("retinue", "exited", "", 137, false)];
+        assert_eq!(stack_summary(&svc, &down)["state"], "stopped");
+    }
+
     use super::*;
 
     #[test]

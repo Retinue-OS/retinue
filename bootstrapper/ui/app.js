@@ -198,6 +198,29 @@ function dashboardLink(domain, path, text) {
   return domain ? el("a", { href: `https://${domain}${path}`, target: "_blank", rel: "noopener", text: text || `https://${domain}${path}` }) : null;
 }
 
+// A container's state chip. A one-off job that finished with exit code 0 is
+// "done", not a stopped service.
+function containerChip(c) {
+  if (c.job && c.state === "exited") {
+    return c.exit_code === 0
+      ? el("span", { class: "chip ok", text: "done" })
+      : el("span", { class: "chip bad", text: `failed (exit ${c.exit_code})` });
+  }
+  const cls = c.state === "running" ? (c.health === "unhealthy" ? "bad" : "ok") : "warn";
+  return el("span", { class: "chip " + cls, text: c.health ? `${c.state}, ${c.health}` : c.state });
+}
+
+// The Start step's line, from status.stack (see stack_summary in server.rs).
+function stackText(st) {
+  const names = (l) => l.join(", ");
+  switch (st && st.state) {
+    case "running": return "Retinue is running.";
+    case "starting": return `Starting… waiting for ${names(st.waiting)}.`;
+    case "problem": return `Not running properly: ${names(st.problems)}. They are listed under Containers below.`;
+    default: return "Builds the images and starts the stack (the first time takes a while).";
+  }
+}
+
 // The Claude step, from what the running `retinue` container reports
 // (status.claude: null while it does not run).
 function claudeDone(c) {
@@ -236,9 +259,9 @@ const VIEWS = {
         el("strong", { text: "Essentials" }),
         el("p", { class: "muted", text: s.domain ? `Domain ${s.domain}; profiles ${s.profiles.join(", ") || "none"}` : "Domain, what to run, the dashboard's sign-in." })),
         el("button", { onclick: () => setView("essentials") }, "Open")),
-      el("li", {}, mark(running > 0), el("div", { class: "what" },
+      el("li", {}, mark(s.stack && s.stack.state === "running"), el("div", { class: "what" },
         el("strong", { text: "Start" }),
-        el("p", { class: "muted", text: running ? `${running} of ${s.containers.length} containers running.` : "Builds the images and starts the stack (the first time takes a while)." })),
+        el("p", { class: "muted", text: stackText(s.stack) })),
         el("div", { class: "row" },
           el("button", { class: "primary", disabled: !installed, onclick: (e) => act(e.target, "stack", { action: "start" }) }, "Start / apply changes"),
           running ? el("button", { onclick: (e) => act(e.target, "stack", { action: "restart" }) }, "Restart") : null,
@@ -279,7 +302,7 @@ const VIEWS = {
           el("table", {}, el("tr", {}, el("th", { text: "Service" }), el("th", { text: "State" }), el("th", { text: "Status" })),
             s.containers.map((c) => el("tr", {},
               el("td", { text: c.service }),
-              el("td", {}, el("span", { class: "chip " + (c.state === "running" ? (c.health === "unhealthy" ? "bad" : "ok") : "warn"), text: c.health ? `${c.state}, ${c.health}` : c.state })),
+              el("td", {}, containerChip(c)),
               el("td", { class: "muted", text: c.status })))))
       : null;
 
