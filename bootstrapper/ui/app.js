@@ -210,15 +210,20 @@ function containerChip(c) {
   return el("span", { class: "chip " + cls, text: c.health ? `${c.state}, ${c.health}` : c.state });
 }
 
-// The Start step's line, from status.stack (see stack_summary in server.rs).
+// The Start step's line, from status.stack (see stack_summary in server.rs):
+// the verdict on Retinue's core, then any other service that needs a look.
 function stackText(st) {
   const names = (l) => l.join(", ");
+  let line;
   switch (st && st.state) {
-    case "running": return "Retinue is running.";
-    case "starting": return `Starting… waiting for ${names(st.waiting)}.`;
-    case "problem": return `Not running properly: ${names(st.problems)}. They are listed under Containers below.`;
+    case "running": line = "Retinue is running."; break;
+    case "starting": line = `Starting… waiting for ${names(st.waiting.filter((n) => st.core.includes(n)))}.`; break;
+    case "problem": line = `Retinue is not running properly: ${names(st.attention.filter((n) => st.core.includes(n)))}.`; break;
     default: return "Builds the images and starts the stack (the first time takes a while).";
   }
+  const side = st.attention.filter((n) => !st.core.includes(n));
+  if (side.length) line += ` Needs a look: ${names(side)}.`;
+  return line;
 }
 
 // The Claude step, from what the running `retinue` container reports
@@ -261,7 +266,13 @@ const VIEWS = {
         el("button", { onclick: () => setView("essentials") }, "Open")),
       el("li", {}, mark(s.stack && s.stack.state === "running"), el("div", { class: "what" },
         el("strong", { text: "Start" }),
-        el("p", { class: "muted", text: stackText(s.stack) })),
+        el("p", { class: "muted", text: stackText(s.stack) }),
+        s.containers.length ? el("details", {}, el("summary", { text: `Containers (${s.containers.length})` }),
+          el("table", {}, el("tr", {}, el("th", { text: "Service" }), el("th", { text: "State" }), el("th", { text: "Status" })),
+            s.containers.map((c) => el("tr", {},
+              el("td", { text: c.service }),
+              el("td", {}, containerChip(c)),
+              el("td", { class: "muted", text: c.status }))))) : null),
         el("div", { class: "row" },
           el("button", { class: "primary", disabled: !installed, onclick: (e) => act(e.target, "stack", { action: "start" }) }, "Start / apply changes"),
           running ? el("button", { onclick: (e) => act(e.target, "stack", { action: "restart" }) }, "Restart") : null,
@@ -297,21 +308,11 @@ const VIEWS = {
           }
         } }, "Update the bootstrapper")));
 
-    const containers = s.containers.length
-      ? el("div", { class: "card" }, el("h3", { text: "Containers" }),
-          el("table", {}, el("tr", {}, el("th", { text: "Service" }), el("th", { text: "State" }), el("th", { text: "Status" })),
-            s.containers.map((c) => el("tr", {},
-              el("td", { text: c.service }),
-              el("td", {}, containerChip(c)),
-              el("td", { class: "muted", text: c.status })))))
-      : null;
-
     if (s.job) followJob(s.job.id);
     return el("div", {},
       warnings.map((w) => el("div", { class: "card warning" }, el("p", { text: w }))),
       el("div", { class: "card" }, steps),
-      updates,
-      containers);
+      updates);
   },
 
   async essentials() {

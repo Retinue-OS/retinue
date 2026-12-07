@@ -256,52 +256,60 @@ fn service_kinds(inst: &Instance) -> Vec<(String, bool)> {
 }
 
 /// One verdict on the whole stack, so the overview need not leave a reader
-/// to work out what "17 of 19" means:
+/// to work out what "17 of 19" means. Retinue counts as running when its
+/// core runs: the `retinue` container, and `traefik` where the configuration
+/// has it (the way in from outside). Everything else is detail:
 ///   stopped  — no container runs;
-///   problem  — a service stopped, restarts or is unhealthy, or a job failed
-///              (`problems` names them);
-///   starting — a service has no container yet, is created or still starting
-///              its health check, or a job still runs;
-///   running  — every service runs (healthy where it has a check) and every
-///              job has finished with exit code 0.
+///   problem  — a core service stopped, restarts or is unhealthy;
+///   starting — a core service has no container yet, is created or is still
+///              starting its health check;
+///   running  — the core runs (healthy where it has a check).
+/// `attention` names other services that stopped, restart or are unhealthy,
+/// and jobs (restart policy "no") that failed; `waiting` the others that are
+/// not up yet. Both are shown beside any state.
 fn stack_summary(services: &[(String, bool)], containers: &[Value]) -> Value {
-    if !containers.iter().any(|c| c["state"] == "running") {
-        return json!({"state": "stopped", "problems": [], "waiting": []});
+    let mut core = vec!["retinue"];
+    if services.iter().any(|(n, _)| n == "traefik") {
+        core.push("traefik");
     }
-    let mut problems = Vec::new();
-    let mut waiting = Vec::new();
+    if !containers.iter().any(|c| c["state"] == "running") {
+        return json!({"state": "stopped", "core": core, "attention": [], "waiting": []});
+    }
+    let (mut problems, mut waiting) = (Vec::new(), Vec::new());
     for c in containers {
         let name = c["service"].as_str().unwrap_or("").to_string();
         let state = c["state"].as_str().unwrap_or("");
         let health = c["health"].as_str().unwrap_or("");
-        if c["job"] == true {
+        let bad = if c["job"] == true {
             match state {
-                "exited" if c["exit_code"].as_i64() == Some(0) => {}
-                "exited" | "dead" => problems.push(name),
-                _ => waiting.push(name),
+                "exited" if c["exit_code"].as_i64() == Some(0) => continue,
+                "exited" | "dead" => true,
+                _ => false,
             }
         } else {
             match (state, health) {
-                ("running", "unhealthy") | ("restarting", _) | ("exited", _) | ("dead", _) => problems.push(name),
-                ("running", "starting") | ("created", _) => waiting.push(name),
-                ("running", _) => {}
-                _ => waiting.push(name),
+                ("running", "unhealthy") | ("restarting", _) | ("exited", _) | ("dead", _) => true,
+                ("running", "starting") | ("created", _) => false,
+                ("running", _) => continue,
+                _ => false,
             }
-        }
+        };
+        if bad { problems.push(name) } else { waiting.push(name) }
     }
     for (name, _) in services {
         if !containers.iter().any(|c| c["service"] == name.as_str()) {
             waiting.push(name.clone());
         }
     }
-    let state = if !problems.is_empty() {
+    let is_core = |n: &String| core.contains(&n.as_str());
+    let state = if problems.iter().any(is_core) {
         "problem"
-    } else if !waiting.is_empty() {
+    } else if waiting.iter().any(is_core) || !core.iter().all(|k| containers.iter().any(|c| c["service"] == *k)) {
         "starting"
     } else {
         "running"
     };
-    json!({"state": state, "problems": problems, "waiting": waiting})
+    json!({"state": state, "core": core, "attention": problems, "waiting": waiting})
 }
 
 /// Asks the running `retinue` container for its Claude sign-in, through the
@@ -1003,19 +1011,29 @@ mod tests {
 
     #[test]
     fn stack_verdict() {
-        let svc = vec![("retinue".to_string(), false), ("forgejo-init".to_string(), true)];
-        let ok = [ctr("retinue", "running", "", 0, false), ctr("forgejo-init", "exited", "", 0, true)];
-        assert_eq!(stack_summary(&svc, &ok)["state"], "running");
-        let failed = [ctr("retinue", "running", "", 0, false), ctr("forgejo-init", "exited", "", 1, true)];
-        assert_eq!(stack_summary(&svc, &failed)["problems"], json!(["forgejo-init"]));
-        let starting = [ctr("retinue", "running", "starting", 0, false)];
+        let svc = vec![
+            ("retinue".to_string(), false),
+            ("traefik".to_string(), false),
+            ("stt".to_string(), false),
+            ("forgejo-init".to_string(), true),
+        ];
+        let up = |h: &str| ctr("traefik", "running", h, 0, false);
+        let all = [ctr("retinue", "running", "", 0, false), up("healthy"), ctr("stt", "running", "", 0, false), ctr("forgejo-init", "exited", "", 0, true)];
+        let v = stack_summary(&svc, &all);
+        assert_eq!((v["state"].clone(), v["attention"].clone(), v["waiting"].clone()), (json!("running"), json!([]), json!([])));
+        // A failed job or a sick side service does not stop "running".
+        let side = [ctr("retinue", "running", "", 0, false), up("healthy"), ctr("stt", "restarting", "", 1, false), ctr("forgejo-init", "exited", "", 1, true)];
+        let v = stack_summary(&svc, &side);
+        assert_eq!((v["state"].clone(), v["attention"].clone()), (json!("running"), json!(["stt", "forgejo-init"])));
+        // The core decides.
+        let starting = [ctr("retinue", "running", "", 0, false), up("starting")];
         let v = stack_summary(&svc, &starting);
-        assert_eq!(v["state"], "starting");
-        assert_eq!(v["waiting"], json!(["retinue", "forgejo-init"]));
-        let sick = [ctr("retinue", "running", "unhealthy", 0, false), ctr("forgejo-init", "exited", "", 0, true)];
+        assert_eq!((v["state"].clone(), v["waiting"].clone()), (json!("starting"), json!(["traefik", "stt", "forgejo-init"])));
+        let sick = [ctr("retinue", "running", "", 0, false), up("unhealthy")];
         assert_eq!(stack_summary(&svc, &sick)["state"], "problem");
-        let down = [ctr("retinue", "exited", "", 137, false)];
-        assert_eq!(stack_summary(&svc, &down)["state"], "stopped");
+        let no_edge = vec![("retinue".to_string(), false)];
+        assert_eq!(stack_summary(&no_edge, &[ctr("retinue", "running", "", 0, false)])["state"], "running");
+        assert_eq!(stack_summary(&svc, &[ctr("retinue", "exited", "", 137, false)])["state"], "stopped");
     }
 
     use super::*;
