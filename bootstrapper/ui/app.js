@@ -424,14 +424,19 @@ function devicesCard(d) {
     if (!n) return toast("Name the device.", true);
     const r = await act(btn, "devices", { op: "issue", name: n });
     if (!r) return;
-    downloadP12(n, r.p12);
-    // The passphrase and the file exist only in this page from now on.
+    // The passphrase first, the file on a click: a save dialog opened at
+    // once would cover the passphrase, which is shown only here.
+    const pass = el("code", { class: "secret", text: r.passphrase });
     box.replaceChildren(el("div", { class: "card warning" },
-      el("p", {}, el("strong", { text: `Certificate for ${n}` }), ` downloaded as retinue-${n}.p12.`),
-      el("p", {}, "Import passphrase, shown only now: ", el("code", { text: r.passphrase })),
+      el("p", {}, el("strong", { text: `Certificate for ${n} issued.` }), " Note the import passphrase now: it is shown only here, and nowhere stored."),
+      el("p", {}, "Passphrase: ", pass, " ",
+        el("button", { class: "link", type: "button", onclick: async (ev) => {
+          try { await navigator.clipboard.writeText(r.passphrase); ev.target.textContent = "copied"; } catch (_) { toast("Copying is not allowed here: select it by hand.", true); }
+        } }, "copy")),
       el("div", { class: "row" },
-        el("button", { type: "button", onclick: () => downloadP12(n, r.p12) }, "Download again"),
+        el("button", { class: "primary", type: "button", onclick: () => downloadP12(n, r.p12) }, `Download retinue-${n}.p12`),
         el("button", { type: "button", onclick: () => render() }, "Done"))));
+    box.scrollIntoView({ block: "center" });
   };
   const rows = d.devices.map((v) => el("tr", {},
     el("td", { text: v.name }),
