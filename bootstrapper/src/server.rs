@@ -138,6 +138,8 @@ pub fn handle(ctx: &Ctx, req: &mut Request) -> (Resp, After) {
     let mut after = After::Continue;
     let result: ApiResult = match (method, api) {
         (Method::Get, "status") => status(ctx),
+        (Method::Get, "devices") => Ok(crate::certs::Certs::new(&ctx.inst.dir).summary()),
+        (Method::Post, "devices") => devices(ctx, &body),
         (Method::Post, "install") => install(ctx),
         (Method::Post, "stack") => stack(ctx, &body),
         (Method::Post, "update/check") => update_check(ctx),
@@ -535,6 +537,44 @@ fn essentials(ctx: &Ctx) -> ApiResult {
 
 fn field<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
     body.get(key).and_then(Value::as_str).map(str::trim)
+}
+
+/// The Devices card: issue a client certificate, or revoke one.
+fn devices(ctx: &Ctx, body: &Value) -> ApiResult {
+    need_checkout(ctx)?;
+    let certs = crate::certs::Certs::new(&ctx.inst.dir);
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    if !simple_name(name) {
+        return Err("a device name is letters, digits, '.', '_' and '-'".into());
+    }
+    match body.get("op").and_then(Value::as_str) {
+        Some("issue") => {
+            let mut v = certs.issue(name)?;
+            if v["ca_published"] == true {
+                // Traefik loads the CA when it starts (deploy/traefik/edge/render.sh).
+                let traefik_runs = ctx.inst.containers().iter().any(|c| c["Service"] == "traefik" && c["State"] == "running");
+                let note = if !traefik_runs {
+                    "Client certificates are switched on with the next Start.".to_string()
+                } else {
+                    let c = ctx.inst.compose_cmd();
+                    match start_job(ctx, "Enable client certificates", &format!("{c} restart traefik")) {
+                        Ok(job) => {
+                            v["job"] = job["job"].clone();
+                            "Restarting Traefik, which switches client certificates on.".to_string()
+                        }
+                        Err(ApiError(_, e)) => format!("Restart traefik to switch client certificates on ({e})."),
+                    }
+                };
+                v["note"] = json!(note);
+            }
+            Ok(v)
+        }
+        Some("revoke") => {
+            certs.revoke(name)?;
+            Ok(json!({"note": format!("Revoked {name}: the dashboard refuses its certificate from now on.")}))
+        }
+        _ => Err("unknown op".into()),
+    }
 }
 
 fn simple_name(s: &str) -> bool {

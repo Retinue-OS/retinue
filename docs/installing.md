@@ -207,6 +207,23 @@ password logins off.
 Keep the key safe: from now on it is the only way in, apart from the
 provider's web console.
 
+### A certificate instead of the dashboard password
+
+The dashboard password, like the server's, can be guessed or phished. A
+client certificate cannot: the device proves itself, and the browser asks for
+nothing.
+
+1. In the bootstrapper, **Essentials → Devices**: name the device (`phone`,
+   `laptop`) and click *Issue certificate*. The file `retinue-phone.p12`
+   downloads, and the page shows its passphrase **once**: note it.
+2. Install the file on that device; *Installing the certificate* on the page
+   says how for Android, iPhone, Firefox, Windows, macOS and the Ara app.
+3. Open the dashboard: the browser offers the certificate; choose it.
+
+One certificate per device. A lost or sold device: *revoke* next to its name,
+and the dashboard refuses that certificate from the next request on. The
+password keeps working beside the certificates.
+
 ### Automatic security updates
 
 Let the server install security updates for its own packages by itself. Log

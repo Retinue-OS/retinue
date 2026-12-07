@@ -250,6 +250,68 @@ function claudeText(s) {
   return [`Could not ask Retinue${c.reason ? " (" + c.reason + ")" : ""}. Check `, page];
 }
 
+// ---- Devices: client certificates for the dashboard's sign-in -------------
+
+const INSTALL_HINTS = [
+  ["Android", "Open the file, or search Settings for \"Install a certificate\" and choose the user certificate kind (\"VPN and app user certificate\"). Chrome then offers it when the dashboard asks."],
+  ["iPhone and iPad", "Send the file to the device (AirDrop, Files) and open it, then Settings → Profile Downloaded → Install. Safari then offers it."],
+  ["Firefox (any system)", "Settings → Privacy & Security → Certificates → View Certificates → Your Certificates → Import."],
+  ["Windows (Chrome, Edge)", "Double-click the file and follow the import wizard."],
+  ["macOS (Safari, Chrome)", "Double-click the file: Keychain Access imports it into the login keychain."],
+  ["Ara app", "In the app's settings, edit the server's entry and choose the file as its client certificate."],
+];
+
+function downloadP12(name, b64) {
+  const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const url = URL.createObjectURL(new Blob([bytes], { type: "application/x-pkcs12" }));
+  const a = el("a", { href: url, download: `retinue-${name}.p12` });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+function devicesCard(d) {
+  const box = el("div", {});
+  const name = el("input", { type: "text", placeholder: "for example phone or laptop" });
+  const fmt = (t) => new Date(t * 1000).toLocaleDateString();
+  const issue = async (btn) => {
+    const n = name.value.trim();
+    if (!n) return toast("Name the device.", true);
+    const r = await act(btn, "devices", { op: "issue", name: n });
+    if (!r) return;
+    downloadP12(n, r.p12);
+    // The passphrase and the file exist only in this page from now on.
+    box.replaceChildren(el("div", { class: "card warning" },
+      el("p", {}, el("strong", { text: `Certificate for ${n}` }), ` downloaded as retinue-${n}.p12.`),
+      el("p", {}, "Import passphrase, shown only now: ", el("code", { text: r.passphrase })),
+      el("div", { class: "row" },
+        el("button", { type: "button", onclick: () => downloadP12(n, r.p12) }, "Download again"),
+        el("button", { type: "button", onclick: () => render() }, "Done"))));
+  };
+  const rows = d.devices.map((v) => el("tr", {},
+    el("td", { text: v.name }),
+    el("td", { class: "muted", text: fmt(v.issued) }),
+    el("td", { class: "muted", text: v.expires }),
+    el("td", {}, v.revoked
+      ? el("span", { class: "chip bad", text: `revoked ${fmt(v.revoked)}` })
+      : el("button", { class: "link", type: "button", onclick: (ev) => {
+          if (confirm(`Revoke the certificate of ${v.name}? That device then needs the password again.`)) {
+            act(ev.target, "devices", { op: "revoke", name: v.name }, () => render());
+          }
+        } }, "revoke"))));
+  return el("div", { class: "card" },
+    el("h3", { text: "Devices" }),
+    el("p", { class: "muted", text: "A client certificate signs a device in without the password: nothing to guess, nothing to phish. Issue one per device. The file comes to you through this SSH tunnel and never crosses the internet; the password keeps working beside it." }),
+    d.openssl ? null : el("p", { class: "warning", text: "Issuing needs openssl on the server: apt-get install openssl." }),
+    rows.length ? el("table", {}, el("tr", {}, el("th", { text: "Device" }), el("th", { text: "Issued" }), el("th", { text: "Expires" }), el("th", {})), rows) : null,
+    el("label", { text: "New device" }), name,
+    el("div", { class: "row" }, el("button", { class: "primary", type: "button", disabled: !d.openssl, onclick: (ev) => issue(ev.target) }, "Issue certificate")),
+    box,
+    el("details", {}, el("summary", { text: "Installing the certificate" }),
+      el("dl", {}, INSTALL_HINTS.map(([k, v]) => [el("dt", { text: k }), el("dd", { text: v })]))));
+}
+
 const VIEWS = {
   async overview() {
     const s = await api("status");
@@ -371,12 +433,13 @@ const VIEWS = {
               el("button", { class: "link", type: "button", onclick: (ev) => {
                 if (confirm(`Remove the sign-in ${u}?`)) act(ev.target, "essentials", { remove_user: u }, () => render());
               } }, "remove"))))
-          : el("p", { class: "muted", text: "No password sign-in yet. Add one, or set up client certificates later." }),
+          : el("p", { class: "muted", text: "No password sign-in yet. Add one here; client certificates for your devices follow under Devices below." }),
         el("label", { text: "Name" }), user,
         el("label", { text: "Password (at least 10 characters)" }), pw1,
         el("label", { text: "Password again" }), pw2,
         el("p", { class: "muted", text: "Adding a name that exists changes its password." })),
-      el("div", { class: "row" }, el("button", { class: "primary", onclick: (ev) => save(ev.target) }, "Save")));
+      el("div", { class: "row" }, el("button", { class: "primary", onclick: (ev) => save(ev.target) }, "Save")),
+      devicesCard(await api("devices")));
   },
 
   async gateways() {

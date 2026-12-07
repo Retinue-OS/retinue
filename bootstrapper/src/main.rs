@@ -8,6 +8,7 @@
 //! updating).
 
 mod apr1;
+mod certs;
 mod chambers;
 mod envfile;
 mod instance;

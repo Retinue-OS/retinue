@@ -350,6 +350,7 @@ pkgs() {{
 echo "== Packages"
 need git || pkgs git
 need curl || pkgs curl
+need openssl || pkgs openssl
 echo "== Docker"
 if need docker && docker compose version >/dev/null 2>&1; then
   echo "Docker and Compose are already installed."

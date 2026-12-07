@@ -188,7 +188,19 @@ back to the password prompt.
 
 ## Issuing client certificates
 
-Use `scripts/gen-client-cert.sh` (run it on a trusted machine that holds the CA
+**With the bootstrapper** (the shipped Traefik): Essentials → *Devices*. It
+creates the client CA on first use, keeps its key root-only under
+`/var/lib/retinue-bootstrapper/<instance>/client-ca/` (outside the checkout,
+which the `retinue` container mounts read-write), publishes `ca.crt` as
+`dynamic/retinue-client-ca.crt`, restarts Traefik once so the edge entrypoint
+switches `retinue-mtls` on, and hands each device its `.p12` with a one-time
+passphrase through the SSH tunnel. Its *revoke* writes the certificate's
+SHA-256 fingerprint to `dynamic/revoked-client-certs.txt`; the gateway's
+`/auth` re-reads that file when it changes and answers a revoked certificate
+with 403 (Traefik itself checks no revocation lists).
+`GATEWAY_CLIENT_CERT_REVOKED_FILE` points the gateway at another file.
+
+**By hand:** use `scripts/gen-client-cert.sh` (run it on a trusted machine that holds the CA
 key, **not** in the agent container). It creates the CA on first run and issues a
 browser-installable `.p12` for each device:
 
