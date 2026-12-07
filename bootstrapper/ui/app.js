@@ -341,7 +341,8 @@ const VIEWS = {
       const profiles = boxes.map((b) => b.querySelector("input")).filter((c) => c.checked).map((c) => c.value).concat(extra);
       const body = { domain: domain.value, acme_email: email.value, profiles, forgejo_owner: owner.value };
       if (pw1.value) Object.assign(body, { user: user.value.trim(), password: pw1.value });
-      await act(btn, "essentials", body, () => render());
+      // Saved: back to the overview, where Start / apply changes is next.
+      await act(btn, "essentials", body, () => setView("overview"));
     };
 
     return el("div", {},
@@ -355,7 +356,8 @@ const VIEWS = {
       el("div", { class: "card" },
         el("h3", { text: "What runs" }), boxes,
         extra.length ? el("p", { class: "muted", text: `Also on: ${extra.join(", ")}` }) : null,
-        el("label", { text: "Forgejo's owner (your user name there)" }), owner),
+        el("label", { text: "Forgejo's owner (your user name there)" }), owner,
+        el("p", { class: "muted", text: "Optional; empty means \"owner\". You never sign in to Forgejo with it: the dashboard sign-in opens Forgejo as this user. It appears in your chambers' addresses (git.<domain>/<owner>/…). Choose it before the first start: changing it later adds a second user." })),
       el("div", { class: "card" },
         el("h3", { text: "Dashboard sign-in" }),
         e.users.length

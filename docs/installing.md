@@ -22,8 +22,8 @@ Order a virtual server (VPS) with at least:
   servers do. A 20-second dictation then takes about 10 seconds.
 - **50 GB of disk** or more.
 - **A public IPv4 address.** Some cheap plans come with IPv6 only; avoid them.
-- **Debian 12 or Ubuntu 24.04 LTS**, plain, without a control panel or
-  pre-installed apps.
+- **Debian 13 or 12, or Ubuntu 24.04 LTS**, plain, without a control panel
+  or pre-installed apps (Docker included: the bootstrapper installs it).
 
 When the order form asks how you will log in, choose a **root password**
 (or let the provider generate one) and keep it in your password manager. If
@@ -108,18 +108,25 @@ Ctrl-Shift-V) and press Enter. What follows:
    - *What runs:* keep Traefik and Forgejo ticked. Traefik gets the
      certificates and checks every sign-in; Forgejo keeps your chambers'
      history.
+   - *Forgejo's owner:* your user name in Forgejo, for example your first
+     name; empty means `owner`. You never sign in with it: the dashboard
+     sign-in opens Forgejo as this user. Choose it now: changing it later
+     creates a second user, and your chambers stay with the first.
    - *Dashboard sign-in:* a name and a password for your dashboard. Use a
      **different password** from the server's.
    - Save. The bootstrapper generates every token and key the stack needs;
-     you never edit `.env` by hand.
+     you never edit `.env` by hand. It then takes you back to the overview.
 3. **Overview → Start / apply changes.** The first start builds everything
-   and can take a quarter of an hour or more.
+   and can take a quarter of an hour or more. The step shows *Retinue is
+   running* once it is up; *Containers* below it lists every part, and the
+   one-off setup jobs there show as *done*.
 4. **The dashboard.** Open `https://` followed by your domain (for example
    `https://203-0-113-7.nip.io`) and sign in with the dashboard name and
    password. The first visit may take a minute while the certificate is
    issued.
-5. **Claude.** Overview → *Claude sign-in* opens the dashboard's
-   `/claude-auth` page: sign in with your Claude account there.
+5. **Claude.** Overview → *Claude sign-in* links to the dashboard's
+   `/claude-auth` page: sign in with your Claude account there. Back in the
+   bootstrapper, reload the page: the step then shows *Signed in until …*.
 6. **Gateways and chambers**, whenever you like:
    - Signal, WhatsApp, Telegram, e-mail and calendar on the Gateways page.
      Linking an account (Signal and WhatsApp by QR code, Telegram by login
