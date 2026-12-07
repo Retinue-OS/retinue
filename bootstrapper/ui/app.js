@@ -212,7 +212,12 @@ function containerChip(c) {
 
 // The Start step's line, from status.stack (see stack_summary in server.rs):
 // the verdict on Retinue's core, then any other service that needs a look.
-function stackText(st) {
+// While a job of the Start step runs, the step says so instead of the state
+// it is about to change (the titles are server.rs's `stack` jobs).
+const STACK_JOBS = { "Start Retinue": "Starting… (the log is below)", "Restart Retinue": "Restarting… (the log is below)", "Stop Retinue": "Stopping… (the log is below)" };
+
+function stackText(st, job) {
+  if (job && STACK_JOBS[job.title]) return STACK_JOBS[job.title];
   const names = (l) => l.join(", ");
   let line;
   switch (st && st.state) {
@@ -252,6 +257,7 @@ const VIEWS = {
     $("#instance").textContent = `${s.dir} · bootstrapper ${s.version}${s.commit ? " (" + s.commit + ")" : ""}`;
     const installed = s.docker && s.compose && s.git && s.checkout;
     const running = s.containers.filter((c) => c.state === "running").length;
+    const busy = !!(s.job && STACK_JOBS[s.job.title]);
     const domainReady = s.domain || !s.profiles.includes("edge");
     const mark = (ok) => el("span", { class: "mark", text: ok ? "✓" : "○" });
 
@@ -264,9 +270,9 @@ const VIEWS = {
         el("strong", { text: "Essentials" }),
         el("p", { class: "muted", text: s.domain ? `Domain ${s.domain}; profiles ${s.profiles.join(", ") || "none"}` : "Domain, what to run, the dashboard's sign-in." })),
         el("button", { onclick: () => setView("essentials") }, "Open")),
-      el("li", {}, mark(s.stack && s.stack.state === "running"), el("div", { class: "what" },
+      el("li", {}, mark(!busy && s.stack && s.stack.state === "running"), el("div", { class: "what" },
         el("strong", { text: "Start" }),
-        el("p", { class: "muted", text: stackText(s.stack) }),
+        el("p", { class: "muted", text: stackText(s.stack, s.job) }),
         s.containers.length ? el("details", {}, el("summary", { text: `Containers (${s.containers.length})` }),
           el("table", {}, el("tr", {}, el("th", { text: "Service" }), el("th", { text: "State" }), el("th", { text: "Status" })),
             s.containers.map((c) => el("tr", {},
@@ -274,9 +280,9 @@ const VIEWS = {
               el("td", {}, containerChip(c)),
               el("td", { class: "muted", text: c.status }))))) : null),
         el("div", { class: "row" },
-          el("button", { class: "primary", disabled: !installed, onclick: (e) => act(e.target, "stack", { action: "start" }) }, "Start / apply changes"),
-          running ? el("button", { onclick: (e) => act(e.target, "stack", { action: "restart" }) }, "Restart") : null,
-          running ? el("button", { onclick: (e) => act(e.target, "stack", { action: "stop" }) }, "Stop") : null)),
+          el("button", { class: "primary", disabled: !installed || busy, onclick: (e) => act(e.target, "stack", { action: "start" }, () => render()) }, "Start / apply changes"),
+          running ? el("button", { disabled: busy, onclick: (e) => act(e.target, "stack", { action: "restart" }, () => render()) }, "Restart") : null,
+          running ? el("button", { disabled: busy, onclick: (e) => act(e.target, "stack", { action: "stop" }, () => render()) }, "Stop") : null)),
       el("li", {}, mark(claudeDone(s.claude)), el("div", { class: "what" },
         el("strong", { text: "Claude sign-in" }),
         el("p", { class: "muted" }, claudeText(s)))),
