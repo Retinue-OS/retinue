@@ -210,6 +210,17 @@ function containerChip(c) {
   return el("span", { class: "chip " + cls, text: c.health ? `${c.state}, ${c.health}` : c.state });
 }
 
+// Where the running instance is: the first thing to want once it runs.
+function openCard(s) {
+  if (!s.domain || !s.stack || s.stack.state === "stopped") return null;
+  const forge = s.profiles.includes("forge");
+  return el("div", { class: "card" }, el("p", {},
+    el("strong", { text: "Open: " }),
+    dashboardLink(s.domain, "/", "Dashboard"),
+    forge ? [" · ", el("a", { href: `https://git.${s.domain}/`, target: "_blank", rel: "noopener", text: "Forgejo (your chambers)" })] : null,
+    el("span", { class: "muted", text: ` — ${s.domain}` })));
+}
+
 // The Start step's line, from status.stack (see stack_summary in server.rs):
 // the verdict on Retinue's core, then any other service that needs a look.
 // While a job of the Start step runs, the step says so instead of the state
@@ -528,6 +539,7 @@ const VIEWS = {
     if (s.job) followJob(s.job.id);
     return el("div", {},
       warnings.map((w) => el("div", { class: "card warning" }, el("p", { text: w }))),
+      openCard(s),
       el("div", { class: "card" }, steps),
       updates);
   },
