@@ -165,6 +165,8 @@ pub fn handle(ctx: &Ctx, req: &mut Request) -> (Resp, After) {
         (Method::Post, "chambers") => save_chamber(ctx, &body),
         (Method::Get, "gateways") => gateways(ctx),
         (Method::Post, "gateways/remove") => remove_gateway(ctx, &body),
+        (Method::Post, "gateways/setup") => save_gateway_setup(ctx, &body),
+        (Method::Post, "gateways/caldav-check") => check_caldav(ctx),
         (Method::Get, "jobs") => Ok(json!({"jobs": ctx.jobs.list()})),
         (Method::Get, "jobs/log") => {
             let id = query_param(query, "id").unwrap_or_default();
@@ -1028,12 +1030,44 @@ fn gateways(ctx: &Ctx) -> ApiResult {
         .map(|mut g| {
             let form: Vec<String> = strings(&g["keys"]);
             g["groups"] = json!(groups_json(&groups, &env, Some(&form)));
+            // The shipped services have a setup form (src/messengers.rs).
+            // "Set up" is then what the form needs, not just any variable of
+            // the family (a fresh .env carries .env.example's sample number).
+            if let Ok(setup) = crate::messengers::get(&env, g["service"].as_str().unwrap_or("")) {
+                g["configured"] = json!(crate::messengers::is_set_up(&setup));
+                g["setup"] = setup;
+            }
             g
         })
         .collect();
     let domain = env.get("RETINUE_DOMAIN").unwrap_or_default();
     let dashboard = if domain.is_empty() { Value::Null } else { json!(format!("https://{domain}/gateways")) };
     Ok(json!({ "gateways": out, "dashboard": dashboard }))
+}
+
+/// Save a gateway's setup form; the change takes effect on the next Start.
+fn save_gateway_setup(ctx: &Ctx, body: &Value) -> ApiResult {
+    need_checkout(ctx)?;
+    let service = body.get("service").and_then(Value::as_str).unwrap_or("");
+    let mut env = ctx.inst.env()?;
+    let notes = crate::messengers::save(&mut env, service, body)?;
+    ctx.inst.save_env(&env)?;
+    Ok(json!({"saved": true, "notes": notes, "setup": crate::messengers::get(&env, service)?}))
+}
+
+/// Log in to the calendar with the saved settings from a short-lived
+/// caldav-gateway container, and list its calendars.
+fn check_caldav(ctx: &Ctx) -> ApiResult {
+    need_docker(ctx)?;
+    let built = ctx.inst.containers().iter().any(|c| c["Service"] == "caldav-gateway");
+    if !built {
+        return Err("the calendar gateway is not built yet: Start Retinue once, then check".into());
+    }
+    let out = ctx
+        .inst
+        .compose(&["run", "--rm", "--no-deps", "-T", "--entrypoint", "python3", "caldav-gateway", "-c", crate::messengers::CALDAV_CHECK_PY])
+        .map_err(|e| ApiError(502, format!("the check did not run: {e}")))?;
+    Ok(crate::messengers::parse_check(&out)?)
 }
 
 fn remove_gateway(ctx: &Ctx, body: &Value) -> ApiResult {
@@ -1064,8 +1098,21 @@ fn remove_gateway(ctx: &Ctx, body: &Value) -> ApiResult {
     for k in &cleared {
         env.unset(k);
     }
+    // SMS brings its own server under the `sms` profile, which refuses to
+    // start without the passwords just cleared: it goes with the gateway.
+    let mut profile_off = false;
+    if service == "sms-gateway" {
+        let profiles: Vec<String> = ctx.inst.profiles(&env).into_iter().filter(|p| p != "sms").collect();
+        if profiles.len() != ctx.inst.profiles(&env).len() {
+            env.set("COMPOSE_PROFILES", &profiles.join(","));
+            profile_off = true;
+        }
+    }
     let c = ctx.inst.compose_cmd();
     let mut script = format!("{c} stop {service}\n");
+    if profile_off {
+        script.push_str(&format!("{c} --profile sms stop sms-server sms-server-worker sms-db\n"));
+    }
     if !targets.is_empty() {
         let quoted: Vec<String> = targets.iter().map(|t| sh_quote(t)).collect();
         script.push_str(&format!(

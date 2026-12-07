@@ -237,7 +237,15 @@ def _outbound_policy_category() -> str:
 # How often the gateway checks that the calendar server still takes its
 # login, in seconds (0 switches the check off: /health then reports no link
 # state, which reads as up).
-CALDAV_PROBE_SECONDS = float(os.environ.get("CALDAV_PROBE_SECONDS", "900"))
+try:
+    CALDAV_PROBE_SECONDS = float(os.environ.get("CALDAV_PROBE_SECONDS", "900"))
+except ValueError:
+    print("[caldav-gateway] CALDAV_PROBE_SECONDS is not a number: using 900", flush=True)
+    CALDAV_PROBE_SECONDS = 900.0
+if not math.isfinite(CALDAV_PROBE_SECONDS) or CALDAV_PROBE_SECONDS < 0:
+    CALDAV_PROBE_SECONDS = 900.0
+elif 0 < CALDAV_PROBE_SECONDS < 60:
+    CALDAV_PROBE_SECONDS = 60.0  # a login a second is no check, it is load
 
 # The last login check: None before the first one, then whether it worked,
 # the error it met, and when.

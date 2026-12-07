@@ -128,10 +128,13 @@ Ctrl-Shift-V) and press Enter. What follows:
    `/claude-auth` page: sign in with your Claude account there. Back in the
    bootstrapper, reload the page: the step then shows *Signed in until …*.
 6. **Gateways and chambers**, whenever you like:
-   - Signal, WhatsApp, Telegram, e-mail and calendar on the Gateways page.
-     Linking an account (Signal and WhatsApp by QR code, Telegram by login
-     code) happens on the dashboard's `/gateways` page, which the bootstrapper
-     links to.
+   - E-mail, calendar, Signal, WhatsApp, Telegram and SMS on the Gateways
+     page. Each card's *Set up* asks only what it needs (a phone number, an
+     app password) and says what to do where; tokens and the other settings
+     are filled in for you. Signal, WhatsApp and Telegram are then linked by
+     scanning a code on the dashboard's `/gateways` page, which the form links
+     to. SMS needs an Android phone with the SMS Gateway app; the form walks
+     through it. Every variable stays reachable under *All settings*.
    - Chambers on the Chambers page: *New, empty* for a new one, *Clone from a
      Git URL* for one you have. A private repository needs its credentials
      first (`GITHUB_TOKEN` for GitHub). You need no GitHub account: every

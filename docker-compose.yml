@@ -1417,6 +1417,8 @@ services:
       # warns and uses its default.
       - CALDAV_READ_DEFAULT_DAYS
       - CALDAV_READ_MAX_EVENTS
+      # How often the login is checked for /health (seconds; 0 = off).
+      - CALDAV_PROBE_SECONDS
       # Public base URL for approval links returned by the verify/trust flow.
       - SEND_APPROVAL_BASE_URL
       # Outbound HTTP API (internal to the agents network; not published).

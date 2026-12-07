@@ -14,6 +14,7 @@ mod envfile;
 mod instance;
 mod jobs;
 mod mailbox;
+mod messengers;
 mod server;
 mod util;
 

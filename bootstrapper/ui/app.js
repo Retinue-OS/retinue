@@ -139,12 +139,13 @@ function field(k) {
         box.classList.add("changed");
       } })
     : null;
-  box.append(
+  // Element.append writes null out as the text "null": leave it out.
+  box.append(...[
     el("div", { class: "row" }, el("span", { class: "name", text: k.name }),
       k.set ? el("span", { class: "chip ok", text: "set" }) : null, clear, gen),
     input,
     k.hint ? el("div", { class: "hint", text: k.hint }) : null,
-  );
+  ].filter(Boolean));
   return box;
 }
 
@@ -521,6 +522,240 @@ function devicesCard(d) {
       el("dl", {}, INSTALL_HINTS.map(([k, v]) => [el("dt", { text: k }), el("dd", { text: v })]))));
 }
 
+// ---- Gateway setup: a few questions per gateway, not its variables ------
+//
+// src/messengers.rs answers what the form shows and applies it: shared
+// tokens, the send rule in the JSON policy, the SMS profile and passwords.
+// The plain settings stay under "All settings" on each card.
+
+const GATEWAY_TITLES = {
+  "signal-gateway": "Signal",
+  "whatsapp-gateway": "WhatsApp",
+  "telegram-gateway": "Telegram",
+  "sms-gateway": "SMS (with your Android phone)",
+  "caldav-gateway": "Calendar (CalDAV)",
+  "mail-gateway": "E-mail",
+};
+
+// `noun`: what is sent ("message", "event").
+const SEND_RULES = (noun) => [
+  ["verify", "Ask me each time", `every ${noun} Retinue writes waits for your approval on the dashboard's Sends page`],
+  ["trust", "Send what I approve in the chat", `${/^[aeiou]/.test(noun) ? "an" : "a"} ${noun} you ask Retinue for goes out at once; anything else waits for your approval`],
+  ["allow", "Send freely", `Retinue sends without asking: only for a number, account or calendar of its own`],
+];
+
+function sendRuleBox(current, what, noun) {
+  const name = "send-" + Math.random().toString(36).slice(2);
+  const boxes = SEND_RULES(noun || "message").map(([v, label, text]) => el("label", { class: "check" },
+    el("input", { type: "radio", name, value: v, checked: (current || "verify") === v }),
+    el("span", {}, el("strong", { text: label }), " — " + text)));
+  const node = el("div", {}, el("h4", { text: `When Retinue sends ${what}` }), boxes);
+  node.value = () => (boxes.map((l) => l.querySelector("input")).find((r) => r.checked) || {}).value;
+  return node;
+}
+
+// A value to type into another device, with a copy button.
+function copyable(text) {
+  return el("span", {}, el("code", { class: "secret", text }), " ",
+    el("button", { class: "link", type: "button", onclick: async (ev) => {
+      try { await navigator.clipboard.writeText(text); ev.target.textContent = "copied"; } catch (_) { toast("Copying is not allowed here: select it by hand.", true); }
+    } }, "copy"));
+}
+
+function stepList(...items) {
+  return el("ol", { class: "wizard" }, items.filter(Boolean).map((i) => el("li", {}, i)));
+}
+
+// What comes after saving: the containers pick up .env on Start.
+function applyRow(extra) {
+  return el("div", { class: "row" },
+    el("button", { class: "primary", type: "button", onclick: (e) => act(e.target, "stack", { action: "start" }) }, "Apply changes now"),
+    extra);
+}
+
+function dashboardLink(s, text) {
+  return s.dashboard ? el("a", { href: s.dashboard, target: "_blank", rel: "noopener", text: text || "the dashboard's Gateways page" }) : "the dashboard's Gateways page (once the domain is set)";
+}
+
+const LINK_STEPS = {
+  signal: "Signal → Settings → Linked devices → Link new device (the + or the camera), and point the phone at the code.",
+  whatsapp: "WhatsApp → Settings → Linked devices → Link a device, and point the phone at the code.",
+  telegram: "Telegram → Settings → Devices → Link Desktop Device, and point the phone at the code.",
+};
+
+// Signal, WhatsApp, Telegram: Retinue joins the account as a linked device,
+// as a desktop app does: a number, a send rule, then the code to scan.
+function messengerForm(gw, s, done) {
+  const fam = s.family;
+  const app = GATEWAY_TITLES[gw.service];
+  const number = el("input", { type: "tel", value: s.number, placeholder: "+41 79 123 45 67", autocomplete: "off" });
+  const rule = sendRuleBox(s.send, `from this ${app} account`);
+  const apiId = fam === "telegram" ? el("input", { type: "text", inputmode: "numeric", value: s.api_id, placeholder: "e.g. 1234567" }) : null;
+  const apiHash = fam === "telegram" ? el("input", { type: "password", autocomplete: "new-password",
+    placeholder: s.has_api_hash ? "stored; type a new one to replace it" : "32 letters and digits" }) : null;
+  const telegramKeys = fam === "telegram" ? el("div", {},
+    el("h4", { text: "1. Telegram's keys for your own programs" }),
+    el("p", { class: "muted", text: "Telegram lets you connect your own programs to your account. It gives each a pair of keys, once:" }),
+    stepList(
+      [el("a", { href: "https://my.telegram.org", target: "_blank", rel: "noopener", text: "Open my.telegram.org" }), " and log in with your phone number; Telegram sends the code to your Telegram app."],
+      "Choose API development tools.",
+      "Fill in the form: any App title and Short name (e.g. Retinue), platform Desktop. Create application.",
+      "Copy App api_id and App api_hash into the fields below."),
+    el("label", { text: "api_id" }), apiId,
+    el("label", { text: "api_hash" }), apiHash) : null;
+  const n = fam === "telegram" ? 2 : 1;
+  const save = async (btn) => {
+    const body = { service: gw.service, number: number.value, send: rule.value() };
+    if (fam === "telegram") Object.assign(body, { api_id: apiId.value, api_hash: apiHash.value });
+    await act(btn, "gateways/setup", body, done);
+  };
+  return el("div", {},
+    el("p", { text: `Retinue joins your ${app} account as a linked device, the way ${app} on a computer does. It reads your messages and writes from your number only as you allow below. Your phone stays the main device.` }),
+    telegramKeys,
+    el("h4", { text: `${n}. Your ${app} phone number` }), number,
+    el("p", { class: "muted", text: "With the country code. It names the account: the send rule below applies to it." }),
+    el("div", {}, rule),
+    el("div", { class: "row" }, el("button", { class: "primary", type: "button", onclick: (e) => save(e.target) }, s.number ? "Save changes" : "Save")),
+    s.number ? el("div", { class: "card" },
+      el("h4", { text: `${n + 1}. Link your phone` }),
+      stepList(
+        "Apply the changes (below): the gateway starts with your number.",
+        ["Open ", dashboardLink(s), `: a code to scan appears under ${app} after a few seconds.`],
+        `On your phone: ${LINK_STEPS[fam]}`,
+        `The card turns to "connected". Messages arrive in the dashboard's Chats from then on.`),
+      applyRow(null)) : null);
+}
+
+const CALDAV_PROVIDERS = [
+  { id: "icloud", name: "iCloud (Apple)", url: "https://caldav.icloud.com/", user: "your Apple Account e-mail address",
+    password: ["At ", ["account.apple.com", "https://account.apple.com"], " → Sign-In and Security → App-Specific Passwords, make one named Retinue."] },
+  { id: "fastmail", name: "Fastmail", url: "https://caldav.fastmail.com/", user: "your Fastmail address",
+    password: ["In Fastmail: Settings → Privacy & Security → Manage app passwords → New app password, with access to calendars (CalDAV)."] },
+  { id: "nextcloud", name: "Nextcloud", url: "https://YOUR-CLOUD/remote.php/dav/", user: "your Nextcloud user name",
+    password: ["In Nextcloud: Settings → Security → Devices & sessions → Create new app password. In the address, put your cloud's own address in place of YOUR-CLOUD."] },
+  { id: "mailbox", name: "mailbox.org", url: "https://dav.mailbox.org/", user: "your mailbox.org address",
+    password: ["Your mailbox.org password, or an application password if you use two-factor sign-in (Settings → Security)."] },
+  { id: "posteo", name: "Posteo", url: "https://posteo.de:8443/", user: "your Posteo address", password: ["Your Posteo password."] },
+  { id: "other", name: "Another provider", url: "", user: "usually your e-mail address",
+    password: ["Your provider's help names the CalDAV address. Use an app password where the provider offers one."] },
+];
+
+function linkify(parts) {
+  return parts.map((p) => Array.isArray(p) ? el("a", { href: p[1], target: "_blank", rel: "noopener", text: p[0] }) : p);
+}
+
+function caldavForm(gw, s, done) {
+  const guess = CALDAV_PROVIDERS.find((p) => p.url && s.url && s.url.startsWith(p.url.replace("YOUR-CLOUD/", ""))) ||
+    (s.url ? CALDAV_PROVIDERS.find((p) => p.id === "other") : null);
+  const provider = el("select", {}, el("option", { value: "", text: "Choose…" }),
+    CALDAV_PROVIDERS.map((p) => el("option", { value: p.id, text: p.name, selected: guess && guess.id === p.id })));
+  const url = el("input", { type: "url", value: s.url, placeholder: "https://…" });
+  const user = el("input", { type: "text", value: s.username, autocomplete: "off" });
+  const password = el("input", { type: "password", autocomplete: "new-password",
+    placeholder: s.has_password ? "stored; type a new one to replace it" : "the app password" });
+  const how = el("p", { class: "muted" });
+  const rule = sendRuleBox(s.send, "events to your calendar", "event");
+  const result = el("div", {});
+  const pick = () => {
+    const p = CALDAV_PROVIDERS.find((x) => x.id === provider.value);
+    how.replaceChildren(...(p ? linkify(p.password) : []));
+    if (!p) return;
+    if (!url.value || CALDAV_PROVIDERS.some((x) => x.url && x.url === url.value)) url.value = p.url;
+    user.placeholder = p.user;
+  };
+  provider.addEventListener("change", pick);
+  pick();
+  const check = async (btn) => {
+    result.replaceChildren(el("p", { class: "muted", text: "Checking… (a few seconds)" }));
+    const r = await act(btn, "gateways/caldav-check", {});
+    if (!r) return result.replaceChildren();
+    if (r.caldav !== "ok") {
+      return result.replaceChildren(el("p", { class: "error", text: `Not yet: ${r.caldav}.` }));
+    }
+    const name = "cal-" + Math.random().toString(36).slice(2);
+    const choices = [{ name: "The account's default calendar", id: "" }, ...r.calendars].map((c) => el("label", { class: "check" },
+      el("input", { type: "radio", name, value: c.id, checked: (s.calendar || "") === c.id }), el("span", { text: c.name })));
+    result.replaceChildren(el("div", { class: "card" },
+      el("p", {}, el("strong", { text: "Connected." }), ` ${r.calendars.length} calendar(s) found. Retinue reads all of them.`),
+      el("h4", { text: "Where Retinue adds new events" }), choices,
+      el("div", { class: "row" }, el("button", { type: "button", onclick: (e) => {
+        const id = (choices.map((l) => l.querySelector("input")).find((x) => x.checked) || {}).value || "";
+        act(e.target, "gateways/setup", { service: gw.service, url: url.value, username: user.value, send: rule.value(), calendar: id }, () => toast("Saved."));
+      } }, "Save this choice")),
+      applyRow(null)));
+  };
+  const save = async (btn, thenCheck) => {
+    const r = await act(btn, "gateways/setup", { service: gw.service, url: url.value, username: user.value, password: password.value, send: rule.value() });
+    if (!r) return;
+    password.value = "";
+    password.placeholder = "stored; type a new one to replace it";
+    // The form stays open for the check: mark the card set up in place.
+    const chip = btn.closest(".card").querySelector("h3 + .chip");
+    if (chip) chip.replaceWith(el("span", { class: "chip ok", text: "set up" }));
+    if (thenCheck) await check(btn);
+  };
+  return el("div", {},
+    el("p", { text: "Retinue reads your calendar before it proposes a time, and adds events as you allow below. CalDAV is the standard most calendar services speak." }),
+    el("p", { class: "muted", text: "Google Calendar does not take app passwords over CalDAV, so it cannot be connected this way yet." }),
+    el("h4", { text: "1. Your calendar service" }), provider,
+    el("label", { text: "Calendar address (CalDAV)" }), url,
+    el("h4", { text: "2. Your sign-in" }),
+    el("label", { text: "User name" }), user,
+    el("label", { text: "App password" }), password, how,
+    el("div", {}, rule),
+    el("div", { class: "row" },
+      el("button", { class: "primary", type: "button", onclick: (e) => save(e.target, true) }, "Save and check"),
+      s.has_password ? el("button", { type: "button", onclick: (e) => check(e.target) }, "Check") : null),
+    el("p", { class: "muted", text: "The check needs the calendar gateway built: Start Retinue once before it." }),
+    result);
+}
+
+// SMS: the user's Android phone sends and receives, through an app that
+// registers with a server of Retinue's own.
+function smsForm(gw, s, done) {
+  const number = el("input", { type: "tel", value: s.number, placeholder: "+41 79 123 45 67", autocomplete: "off" });
+  const rule = sendRuleBox(s.send, "text messages", "text message");
+  const intro = el("p", { text: "Your Android phone stays your SMS phone: an app on it hands Retinue the messages it receives, and sends the ones you allow. Nothing passes through anyone else's server. iPhones cannot do this." });
+  const enable = (btn) => act(btn, "gateways/setup", { service: gw.service, number: number.value, send: rule.value() }, done);
+  if (!s.enabled) {
+    return el("div", {}, intro,
+      el("h4", { text: "1. The phone's number" }), number, rule,
+      el("div", { class: "row" }, el("button", { class: "primary", type: "button", onclick: (e) => enable(e.target) }, "Turn on SMS")));
+  }
+  const userIn = el("input", { type: "text", value: s.username, autocomplete: "off" });
+  const passIn = el("input", { type: "password", autocomplete: "new-password", placeholder: s.has_password ? "stored; type a new one to replace it" : "" });
+  const keyIn = el("input", { type: "password", autocomplete: "new-password", placeholder: s.has_signing_key ? "stored; type a new one to replace it" : "" });
+  return el("div", {}, intro,
+    stepList(
+      [el("strong", { text: "Start the SMS server. " }), "Apply the changes: Retinue starts its own SMS server.", applyRow(null)],
+      [el("strong", { text: "Install the app. " }), "On the phone, install ",
+        el("a", { href: "https://github.com/capcom6/android-sms-gateway/releases/latest", target: "_blank", rel: "noopener", text: "SMS Gateway for Android" }),
+        " (the .apk file) and give it the permissions it asks for."],
+      [el("strong", { text: "Keep it private. " }), "In the app: Settings → Cloud Server → Notification channel: choose ", el("em", { text: "SSE only" }), ". Then no wake-up goes through the app maker's servers."],
+      [el("strong", { text: "Connect it to Retinue. " }), "In the same place, enter:",
+        el("dl", {},
+          el("dt", { text: "API URL" }), el("dd", {}, s.api_url ? copyable(s.api_url) : "set the domain first (Essentials)"),
+          el("dt", { text: "Private Token" }), el("dd", {}, copyable(s.private_token))),
+        "Then switch the app to ", el("em", { text: "Cloud server" }), " on its home screen and turn it on."],
+      [el("strong", { text: "Tell Retinue what the app shows. " }), "The app now shows a user name and a password (Settings → Cloud Server), and a signing key (Settings → Webhooks):",
+        el("label", { text: "User name" }), userIn,
+        el("label", { text: "Password" }), passIn,
+        el("label", { text: "Signing key" }), keyIn,
+        el("div", { class: "row" }, el("button", { class: "primary", type: "button", onclick: (e) =>
+          act(e.target, "gateways/setup", { service: gw.service, step: "phone", username: userIn.value, password: passIn.value, signing_key: keyIn.value }, done) }, "Save"))],
+      [el("strong", { text: "Apply once more. " }), "Then ", dashboardLink(s), " shows SMS as connected once the phone checks in.", applyRow(null)]),
+    el("details", {}, el("summary", { text: "The phone's number and the send rule" }),
+      number, rule,
+      el("div", { class: "row" }, el("button", { type: "button", onclick: (e) => enable(e.target) }, "Save"))));
+}
+
+function setupForm(gw, done) {
+  const s = gw.setup;
+  if (s.family === "caldav") return caldavForm(gw, s, done);
+  if (s.family === "sms") return smsForm(gw, s, done);
+  return messengerForm(gw, s, done);
+}
+
 const VIEWS = {
   async overview() {
     const s = await api("status");
@@ -655,13 +890,22 @@ const VIEWS = {
   async gateways() {
     const g = await api("gateways");
     const mailbox = g.gateways.some((gw) => gw.service === "mail-gateway") ? await api("mailbox") : null;
+    // The common ones first; further accounts after their family.
+    const ORDER = ["mail-gateway", "caldav-gateway", "signal-gateway", "whatsapp-gateway", "telegram-gateway", "sms-gateway"];
+    const rank = (svc) => { const i = ORDER.findIndex((o) => svc === o || svc.startsWith(o + "-")); return i < 0 ? ORDER.length : i; };
+    g.gateways.sort((a, b) => rank(a.service) - rank(b.service) || a.service.localeCompare(b.service));
     const cards = g.gateways.map((gw) => {
-      const form = gw.service === "mail-gateway" ? mailboxForm(mailbox) : el("div", { hidden: true },
+      // The variables themselves: for a gateway with a form, tucked away
+      // under "All settings"; for one without (a further account), the form.
+      const raw = el("div", {},
         gw.groups.length ? gw.groups.map(groupBlock) : el("p", { class: "muted", text: "No settings described for it in .env.example." }),
         el("div", { class: "row" }, el("button", { class: "primary", onclick: (e) => {
-          const changes = collect(form);
-          act(e.target, "settings", changes, () => render());
+          act(e.target, "settings", collect(raw), () => render());
         } }, "Save")));
+      const form = gw.service === "mail-gateway" ? mailboxForm(mailbox)
+        : gw.setup ? el("div", { hidden: true }, setupForm(gw, () => render()),
+            el("details", {}, el("summary", { text: "All settings (for experts)" }), raw))
+        : el("div", { hidden: true }, raw);
       // Only what is there: a volume never created holds nothing to empty.
       const vols = gw.volumes.filter((v) => v.exists).map((v) => el("label", { class: "check" },
         el("input", { type: "checkbox", value: v.name, checked: !v.shared, disabled: v.shared }),
@@ -684,19 +928,22 @@ const VIEWS = {
           });
         } }, "Remove")));
       const status = gw.configured ? el("span", { class: "chip ok", text: "set up" }) : el("span", { class: "chip", text: "not set up" });
-      const profileNote = gw.profiles.length ? el("span", { class: "muted", text: `needs the ${gw.profiles.join(", ")} profile` }) : null;
+      const profileNote = gw.profiles.length && !gw.setup ? el("span", { class: "muted", text: `needs the ${gw.profiles.join(", ")} profile` }) : null;
+      const title = GATEWAY_TITLES[gw.service] || gw.service;
+      const opener = gw.configured
+        ? el("button", { onclick: () => { form.hidden = !form.hidden; } }, "Change")
+        : el("button", { class: "primary", onclick: () => { form.hidden = !form.hidden; } }, "Set up");
       return el("div", { class: "card" },
         el("div", { class: "row spread" },
-          el("div", { class: "row" }, el("h3", { text: gw.service }), status, profileNote),
+          el("div", { class: "row" }, el("h3", { text: title }), status, profileNote),
           el("div", { class: "row" },
-            el("button", { onclick: () => { form.hidden = !form.hidden; } }, "Settings"),
+            opener,
             gw.configured || vols.length ? el("button", { class: "danger", onclick: () => { removal.hidden = !removal.hidden; } }, "Remove…") : null)),
         form, removal);
     });
     return el("div", {},
       el("div", { class: "card" },
-        el("p", {}, "Set a gateway up here, then Start / apply changes. Linking an account (Signal and WhatsApp by QR code, Telegram by login code) happens on the dashboard's gateways page",
-          g.dashboard ? [": ", el("a", { href: g.dashboard, target: "_blank", rel: "noopener", text: g.dashboard })] : " (set the domain first)", ".")),
+        el("p", { text: "Connect the accounts Retinue should read and write for you. Each takes a few minutes: the steps say what to do where. Set up only what you use; the rest stays off." })),
       cards);
   },
 

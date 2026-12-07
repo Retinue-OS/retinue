@@ -60,7 +60,7 @@ button.link { border: 0; background: none; color: var(--accent); padding: 0 .25r
 button:disabled { opacity: .5; cursor: default; }
 label { display: block; font-weight: 600; margin-top: .6rem; }
 label.check { display: flex; gap: .5rem; align-items: baseline; font-weight: normal; }
-input[type=text], input[type=password], input[type=email], input:not([type]) {
+input[type=text], input[type=password], input[type=email], input[type=tel], input[type=url], input:not([type]), select {
   font: inherit; width: 100%; padding: .4rem .5rem; border: 1px solid var(--line); border-radius: 6px;
   background: var(--bg); color: var(--fg);
 }
@@ -105,3 +105,7 @@ details > summary { cursor: pointer; font-weight: 600; }
 #toast.error { background: var(--bad); color: #fff; }
 
 code.secret { font-size: 1.15rem; padding: .15rem .4rem; user-select: all; }
+ol.wizard { padding-left: 1.25rem; }
+ol.wizard > li { margin: .6rem 0; }
+ol.wizard dl { margin: .4rem 0; }
+ol.wizard dd { margin: 0 0 .4rem 0; }
