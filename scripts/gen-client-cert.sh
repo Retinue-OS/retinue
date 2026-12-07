@@ -11,6 +11,10 @@
 #   --out     Output directory (default: ./certs)
 #   --days    Client cert validity in days (default: 825 — max browsers accept)
 #   --ca-days CA validity in days, only used when creating the CA (default: 3650)
+#   --ca-name the CA's Common Name, only used when creating the CA (default:
+#             "Retinue Client CA <host> <random>": a name of its own, since
+#             browsers offer every certificate whose issuer's name the server
+#             lists, and CAs that share a name make each instance offer all)
 #
 # Outputs in DIR:
 #   ca.key / ca.crt        the client CA (keep ca.key OFFLINE and safe)
@@ -25,6 +29,7 @@ NAME="$(hostname -s 2>/dev/null || echo client)-${USER:-user}"
 OUT="./certs"
 DAYS=825
 CA_DAYS=3650
+CA_NAME="Retinue Client CA $(hostname -s 2>/dev/null || echo host) $(openssl rand -hex 3)"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -32,6 +37,7 @@ while [[ $# -gt 0 ]]; do
     --out) OUT="$2"; shift 2 ;;
     --days) DAYS="$2"; shift 2 ;;
     --ca-days) CA_DAYS="$2"; shift 2 ;;
+    --ca-name) CA_NAME="$2"; shift 2 ;;
     -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
@@ -46,7 +52,7 @@ if [[ ! -f ca.key || ! -f ca.crt ]]; then
   openssl genrsa -out ca.key 4096
   chmod 600 ca.key
   openssl req -x509 -new -nodes -key ca.key -sha256 -days "$CA_DAYS" \
-    -subj "/CN=Retinue Client CA/O=Retinue" -out ca.crt
+    -subj "/CN=${CA_NAME}/O=Retinue" -out ca.crt
 else
   echo "[ca] reusing existing CA (ca.crt)"
 fi

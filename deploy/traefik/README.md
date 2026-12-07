@@ -200,6 +200,13 @@ SHA-256 fingerprint to `dynamic/revoked-client-certs.txt`; the gateway's
 with 403 (Traefik itself checks no revocation lists).
 `GATEWAY_CLIENT_CERT_REVOKED_FILE` points the gateway at another file.
 
+Each CA gets a name of its own (`Retinue Client CA <domain> <random>`;
+the script: `<host> <random>`). Browsers offer the certificates whose issuer
+the server names in the handshake, so CAs that share one name, as both tools
+gave them until December 2026, make every instance offer the certificates of
+all; only its own work. The Devices card offers *Replace the CA* for a CA
+with the old shared name.
+
 **By hand:** use `scripts/gen-client-cert.sh` (run it on a trusted machine that holds the CA
 key, **not** in the agent container). It creates the CA on first run and issues a
 browser-installable `.p12` for each device:
@@ -213,8 +220,7 @@ scripts/gen-client-cert.sh --name "reto-laptop" --out ./certs
 Installing more devices later does **not** require touching Traefik again — every
 cert signed by the same CA is trusted. Keep `ca.key` offline and safe.
 
-> **Careful:** the script creates a CA when `--out` holds no `ca.key`, and the new CA
-> carries the *same subject name* as the old one (`CN = Retinue Client CA`). Running it
+> **Careful:** the script creates a CA when `--out` holds no `ca.key`. Running it
 > against a fresh directory therefore mints a **second** CA that Traefik does not trust,
 > and every certificate issued from it is rejected at the TLS handshake with `unknown ca`
 > — the browser then re-prompts for a certificate in a loop. Because `clientAuthType` is

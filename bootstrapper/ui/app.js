@@ -464,6 +464,11 @@ function devicesCard(d) {
     el("h3", { text: "Devices" }),
     el("p", { class: "muted", text: "A client certificate signs a device in without the password: nothing to guess, nothing to phish. Issue one per device. The file comes to you through this SSH tunnel and never crosses the internet; the password keeps working beside it." }),
     d.openssl ? null : el("p", { class: "warning", text: "Issuing needs openssl on the server: apt-get install openssl." }),
+    d.ca_shared_name ? el("div", { class: "card warning" },
+      el("p", { text: "This CA has the name every Retinue's CA had until now, so browsers offer other instances' certificates here too, of which only this one's work. A new CA with a name of its own fixes that. Its certificates stop working: issue your devices' certificates again afterwards." }),
+      el("button", { type: "button", onclick: (ev) => {
+        if (confirm("Replace the CA? Every certificate issued so far stops working.")) act(ev.target, "devices", { op: "new_ca" }, () => render());
+      } }, "Replace the CA")) : null,
     rows.length ? el("table", {}, el("tr", {}, el("th", { text: "Device" }), el("th", { text: "Issued" }), el("th", { text: "Expires" }), el("th", {})), rows) : null,
     el("label", { text: "New device" }), name,
     el("div", { class: "row" }, el("button", { class: "primary", type: "button", disabled: !d.openssl, onclick: (ev) => issue(ev.target) }, "Issue certificate")),

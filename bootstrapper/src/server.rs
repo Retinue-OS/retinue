@@ -580,37 +580,46 @@ fn check_mailbox(ctx: &Ctx) -> ApiResult {
 fn devices(ctx: &Ctx, body: &Value) -> ApiResult {
     need_checkout(ctx)?;
     let certs = crate::certs::Certs::new(&ctx.inst.dir);
+    let domain = ctx.inst.env()?.get("RETINUE_DOMAIN").unwrap_or_default();
     let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim();
-    if !simple_name(name) {
+    let op = body.get("op").and_then(Value::as_str).unwrap_or("");
+    if op != "new_ca" && !simple_name(name) {
         return Err("a device name is letters, digits, '.', '_' and '-'".into());
     }
-    match body.get("op").and_then(Value::as_str) {
-        Some("issue") => {
-            let mut v = certs.issue(name)?;
+    match op {
+        "issue" => {
+            let mut v = certs.issue(name, &domain)?;
             if v["ca_published"] == true {
-                // Traefik loads the CA when it starts (deploy/traefik/edge/render.sh).
-                let traefik_runs = ctx.inst.containers().iter().any(|c| c["Service"] == "traefik" && c["State"] == "running");
-                let note = if !traefik_runs {
-                    "Client certificates are switched on with the next Start.".to_string()
-                } else {
-                    let c = ctx.inst.compose_cmd();
-                    match start_job(ctx, "Enable client certificates", &format!("{c} restart traefik")) {
-                        Ok(job) => {
-                            v["job"] = job["job"].clone();
-                            "Restarting Traefik, which switches client certificates on.".to_string()
-                        }
-                        Err(ApiError(_, e)) => format!("Restart traefik to switch client certificates on ({e})."),
-                    }
-                };
+                let (note, job) = restart_traefik_for_ca(ctx);
                 v["note"] = json!(note);
+                v["job"] = job;
             }
             Ok(v)
         }
-        Some("revoke") => {
+        "revoke" => {
             certs.revoke(name)?;
             Ok(json!({"note": format!("Revoked {name}: the dashboard refuses its certificate from now on.")}))
         }
+        "new_ca" => {
+            certs.replace_ca(&domain)?;
+            let (note, job) = restart_traefik_for_ca(ctx);
+            Ok(json!({"note": format!("New CA. Issue your devices' certificates again. {note}"), "job": job}))
+        }
         _ => Err("unknown op".into()),
+    }
+}
+
+/// Traefik loads the client CA when it starts (deploy/traefik/edge/render.sh).
+/// Returns what to tell, and the job (null when none started).
+fn restart_traefik_for_ca(ctx: &Ctx) -> (String, Value) {
+    let traefik_runs = ctx.inst.containers().iter().any(|c| c["Service"] == "traefik" && c["State"] == "running");
+    if !traefik_runs {
+        return ("Client certificates are switched on with the next Start.".to_string(), Value::Null);
+    }
+    let c = ctx.inst.compose_cmd();
+    match start_job(ctx, "Enable client certificates", &format!("{c} restart traefik")) {
+        Ok(v) => ("Restarting Traefik, which loads the CA.".to_string(), v["job"].clone()),
+        Err(ApiError(_, e)) => (format!("Restart traefik to load the CA ({e})."), Value::Null),
     }
 }
 
