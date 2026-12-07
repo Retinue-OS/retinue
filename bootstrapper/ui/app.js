@@ -250,6 +250,150 @@ function claudeText(s) {
   return [`Could not ask Retinue${c.reason ? " (" + c.reason + ")" : ""}. Check `, page];
 }
 
+// ---- The mail gateway's Mailbox form -------------------------------------
+
+// Known providers: their servers, and where their app password is made.
+// IMAP over TLS on 993 and SMTP with STARTTLS on 587 is what the gateway
+// speaks (scripts/email_client.py).
+const MAIL_PROVIDERS = [
+  { name: "Gmail", domains: ["gmail.com", "googlemail.com"], imap: "imap.gmail.com", smtp: "smtp.gmail.com",
+    how: "Google account → Security → 2-Step Verification (must be on) → App passwords.", url: "https://myaccount.google.com/apppasswords" },
+  { name: "Outlook.com", domains: ["outlook.com", "hotmail.com", "live.com", "msn.com"], imap: "outlook.office365.com", smtp: "smtp-mail.outlook.com",
+    warn: "Microsoft no longer accepts app passwords for Outlook.com mail over IMAP, as far as known: it wants an OAuth sign-in, which the mail gateway does not do yet. Expect the check to fail." },
+  { name: "iCloud Mail", domains: ["icloud.com", "me.com", "mac.com"], imap: "imap.mail.me.com", smtp: "smtp.mail.me.com",
+    how: "Apple Account → Sign-In and Security → App-Specific Passwords.", url: "https://account.apple.com" },
+  { name: "Zoho Mail (zoho.com)", domains: ["zoho.com", "zohomail.com"], imap: "imap.zoho.com", smtp: "smtp.zoho.com",
+    how: "Zoho Accounts → Security → App Passwords. IMAP must be switched on in Zoho Mail's settings." },
+  { name: "Zoho Mail (zoho.eu)", domains: ["zoho.eu", "zohomail.eu"], imap: "imap.zoho.eu", smtp: "smtp.zoho.eu",
+    how: "Zoho Accounts → Security → App Passwords. IMAP must be switched on in Zoho Mail's settings." },
+  { name: "GMX", domains: ["gmx.net", "gmx.de", "gmx.at", "gmx.ch"], imap: "imap.gmx.net", smtp: "mail.gmx.net",
+    how: "Switch on IMAP in GMX's mail settings (POP3 & IMAP); with two-factor sign-in, create an app password there." },
+  { name: "GMX (gmx.com)", domains: ["gmx.com"], imap: "imap.gmx.com", smtp: "mail.gmx.com",
+    how: "Switch on IMAP in GMX's mail settings; with two-factor sign-in, create an app password there." },
+  { name: "WEB.DE", domains: ["web.de"], imap: "imap.web.de", smtp: "smtp.web.de",
+    how: "Switch on IMAP in WEB.DE's mail settings (POP3 & IMAP); with two-factor sign-in, create an app password there." },
+  { name: "mailbox.org", domains: ["mailbox.org"], imap: "imap.mailbox.org", smtp: "smtp.mailbox.org",
+    how: "Settings → Security → Application passwords (or your normal password without two-factor sign-in)." },
+  { name: "Posteo", domains: ["posteo.de", "posteo.net"], imap: "posteo.de", smtp: "posteo.de",
+    how: "Your Posteo password works; with two-factor sign-in, create an app password under Settings → Security." },
+  { name: "Fastmail", domains: ["fastmail.com", "fastmail.fm"], imap: "imap.fastmail.com", smtp: "smtp.fastmail.com",
+    how: "Settings → Privacy & Security → Manage app passwords and access.", url: "https://app.fastmail.com/settings/security/devicekeys" },
+  { name: "Yahoo Mail", domains: ["yahoo.com", "yahoo.de", "ymail.com"], imap: "imap.mail.yahoo.com", smtp: "smtp.mail.yahoo.com",
+    how: "Account security → Generate app password." },
+  { name: "Proton Mail", domains: ["proton.me", "protonmail.com", "protonmail.ch", "pm.me"],
+    warn: "Proton Mail speaks IMAP only through Proton Mail Bridge on your own computer; a server cannot reach it. Not supported." },
+];
+
+function mailProvider(address) {
+  const domain = (address.split("@")[1] || "").trim().toLowerCase();
+  if (!domain) return null;
+  const known = MAIL_PROVIDERS.find((p) => p.domains.includes(domain));
+  if (known) return { ...known, known: true };
+  // A domain of its own: these names are the most common guess, no more.
+  return { name: domain, imap: `imap.${domain}`, smtp: `smtp.${domain}`, known: false };
+}
+
+function mailboxForm(m) {
+  const email = el("input", { type: "email", value: m.email, placeholder: "you@example.org", autocomplete: "off" });
+  const password = el("input", { type: "password", autocomplete: "new-password",
+    placeholder: m.has_password ? "stored; type a new one to replace it" : "the app password from your provider" });
+  const imapHost = el("input", { type: "text", value: m.imap_host, placeholder: "imap.example.org" });
+  const smtpHost = el("input", { type: "text", value: m.smtp_host, placeholder: "smtp.example.org" });
+  const imapPort = el("input", { type: "text", value: m.imap_port, placeholder: "993" });
+  const smtpPort = el("input", { type: "text", value: m.smtp_port, placeholder: "587" });
+  const mirror = el("input", { type: "checkbox", checked: m.mirror || !m.email });
+  const sends = [
+    ["verify", "Ask me each time", "every mail Retinue sends from this address waits for your approval on /sends"],
+    ["trust", "Send what I approve in the chat", "a mail you send yourself in the chat goes out at once; mail Retinue writes waits for your approval unless you told it to send"],
+    ["allow", "Send freely", "Retinue sends from this address without asking: only for an address of its own"],
+  ];
+  const sendName = "send-" + Math.random().toString(36).slice(2);
+  const sendBoxes = sends.map(([v, label, what]) => el("label", { class: "check" },
+    el("input", { type: "radio", name: sendName, value: v, checked: (m.send || "verify") === v }),
+    el("span", {}, el("strong", { text: label }), " — " + what)));
+  const more = {
+    from_name: el("input", { type: "text", value: m.from_name, placeholder: "the name recipients see, e.g. your full name" }),
+    own_addresses: el("input", { type: "text", value: m.own_addresses, placeholder: "alias@example.org, other@example.org" }),
+    backfill_days: el("input", { type: "text", value: m.backfill_days, placeholder: "90" }),
+    sent_folder: el("input", { type: "text", value: m.sent_folder, placeholder: "found by Check connection" }),
+    drafts_folder: el("input", { type: "text", value: m.drafts_folder, placeholder: "found by Check connection" }),
+  };
+  const providerBox = el("div", {});
+  const result = el("div", {});
+
+  // Fill the servers from the address, unless they were set by hand.
+  let filledFor = null;
+  const detect = () => {
+    const p = mailProvider(email.value);
+    providerBox.replaceChildren();
+    if (!p) return;
+    const auto = (input, value) => { if (!input.value || input.dataset.auto === "1") { input.value = value || ""; input.dataset.auto = "1"; } };
+    if (filledFor !== email.value) {
+      auto(imapHost, p.imap); auto(smtpHost, p.smtp);
+      filledFor = email.value;
+    }
+    providerBox.append(el("p", { class: p.warn ? "warning" : "muted" },
+      p.known ? [el("strong", { text: p.name }), ": "] : `Not a provider this page knows: the servers below are the usual guess for ${p.name}. Your provider's help pages name the right ones.`,
+      p.warn || p.how || "",
+      p.url ? [" ", el("a", { href: p.url, target: "_blank", rel: "noopener", text: "Open" })] : null));
+  };
+  email.addEventListener("input", detect);
+  for (const i of [imapHost, smtpHost]) i.addEventListener("input", () => { i.dataset.auto = "0"; });
+  detect();
+
+  const body = () => {
+    const b = { email: email.value.trim(), password: password.value, imap_host: imapHost.value.trim(), smtp_host: smtpHost.value.trim(),
+      imap_port: imapPort.value.trim(), smtp_port: smtpPort.value.trim(), mirror: mirror.checked,
+      send: (sendBoxes.map((l) => l.querySelector("input")).find((r) => r.checked) || {}).value };
+    for (const [k, i] of Object.entries(more)) b[k] = i.value.trim();
+    return b;
+  };
+  const check = async (btn) => {
+    result.replaceChildren(el("p", { class: "muted", text: "Checking… (a few seconds)" }));
+    const r = await act(btn, "mailbox/check", {});
+    if (!r) return result.replaceChildren();
+    const line = (what, v) => el("p", {}, el("span", { class: "chip " + (v === "ok" ? "ok" : "bad"), text: v === "ok" ? "works" : "fails" }), ` ${what}`, v === "ok" ? "" : `: ${v}`);
+    result.replaceChildren(...[
+      line("Receiving (IMAP)", r.imap), line("Sending (SMTP)", r.smtp),
+      r.adopted && r.adopted.length ? el("p", { class: "muted", text: `Folders taken from the mailbox: ${r.adopted.join(", ")}.` }) : null,
+      r.imap === "ok" && r.smtp === "ok" ? el("p", { class: "muted", text: "Start / apply changes on the Overview restarts the mail gateway with these settings." }) : null,
+    ].filter(Boolean));
+  };
+  const save = async (btn, thenCheck) => {
+    if (!email.value.trim()) return toast("Enter the e-mail address.", true);
+    if (!m.has_password && !password.value) return toast("Enter the app password.", true);
+    const r = await act(btn, "mailbox", body());
+    if (!r) return;
+    m.has_password = r.mailbox.has_password;
+    password.value = "";
+    password.placeholder = "stored; type a new one to replace it";
+    if (thenCheck) await check(btn);
+  };
+
+  return el("div", { hidden: true },
+    el("label", { text: "E-mail address" }), email,
+    providerBox,
+    el("label", { text: "App password" }), password,
+    el("p", { class: "muted", text: "Not your normal password: an extra password your provider creates for one program, which you can withdraw on its own. Where to make it is named above once the address is known." }),
+    el("label", { text: "Incoming mail server (IMAP, port 993)" }), imapHost,
+    el("label", { text: "Outgoing mail server (SMTP, port 587)" }), smtpHost,
+    el("label", { class: "check" }, mirror, el("span", {}, el("strong", { text: "Show mail as chats" }), " — the mailbox's threads appear on the dashboard's Chats page, and replies leave from there.")),
+    el("h4", { text: "When Retinue sends from this address" }), sendBoxes,
+    el("details", {}, el("summary", { text: "More" }),
+      el("label", { text: "Ports (only if your provider says so)" }), el("div", { class: "row" }, imapPort, smtpPort),
+      el("label", { text: "Your name as sender" }), more.from_name,
+      el("label", { text: "Your other addresses (aliases, other mailboxes)" }), more.own_addresses,
+      el("p", { class: "muted", text: "So that a thread reaching you at two addresses does not list you as your own correspondent." }),
+      el("label", { text: "Mail fetched on the first start (days back)" }), more.backfill_days,
+      el("label", { text: "Sent folder" }), more.sent_folder,
+      el("label", { text: "Drafts folder" }), more.drafts_folder),
+    el("div", { class: "row" },
+      el("button", { class: "primary", type: "button", onclick: (e) => save(e.target, true) }, "Save and check connection"),
+      el("button", { type: "button", onclick: (e) => save(e.target, false) }, "Save only"),
+      m.email ? el("button", { type: "button", onclick: (e) => check(e.target) }, "Check connection") : null),
+    result);
+}
+
 // ---- Devices: client certificates for the dashboard's sign-in -------------
 
 const INSTALL_HINTS = [
@@ -444,8 +588,9 @@ const VIEWS = {
 
   async gateways() {
     const g = await api("gateways");
+    const mailbox = g.gateways.some((gw) => gw.service === "mail-gateway") ? await api("mailbox") : null;
     const cards = g.gateways.map((gw) => {
-      const form = el("div", { hidden: true },
+      const form = gw.service === "mail-gateway" ? mailboxForm(mailbox) : el("div", { hidden: true },
         gw.groups.length ? gw.groups.map(groupBlock) : el("p", { class: "muted", text: "No settings described for it in .env.example." }),
         el("div", { class: "row" }, el("button", { class: "primary", onclick: (e) => {
           const changes = collect(form);

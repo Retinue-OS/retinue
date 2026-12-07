@@ -13,6 +13,7 @@ mod chambers;
 mod envfile;
 mod instance;
 mod jobs;
+mod mailbox;
 mod server;
 mod util;
 

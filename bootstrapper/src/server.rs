@@ -138,6 +138,9 @@ pub fn handle(ctx: &Ctx, req: &mut Request) -> (Resp, After) {
     let mut after = After::Continue;
     let result: ApiResult = match (method, api) {
         (Method::Get, "status") => status(ctx),
+        (Method::Get, "mailbox") => ctx.inst.env().map(|e| crate::mailbox::get(&e)).map_err(ApiError::from),
+        (Method::Post, "mailbox") => save_mailbox(ctx, &body),
+        (Method::Post, "mailbox/check") => check_mailbox(ctx),
         (Method::Get, "devices") => Ok(crate::certs::Certs::new(&ctx.inst.dir).summary()),
         (Method::Post, "devices") => devices(ctx, &body),
         (Method::Post, "install") => install(ctx),
@@ -537,6 +540,40 @@ fn essentials(ctx: &Ctx) -> ApiResult {
 
 fn field<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
     body.get(key).and_then(Value::as_str).map(str::trim)
+}
+
+/// The mail gateway's Mailbox form.
+fn save_mailbox(ctx: &Ctx, body: &Value) -> ApiResult {
+    need_checkout(ctx)?;
+    let mut env = ctx.inst.env()?;
+    let mut notes = crate::mailbox::save(&mut env, body)?;
+    ctx.inst.save_env(&env)?;
+    notes.push("Saved. Start / apply changes restarts the mail gateway with it.".into());
+    Ok(json!({"notes": notes, "mailbox": crate::mailbox::get(&env)}))
+}
+
+/// Log in with the saved settings from a short-lived mail-gateway container,
+/// then adopt the Sent and Drafts folders the server names.
+fn check_mailbox(ctx: &Ctx) -> ApiResult {
+    need_docker(ctx)?;
+    let built = ctx.inst.containers().iter().any(|c| c["Service"] == "mail-gateway");
+    if !built {
+        return Err("the mail gateway is not built yet: Start Retinue once, then check".into());
+    }
+    let out = ctx
+        .inst
+        .compose(&["run", "--rm", "--no-deps", "-T", "--entrypoint", "python3", "mail-gateway", "-c", crate::mailbox::CHECK_PY])
+        .map_err(|e| ApiError(502, format!("the check did not run: {e}")))?;
+    let mut result = crate::mailbox::parse_check(&out)?;
+    if result["imap"] == "ok" {
+        let mut env = ctx.inst.env()?;
+        let adopted = crate::mailbox::adopt_folders(&mut env, &result);
+        if !adopted.is_empty() {
+            ctx.inst.save_env(&env)?;
+        }
+        result["adopted"] = json!(adopted);
+    }
+    Ok(result)
 }
 
 /// The Devices card: issue a client certificate, or revoke one.
