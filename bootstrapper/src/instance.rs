@@ -249,6 +249,16 @@ impl Instance {
                 })
                 .unwrap_or_default()
         };
+        // Which volumes exist: a gateway that was never started has none,
+        // and then nothing of it is left to remove. The Docker name is the
+        // top-level entry's `name` (the project's prefix applied).
+        let existing: Vec<String> = run("docker", &["volume", "ls", "--format", "{{.Name}}"], None)
+            .map(|o| o.lines().map(str::to_string).collect())
+            .unwrap_or_default();
+        let exists = |source: &str| -> bool {
+            let full = cfg.pointer(&format!("/volumes/{source}/name")).and_then(Value::as_str).unwrap_or(source);
+            existing.iter().any(|e| e == full)
+        };
         let mut out = vec![];
         for name in &names {
             let (family, account) = gateway_parts(name).unwrap();
@@ -304,7 +314,7 @@ impl Instance {
                 .into_iter()
                 .map(|(source, target)| {
                     let shared = names.iter().any(|n| *n != *name && volumes_of(&services[n.as_str()]).iter().any(|(s, _)| *s == source));
-                    json!({ "name": source, "target": target, "shared": shared })
+                    json!({ "name": source, "target": target, "shared": shared, "exists": exists(&source) })
                 })
                 .collect();
             let configured = keys.iter().any(|k| env.get(k).is_some_and(|v| !v.is_empty()));

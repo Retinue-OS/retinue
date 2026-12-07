@@ -662,13 +662,16 @@ const VIEWS = {
           const changes = collect(form);
           act(e.target, "settings", changes, () => render());
         } }, "Save")));
-      const vols = gw.volumes.map((v) => el("label", { class: "check" },
+      // Only what is there: a volume never created holds nothing to empty.
+      const vols = gw.volumes.filter((v) => v.exists).map((v) => el("label", { class: "check" },
         el("input", { type: "checkbox", value: v.name, checked: !v.shared, disabled: v.shared }),
         el("span", {}, el("code", { text: v.name }), el("span", { class: "muted", text: v.shared ? ` (${v.target}; shared with another gateway, kept)` : ` (${v.target})` }))));
       const confirmName = el("input", { type: "text", placeholder: gw.service });
       const removal = el("div", { hidden: true, class: "warning" },
         el("p", {}, "Removing ", el("strong", { text: gw.service }),
-          " stops it, clears its settings in .env and empties the volumes ticked below. For a messenger that includes its session keys: linking it again means scanning a new QR code or entering a new login code. This cannot be undone."),
+          vols.length
+            ? " stops it, clears its settings in .env and empties the volumes ticked below. For a messenger that includes its session keys: linking it again means scanning a new QR code or entering a new login code. This cannot be undone."
+            : " stops it and clears its settings in .env."),
         vols,
         el("label", { text: `Type ${gw.service} to confirm` }), confirmName,
         el("div", { class: "row" }, el("button", { class: "danger", onclick: (e) => {
@@ -687,7 +690,7 @@ const VIEWS = {
           el("div", { class: "row" }, el("h3", { text: gw.service }), status, profileNote),
           el("div", { class: "row" },
             el("button", { onclick: () => { form.hidden = !form.hidden; } }, "Settings"),
-            gw.configured || gw.volumes.length ? el("button", { class: "danger", onclick: () => { removal.hidden = !removal.hidden; } }, "Remove…") : null)),
+            gw.configured || vols.length ? el("button", { class: "danger", onclick: () => { removal.hidden = !removal.hidden; } }, "Remove…") : null)),
         form, removal);
     });
     return el("div", {},
