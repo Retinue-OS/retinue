@@ -198,6 +198,25 @@ function dashboardLink(domain, path, text) {
   return domain ? el("a", { href: `https://${domain}${path}`, target: "_blank", rel: "noopener", text: text || `https://${domain}${path}` }) : null;
 }
 
+// The Claude step, from what the running `retinue` container reports
+// (status.claude: null while it does not run).
+function claudeDone(c) {
+  return !!c && (c.mode === "gateway" || c.state === "ok" || c.state === "expiring");
+}
+
+function claudeText(s) {
+  const c = s.claude;
+  const page = s.domain ? dashboardLink(s.domain, "/claude-auth") : "the dashboard's /claude-auth page";
+  const until = c && c.refresh_expires_at ? new Date(c.refresh_expires_at).toLocaleDateString() : null;
+  if (!c) return s.domain ? ["Once Retinue runs, on the dashboard: ", page] : "Once the domain is set and Retinue runs, on the dashboard's /claude-auth page.";
+  if (c.mode === "gateway") return "Claude runs through a gateway (ANTHROPIC_BASE_URL): no sign-in needed.";
+  if (c.state === "ok") return [`Signed in${until ? " until " + until : ""}. `, page];
+  if (c.state === "expiring") return [`Signed in, but the sign-in ends ${until ? "on " + until : "soon"}: sign in again on `, page];
+  if (c.state === "stale") return [`Signed in, but the credentials need attention${c.reason ? " (" + c.reason + ")" : ""}: `, page];
+  if (c.state === "needs_login") return ["Not signed in yet: sign in on ", page];
+  return [`Could not ask Retinue${c.reason ? " (" + c.reason + ")" : ""}. Check `, page];
+}
+
 const VIEWS = {
   async overview() {
     const s = await api("status");
@@ -224,9 +243,9 @@ const VIEWS = {
           el("button", { class: "primary", disabled: !installed, onclick: (e) => act(e.target, "stack", { action: "start" }) }, "Start / apply changes"),
           running ? el("button", { onclick: (e) => act(e.target, "stack", { action: "restart" }) }, "Restart") : null,
           running ? el("button", { onclick: (e) => act(e.target, "stack", { action: "stop" }) }, "Stop") : null)),
-      el("li", {}, mark(false), el("div", { class: "what" },
+      el("li", {}, mark(claudeDone(s.claude)), el("div", { class: "what" },
         el("strong", { text: "Claude sign-in" }),
-        el("p", { class: "muted" }, s.domain ? ["On the dashboard: ", dashboardLink(s.domain, "/claude-auth")] : "Once the domain is set and Retinue runs, on the dashboard's /claude-auth page."))),
+        el("p", { class: "muted" }, claudeText(s)))),
       el("li", {}, mark(false), el("div", { class: "what" },
         el("strong", { text: "Gateways and chambers" }),
         el("p", { class: "muted", text: "Messengers, e-mail and calendar; the chambers that hold your data." })),

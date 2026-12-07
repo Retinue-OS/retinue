@@ -229,9 +229,32 @@ fn status(ctx: &Ctx) -> ApiResult {
         },
         "domain": env.get("RETINUE_DOMAIN").unwrap_or_default(),
         "profiles": inst.profiles(&env),
+        "claude": claude_state(inst, &containers),
         "containers": containers,
         "job": ctx.jobs.running(),
     }))
+}
+
+/// Asks the running `retinue` container for its Claude sign-in, through the
+/// same `credential_status()` its /claude-auth page shows. Null while the
+/// container does not run; `{"state": "unknown"}` when the question fails.
+const CLAUDE_STATE_PY: &str = "import json, sys\n\
+sys.path.insert(0, '/workspace/scripts')\n\
+import claude_auth as a\n\
+s = a.credential_status()\n\
+print(json.dumps({'mode': 'oauth' if a.oauth_in_use() else 'gateway', 'state': s.get('state'), \
+'reason': s.get('reason'), 'refresh_expires_at': s.get('refresh_expires_at')}))\n";
+
+fn claude_state(inst: &Instance, containers: &[Value]) -> Value {
+    let running = containers.iter().any(|c| c["service"] == "retinue" && c["state"] == "running");
+    if !running {
+        return Value::Null;
+    }
+    match inst.compose(&["exec", "-T", "retinue", "python3", "-c", CLAUDE_STATE_PY]) {
+        Ok(out) => serde_json::from_str(out.trim())
+            .unwrap_or_else(|e| json!({"state": "unknown", "reason": format!("unreadable answer: {e}")})),
+        Err(e) => json!({"state": "unknown", "reason": e}),
+    }
 }
 
 fn need_checkout(ctx: &Ctx) -> Result<(), ApiError> {
