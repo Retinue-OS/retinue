@@ -592,9 +592,14 @@ case "$MODE" in
     # forks, so both hold it — and scripts/session_env.py keeps it out of
     # every session. Started in every remote-control-mode boot, including a
     # Claude-compatible-gateway deployment that runs no main session: it
-    # talks to api.anthropic.com directly.
-    case "${CLAUDE_REMOTE_GATEWAY_ENABLED:-}" in
-      1|true|TRUE|True|yes|on)
+    # talks to api.anthropic.com directly. The flag is read exactly as
+    # claude_auth.remote_gateway_configured() reads it (trimmed, lowercased),
+    # so the dashboard never shows a gateway this script did not start.
+    remote_gw_flag="${CLAUDE_REMOTE_GATEWAY_ENABLED:-}"
+    remote_gw_flag="${remote_gw_flag#"${remote_gw_flag%%[![:space:]]*}"}"
+    remote_gw_flag="${remote_gw_flag%"${remote_gw_flag##*[![:space:]]}"}"
+    case "${remote_gw_flag,,}" in
+      1|true|yes|on)
         if [ -z "${CLAUDE_REMOTE_GATEWAY_TOKEN:-}" ]; then
           CLAUDE_REMOTE_GATEWAY_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
         fi

@@ -368,7 +368,8 @@ def credential_status(now: int | None = None,
         marker = marker_file.read_text(encoding="utf-8").strip()
     except OSError:
         marker = ""
-    backup_rejected = bool(bak) and marker != "" and str(bak.get("expiresAt", "")) == marker
+    # A backup without an expiry is recorded as "0" (the watcher's `// "0"`).
+    backup_rejected = bool(bak) and marker != "" and str(bak.get("expiresAt") or "0") == marker
 
     status = {
         "credentials_present": cred is not None,

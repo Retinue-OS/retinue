@@ -323,6 +323,48 @@ def test_never_signed_in_remote_is_setup_not_an_outage():
     assert not cam.not_set_up("main", never)
 
 
+def test_lost_remote_signin_is_an_outage_not_setup():
+    """A remote sign-in that existed and then lost both its credential and
+    its backup block (deleted or corrupted) is an outage, not first setup:
+    any trace of the past sign-in — a file left (even unreadable), the
+    sign-in stamp, or monitor state from earlier rounds — counts."""
+    import tempfile
+    lost = dict(BROKEN, credentials_present=False, backup_present=False,
+                backup_rejected=False)
+    with tempfile.TemporaryDirectory() as tmp:
+        cred = Path(tmp) / ".credentials.json"
+        assert cam.not_set_up("remote", lost, cred_file=cred, entry={})
+        # Corrupted credential file: present but no valid OAuth block.
+        cred.write_text("{not json", encoding="utf-8")
+        assert not cam.not_set_up("remote", lost, cred_file=cred, entry={})
+        cred.unlink()
+        # Only a corrupted backup left.
+        bak = cred.with_name(cred.name + ".bak")
+        bak.write_text("{}", encoding="utf-8")
+        assert not cam.not_set_up("remote", lost, cred_file=cred, entry={})
+        bak.unlink()
+        # Both files gone, but the sign-in stamp survives.
+        cam.claude_auth.note_signin(cred)
+        assert not cam.not_set_up("remote", lost, cred_file=cred, entry={})
+        cam.claude_auth.signin_stamp(cred).unlink()
+        assert cam.not_set_up("remote", lost, cred_file=cred, entry={})
+        # No file traces at all, but the monitor watched it before.
+        assert not cam.not_set_up("remote", lost, cred_file=cred, entry={"level": "ok"})
+
+        # End to end: watched while ok, then both files vanish → incident.
+        n = FakeNotifier()
+        state = cam.migrate_state({})
+        engines = cam.build_engines(n, state, ["remote"], fail_threshold=2,
+                                    remind_broken=6 * 3600, remind_warn=24 * 3600)
+        paths = {"remote": cred}
+        status = {"s": dict(OK, credentials_present=True, backup_present=True)}
+        cam.tick(engines, paths, status_of=lambda p: status["s"], now=0)
+        status["s"] = lost
+        for now in (300, 600):
+            cam.tick(engines, paths, status_of=lambda p: status["s"], now=now)
+        assert [t for t, _ in n.opened] == ["Remote sessions: Claude sign-in broken"], n.opened
+
+
 def _with_env(env: dict, fn):
     import os
     keys = ("ANTHROPIC_BASE_URL", "RETINUE_GATEWAY_USES_CLAUDE_OAUTH",

@@ -326,15 +326,31 @@ def watched_signins() -> dict:
             if claude_auth.signin_uses_oauth(name)}
 
 
-def not_set_up(signin: str, status: dict) -> bool:
+def not_set_up(signin: str, status: dict, cred_file=None, entry: dict | None = None) -> bool:
     """Whether a sign-in was never made: the remote gateway's, before its
-    first login on /claude-auth — no credential file and no backup. That is
-    setup still to do, not an outage: the gateway idles and says "no sign-in"
-    on its card, and the monitor stays quiet about it. (The main sign-in is
-    exempt: without it nothing works, so its absence is always broken.)"""
-    return (signin == claude_auth.REMOTE_SIGNIN
-            and not status.get("credentials_present")
-            and not status.get("backup_present"))
+    first login on /claude-auth. That is setup still to do, not an outage:
+    the gateway idles and says "no sign-in" on its card, and the monitor
+    stays quiet about it. (The main sign-in is exempt: without it nothing
+    works, so its absence is always broken.)
+
+    Any trace of a past sign-in counts as set up, so a sign-in that existed
+    and was then lost or corrupted is an outage, not setup: a valid
+    credential or backup block, the credential file, its backup or its
+    sign-in stamp (note_signin) existing at all — even unreadable — or
+    monitor state for it (``entry``: written only once it was watched)."""
+    if signin != claude_auth.REMOTE_SIGNIN:
+        return False
+    if status.get("credentials_present") or status.get("backup_present"):
+        return False
+    if entry:
+        return False
+    if cred_file is not None:
+        cred_file = Path(cred_file)
+        traces = (cred_file, cred_file.with_name(cred_file.name + ".bak"),
+                  claude_auth.signin_stamp(cred_file))
+        if any(path.exists() for path in traces):
+            return False
+    return True
 
 
 def tick(engines: dict, signins: dict, status_of=None, now: float | None = None) -> None:
@@ -344,7 +360,7 @@ def tick(engines: dict, signins: dict, status_of=None, now: float | None = None)
     for name, engine in engines.items():
         try:
             status = status_of(signins[name])
-            if not_set_up(name, status):
+            if not_set_up(name, status, cred_file=signins[name], entry=engine.state):
                 continue
             engine.step(status, now)
         except Exception as exc:  # noqa: BLE001 - one bad tick must not kill the daemon

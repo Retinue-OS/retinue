@@ -181,18 +181,23 @@ SESSION_ENV_SUFFIXES: tuple[str, ...] = (
     "_GATEWAY_CREATE_URL", "_GATEWAY_TIMEOUT", "_DEFAULT_RECIPIENT",
 )
 
-# A name that matches an allowed prefix but holds a secret. Keep this set
-# small: a secret named into an allowed namespace is a denylist in miniature,
-# with the same rot. RETINUE_LITELLM_KEY is the picker's auth override for the
-# model gateway (web-gateway.py); only the gateway reads it.
-# CLAUDE_REMOTE_GATEWAY_TOKEN guards the Claude Code remote gateway's control
-# API (scripts/claude-remote-gateway.py: /health, and /restart, which ends
-# every open remote session); only the web gateway and the remote gateway
-# read it. It matches both CLAUDE_ and _GATEWAY_TOKEN, but unlike a messenger
-# gateway's token it authorises nothing a session has any business asking
-# for. New secrets should not be named RETINUE_* or CLAUDE_*.
-SESSION_ENV_EXCLUDED: frozenset[str] = frozenset({"RETINUE_LITELLM_KEY",
-                                                  "CLAUDE_REMOTE_GATEWAY_TOKEN"})
+# A name that matches an allowed prefix but holds a secret. Keep this set at
+# one entry if at all possible: a secret named into an allowed namespace is a
+# denylist in miniature, with the same rot. RETINUE_LITELLM_KEY is the picker's
+# auth override for the model gateway (web-gateway.py); only the gateway reads
+# it. New secrets should not be named RETINUE_* or CLAUDE_*. An operator who
+# names one of these in RETINUE_SESSION_ENV_EXTRA overrides the exclusion.
+SESSION_ENV_EXCLUDED: frozenset[str] = frozenset({"RETINUE_LITELLM_KEY"})
+
+# Secrets no session may hold, whatever RETINUE_SESSION_ENV_EXTRA names: the
+# escape hatch admits a chamber's configuration, not the framework's own
+# control credentials. CLAUDE_REMOTE_GATEWAY_TOKEN guards the Claude Code
+# remote gateway's control API (scripts/claude-remote-gateway.py: /health, and
+# /restart, which ends every open remote session); only the web gateway and
+# the remote gateway read it. It matches both CLAUDE_ and _GATEWAY_TOKEN, but
+# unlike a messenger gateway's token it authorises nothing a session has any
+# business asking for. An EXTRA entry naming one is refused with a warning.
+SESSION_ENV_DENIED: frozenset[str] = frozenset({"CLAUDE_REMOTE_GATEWAY_TOKEN"})
 
 # Never inherited: set per spawn (see build()).
 _PER_SPAWN: tuple[str, ...] = ("RETINUE_SESSION_MODEL", "RETINUE_ESCALATE_FILE",
@@ -202,6 +207,10 @@ _PER_SPAWN: tuple[str, ...] = ("RETINUE_SESSION_MODEL", "RETINUE_ESCALATE_FILE",
                                "RETINUE_SHELL_HEALTH_SYNC", "RETINUE_SHELL_HEALTH_SYNC_DIR")
 
 EXTRA_VAR = "RETINUE_SESSION_ENV_EXTRA"
+
+# Denied names an EXTRA entry asked for that were already warned about: one
+# warning per process, not one per spawn.
+_warned_denied: set[str] = set()
 
 
 def _extra_rules(source: Mapping[str, str]) -> tuple[set[str], tuple[str, ...]]:
@@ -230,14 +239,21 @@ def allowed(name: str, source: Mapping[str, str] | None = None) -> bool:
 
     The per-spawn stamps are never inherited, whatever the operator names —
     the escape hatch admits configuration, not a stale label or another
-    session's escalation flag. Below that, an explicit entry in
-    RETINUE_SESSION_ENV_EXTRA wins: the operator's stated decision. Otherwise
+    session's escalation flag — and neither are the denied secrets
+    (SESSION_ENV_DENIED; naming one in the escape hatch only warns). Below
+    that, an explicit entry in RETINUE_SESSION_ENV_EXTRA wins: the operator's stated decision. Otherwise
     the built-in exclusions apply before the built-in rules, so a prefix
     never admits a name listed as excluded.
     """
     if name in _PER_SPAWN:
         return False
     extra_exact, extra_prefixes = _extra_rules(os.environ if source is None else source)
+    if name in SESSION_ENV_DENIED:
+        if name in extra_exact and name not in _warned_denied:
+            _warned_denied.add(name)
+            print(f"session_env: {EXTRA_VAR} names {name}, a secret no session "
+                  "may hold; ignored", file=sys.stderr)
+        return False
     if name in extra_exact:
         return True
     if name in SESSION_ENV_EXCLUDED:

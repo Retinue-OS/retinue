@@ -267,8 +267,8 @@ in the script that reads it.
 
 What passes: process basics (`PATH`, `HOME`, locale, `TZ`), the egress-proxy
 and CA variables, `ANTHROPIC_*` (the model credential and endpoint —
-gateway-spawned sessions run in API-key mode), `CLAUDE_*`, `RETINUE_*` (minus
-`RETINUE_LITELLM_KEY`), `SPARQL_ENDPOINT_*`, `NEWS_*`, the two delivery-gate
+gateway-spawned sessions run in API-key mode), `CLAUDE_*` (minus
+`CLAUDE_REMOTE_GATEWAY_TOKEN`), `RETINUE_*` (minus `RETINUE_LITELLM_KEY`), `SPARQL_ENDPOINT_*`, `NEWS_*`, the two delivery-gate
 policy locations (`TRIAGE_MESSENGER_DIR`, `TRIAGE_EMAIL_WHITELIST_PATH` — named
 one by one, not by a prefix; the second is the e-mail policy file's path, whose
 variable name predates the whitelist's retirement), the
@@ -293,7 +293,8 @@ holds the token, so `email_client.py` proxies in every session.
 
 A deployment whose chamber scripts read variables the framework does not know
 names them in `RETINUE_SESSION_ENV_EXTRA` (comma- or space-separated; a
-trailing `*` admits a prefix, `MYCHAMBER_*`) — on the `retinue` service in its
+trailing `*` admits a prefix, `MYCHAMBER_*`; `CLAUDE_REMOTE_GATEWAY_TOKEN`
+is refused even there, with a warning) — on the `retinue` service in its
 override, where the variables themselves must be listed too, since the service
 no longer loads `.env` wholesale (`docker-compose.yml`, the `retinue` service,
 names what it passes). `python3 /workspace/scripts/session_env.py` prints the

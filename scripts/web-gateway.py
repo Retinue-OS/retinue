@@ -24540,8 +24540,15 @@ class Handler(BaseHTTPRequestHandler):
         if payload is None:
             self._send_json(400, {"error": "invalid JSON"})
             return
-        signin = payload.get("signin") or claude_auth.MAIN_SIGNIN
-        if not isinstance(signin, str) or signin not in claude_auth.signins():
+        # Only an absent (or null) name means the main sign-in: a false, 0 or
+        # [] is a malformed request, never a quiet start of the main flow.
+        signin = payload.get("signin")
+        if signin is None:
+            signin = claude_auth.MAIN_SIGNIN
+        if not isinstance(signin, str):
+            self._send_json(400, {"error": "the sign-in name must be a string"})
+            return
+        if signin not in claude_auth.signins():
             self._send_json(404, {"error": "unknown sign-in"})
             return
         # Behind a Claude-compatible gateway the main sign-in is unused; the
@@ -24567,8 +24574,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         # The sign-in is the one the attempt was started for, kept server-side;
         # a body that names another one is a confused page, not a choice.
-        signin = attempt.get("signin") or claude_auth.MAIN_SIGNIN
-        if payload.get("signin") not in (None, "", signin):
+        signin = attempt.get("signin")
+        if signin is None:
+            signin = claude_auth.MAIN_SIGNIN
+        named = payload.get("signin")
+        if named is not None and not isinstance(named, str):
+            self._send_json(400, {"ok": False, "error": "the sign-in name must be a string"})
+            return
+        if named not in (None, signin):
             self._send_json(400, {"ok": False, "error": "the sign-in attempt belongs to "
                                                         "another sign-in — start again"})
             return

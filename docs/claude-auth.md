@@ -381,7 +381,10 @@ reports a failed request without failing the sign-in (the stamp restarts the
 server anyway). `/claude-auth/status` carries the same data under `remote`.
 The first sign-in for the gateway is made the same way, on the same card; no
 console session is needed for it, and until it exists the monitor stays
-quiet about the remote sign-in — setup still to do is not an outage.
+quiet about the remote sign-in — setup still to do is not an outage. Any
+trace of a past sign-in ends that grace: the credential file, its backup or
+its sign-in stamp existing at all (even unreadable), or monitor state for it.
+A remote sign-in lost after it existed is reported like any outage.
 
 Console equivalents, for completeness (both write the same file):
 

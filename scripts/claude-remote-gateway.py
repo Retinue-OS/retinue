@@ -72,6 +72,12 @@ scripts/session_env.py keeps it out of every session):
                      "sessions", "restarts", "last_exit", "signin_state"}
     POST /restart   restart the server now (open remote sessions end)
 
+The supervisor itself sheds the container environment the entrypoint forks it
+with: it re-executes itself once on the same allowlist plus its control token
+(supervisor_env()), because a remote session runs as the same uid and could
+otherwise read the mailbox passwords and gateway keys from its
+/proc/<pid>/environ.
+
 Settings, all optional: CLAUDE_REMOTE_GATEWAY_NAME (the server's name in the
 app, default "Retinue"), CLAUDE_REMOTE_GATEWAY_CAPACITY (default 8),
 CLAUDE_REMOTE_GATEWAY_PERMISSION_MODE (default acceptEdits),
@@ -126,7 +132,12 @@ STRIP_NAMES = frozenset({
     # The control token (session_env excludes it already; kept here so the
     # guarantee does not hang on one list).
     "CLAUDE_REMOTE_GATEWAY_TOKEN",
+    # The supervisor's own re-exec marker (supervisor_env()).
+    "CLAUDE_REMOTE_GATEWAY_SCRUBBED",
 })
+# Set in the supervisor's environment once it has re-executed itself on
+# supervisor_env(), so it does so only once.
+SCRUBBED_MARKER = "CLAUDE_REMOTE_GATEWAY_SCRUBBED"
 # The audit proxy buffers Remote Control's inbound event stream.
 NO_PROXY_HOSTS = ("api.anthropic.com", "claude.ai", ".anthropic.com", ".claude.ai")
 
@@ -203,6 +214,35 @@ def build_env(source, config_dir: Path) -> dict[str, str]:
     # The pty `script` opens needs a terminal type; a daemon may have none.
     env.setdefault("TERM", "xterm-256color")
     return env
+
+
+def supervisor_env(source) -> dict[str, str]:
+    """The supervisor's own environment: what build_env() starts from (the
+    session allowlist minus the stripped names), plus the control token only
+    this process reads and the re-exec marker. The entrypoint forks it with the
+    whole container environment, and a remote session runs as the same uid and
+    can read /proc/<pid>/environ — which shows the environment the process was
+    exec'd with, so clearing os.environ would not hide it; _reexec_scrubbed()
+    execs again on this instead."""
+    env = session_env.build(source)
+    for name in list(env):
+        if name in STRIP_NAMES or name.startswith(STRIP_PREFIXES):
+            del env[name]
+    token = source.get("CLAUDE_REMOTE_GATEWAY_TOKEN")
+    if token is not None:
+        env["CLAUDE_REMOTE_GATEWAY_TOKEN"] = token
+    env[SCRUBBED_MARKER] = "1"
+    return env
+
+
+def _reexec_scrubbed() -> None:
+    """Replace this process with itself on supervisor_env(), once, before it
+    holds anything or serves a session."""
+    if os.environ.get(SCRUBBED_MARKER) == "1":
+        return
+    script = str(Path(__file__).resolve())
+    os.execve(sys.executable, [sys.executable, script, *sys.argv[1:]],
+              supervisor_env(os.environ))
 
 
 def server_command(settings: dict, claude_bin: str = "claude") -> list[str]:
@@ -326,6 +366,14 @@ def _expiry(path: Path) -> str:
     return "" if value in ("", "0") else value
 
 
+def _marker_expiry(path: Path) -> str:
+    """The backup's expiry as the `.restored-expiry` marker records it: "0"
+    when it has none, like the entrypoint watcher's `jq '… // "0"'` — never
+    blank, since a blank marker counts as no marker and would let the same
+    rejected backup be restored on every cycle."""
+    return _expiry(path) or "0"
+
+
 class CredentialGuard:
     """The entrypoint's credential watcher (scripts/entrypoint.sh,
     _start_credential_watcher), for the remote sign-in's file.
@@ -362,7 +410,7 @@ class CredentialGuard:
             tried = self.marker.read_text(encoding="utf-8").strip()
         except OSError:
             return False
-        return tried != "" and tried == _expiry(self.bak)
+        return tried != "" and tried == _marker_expiry(self.bak)
 
     def _backup(self) -> None:
         try:
@@ -395,7 +443,7 @@ class CredentialGuard:
             return "rejected"
         shutil.copy2(self.bak, self.cred)
         os.chmod(self.cred, 0o600)
-        self.marker.write_text(_expiry(self.bak) + "\n", encoding="utf-8")
+        self.marker.write_text(_marker_expiry(self.bak) + "\n", encoding="utf-8")
         self.empty = 0
         _log("remote credentials were cleared — restored from backup, restarting the server")
         return "restored"
@@ -464,23 +512,29 @@ class Supervisor:
 
     # -- state -----------------------------------------------------------
     def running(self) -> bool:
-        return self.proc is not None and self.proc.poll() is None
+        proc = self.proc
+        return proc is not None and proc.poll() is None
 
     def health(self) -> dict:
-        with self.lock:
-            running = self.running()
-            return {
-                "ok": True,
-                "running": running,
-                "pid": self.proc.pid if running else None,
-                "blocked": self.blocked,
-                "name": self.settings["name"],
-                "capacity": self.settings["capacity"],
-                "sessions": count_sessions(self.config_dir) if running else 0,
-                "restarts": self.restarts,
-                "last_exit": self.last_exit,
-                "signin_state": self.signin_state,
-            }
+        # No lock: a tick holds it through a pre-start credential refresh (up
+        # to a minute) or a stop (STOP_GRACE), and the web gateway gives
+        # /health 3 s. Each field is one atomic attribute read and the tick
+        # thread is their only writer; proc is read once so pid and running
+        # agree.
+        proc = self.proc
+        running = proc is not None and proc.poll() is None
+        return {
+            "ok": True,
+            "running": running,
+            "pid": proc.pid if running else None,
+            "blocked": self.blocked,
+            "name": self.settings["name"],
+            "capacity": self.settings["capacity"],
+            "sessions": count_sessions(self.config_dir) if running else 0,
+            "restarts": self.restarts,
+            "last_exit": self.last_exit,
+            "signin_state": self.signin_state,
+        }
 
     def request_restart(self, reason: str) -> None:
         # No lock: a tick may hold it for the seconds a stop takes, and the
@@ -704,4 +758,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    _reexec_scrubbed()
     sys.exit(main())

@@ -196,14 +196,29 @@ def main() -> int:
             status, body = _request(port, "POST", "/claude-auth/login/start",
                                     {"signin": str(tmp / "evil.json")})
             check(status == 404, f"a path as sign-in name is refused (got {status})")
-            status, body = _request(port, "POST", "/claude-auth/login/start", {"signin": 7})
-            check(status == 404, f"a non-string sign-in is refused (got {status})")
+            # Only an absent or null name means main; a falsy non-string must
+            # not slip through as the main sign-in.
+            for bad in (7, False, 0, [], {}):
+                status, body = _request(port, "POST", "/claude-auth/login/start",
+                                        {"signin": bad})
+                check(status == 400 and "attempt" not in body,
+                      f"a non-string sign-in {bad!r} is refused with 400 (got {status} {body})")
+            status, body = _request(port, "POST", "/claude-auth/login/start", {"signin": ""})
+            check(status == 404, f"an empty sign-in name is unknown, not main (got {status})")
+            status, body = _request(port, "POST", "/claude-auth/login/start", {"signin": None})
+            check(status == 200 and body.get("attempt"),
+                  f"a null sign-in name means main (got {status} {body})")
 
             # ── Main sign-in: unchanged behaviour ───────────────────────────
             status, body = _request(port, "POST", "/claude-auth/login/start")
             check(status == 200 and body.get("attempt") and body.get("url"),
                   f"main start without a body works (got {status} {body})")
             attempt = body.get("attempt")
+            for bad in (False, 0, [], ""):
+                status, body = _request(port, "POST", "/claude-auth/login/finish",
+                                        {"attempt": attempt, "code": "m1", "signin": bad})
+                check(status == 400 and not main_file.exists(),
+                      f"finish naming sign-in {bad!r} is refused (got {status} {body})")
             status, body = _request(port, "POST", "/claude-auth/login/finish",
                                     {"attempt": attempt, "code": "m1", "restart": True})
             check(status == 200 and body.get("ok") and body.get("restarting"),

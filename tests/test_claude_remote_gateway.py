@@ -24,6 +24,7 @@ import http.client
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -95,6 +96,76 @@ def test_build_env():
     env = crg.build_env({"PATH": "/usr/bin"}, Path("/cfg"))
     assert env["NO_PROXY"] == "api.anthropic.com,claude.ai,.anthropic.com,.claude.ai"
     print("ok: server env is the allowlist, direct to Anthropic, outside the audit proxy")
+
+
+def test_supervisor_env():
+    source = {
+        "PATH": "/usr/bin", "HOME": "/root", "NO_PROXY": "localhost",
+        "EMAIL_PASS": "pw", "EMAIL_PASS_WORK": "pw2", "SIGNAL_GATEWAY_KEY": "k",
+        "RETINUE_LITELLM_KEY": "lk", "ANTHROPIC_API_KEY": "sk-x",
+        "CLAUDECODE": "1", "CLAUDE_CRED_FILE": "/root/.claude/.credentials.json",
+        "CLAUDE_REMOTE_GATEWAY_ENABLED": "true", "CLAUDE_REMOTE_GATEWAY_TOKEN": "control",
+        "CLAUDE_REMOTE_GATEWAY_PORT": "8791", "CLAUDE_REMOTE_CONFIG_DIR": "/cfg",
+        "CLAUDE_OAUTH_CLIENT_ID": "cid", "CONVERSATION_BACKEND_TOKEN": "conv",
+    }
+    env = crg.supervisor_env(source)
+    for name in ("EMAIL_PASS", "EMAIL_PASS_WORK", "SIGNAL_GATEWAY_KEY",
+                 "RETINUE_LITELLM_KEY", "ANTHROPIC_API_KEY", "CLAUDECODE",
+                 "CLAUDE_CRED_FILE"):
+        assert name not in env, name
+    for name in ("PATH", "HOME", "NO_PROXY", "CLAUDE_REMOTE_GATEWAY_ENABLED",
+                 "CLAUDE_REMOTE_GATEWAY_TOKEN", "CLAUDE_REMOTE_GATEWAY_PORT",
+                 "CLAUDE_REMOTE_CONFIG_DIR", "CLAUDE_OAUTH_CLIENT_ID",
+                 "CONVERSATION_BACKEND_TOKEN"):
+        assert env[name] == source[name], name
+    assert env[crg.SCRUBBED_MARKER] == "1"
+    # The child built from the scrubbed environment loses the token and marker.
+    child = crg.build_env(env, Path("/cfg"))
+    assert "CLAUDE_REMOTE_GATEWAY_TOKEN" not in child
+    assert crg.SCRUBBED_MARKER not in child
+    print("ok: the supervisor's own environment is the allowlist plus its token")
+
+
+def test_supervisor_process_environ_is_scrubbed():
+    """End to end: the running gateway's /proc/<pid>/environ (the exec-time
+    environment a same-uid session can read) holds none of the secrets the
+    entrypoint's environment carried."""
+    if not Path("/proc/self/environ").exists() or not shutil.which("script"):
+        print("skip: needs /proc and `script`")
+        return
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    with tempfile.TemporaryDirectory() as d:
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": d,
+               "EMAIL_PASS": "pw-secret", "SIGNAL_GATEWAY_KEY": "key-secret",
+               "ANTHROPIC_API_KEY": "sk-secret",
+               "CLAUDE_REMOTE_GATEWAY_ENABLED": "true",
+               "CLAUDE_REMOTE_GATEWAY_TOKEN": "control",
+               "CLAUDE_REMOTE_GATEWAY_PORT": str(port),
+               "CLAUDE_REMOTE_CONFIG_DIR": str(Path(d) / "remote" / "config")}
+        proc = subprocess.Popen([sys.executable, str(SCRIPTS_DIR / "claude-remote-gateway.py")],
+                                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                try:
+                    if _call(port, "GET", "/health", "control")[0] == 200:
+                        break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                raise AssertionError("gateway did not come up")
+            raw = Path(f"/proc/{proc.pid}/environ").read_bytes()
+            names = {e.split(b"=", 1)[0].decode() for e in raw.split(b"\0") if e}
+            for name in ("EMAIL_PASS", "SIGNAL_GATEWAY_KEY", "ANTHROPIC_API_KEY"):
+                assert name not in names, name
+            assert "CLAUDE_REMOTE_GATEWAY_TOKEN" in names
+        finally:
+            proc.terminate()
+            proc.wait(timeout=20)
+    print("ok: the running supervisor's /proc environ carries no container secret")
 
 
 def test_command():
@@ -195,6 +266,33 @@ def test_credential_guard():
         g2 = crg.CredentialGuard(cred)
         assert g2.startup() == "restored" and crg._refresh_token(cred) == "rt-2"
     print("ok: credential guard follows the entrypoint watcher's protocol")
+
+
+def test_credential_guard_backup_without_expiry():
+    # No access-token expiry (absent or 0): the marker is the non-empty "0"
+    # the entrypoint watcher writes, so the rejected backup is restored once.
+    for expiry in (0, "absent"):
+        with tempfile.TemporaryDirectory() as d:
+            cred = Path(d) / ".credentials.json"
+            marker = Path(d) / ".credentials.json.restored-expiry"
+            _creds(cred, refresh="rt-1")
+            data = json.loads(cred.read_text())
+            if expiry == "absent":
+                del data["claudeAiOauth"]["expiresAt"]
+            else:
+                data["claudeAiOauth"]["expiresAt"] = expiry
+            cred.write_text(json.dumps(data))
+            g = crg.CredentialGuard(cred, cleared_ticks=1)
+            assert g.startup() is None
+            cred.write_text("{}")
+            assert g.tick() == "restored"
+            assert marker.read_text().strip() == "0", marker.read_text()
+            cred.write_text("{}")
+            results = [g.tick() for _ in range(5)]
+            assert results.count("rejected") == 1 and "restored" not in results, (expiry, results)
+            st = ca.credential_status(cred_file=cred)
+            assert st["backup_rejected"], (expiry, st)
+    print("ok: a backup without an expiry is restored once, then rejected")
 
 
 # ── supervisor ───────────────────────────────────────────────────────────────
@@ -315,6 +413,47 @@ def test_supervisor_lifecycle():
     print("ok: supervisor idles, starts, backs off, restarts on request and new sign-in")
 
 
+def test_health_answers_during_a_slow_start():
+    """A tick holds the supervisor lock through the pre-start credential
+    refresh (up to a minute); /health must not wait on it, since the web
+    gateway gives it 3 s and would report an outage."""
+    import threading
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        sup, popen, _clock = _supervisor(tmp)
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_refresh():
+            entered.set()
+            release.wait(30)
+            return {"action": "fresh"}
+
+        sup.refresh = slow_refresh
+        _creds(tmp / "config" / ".credentials.json")
+        ticker = threading.Thread(target=sup.tick, daemon=True)
+        ticker.start()
+        try:
+            assert entered.wait(10), "the tick never reached the refresh"
+            started = time.monotonic()
+            h = sup.health()
+            took = time.monotonic() - started
+            assert took < 1, f"health() waited {took:.1f}s on the tick"
+            assert h["running"] is False and h["blocked"] is None, h
+            sup.request_restart("during start")
+        finally:
+            release.set()
+            ticker.join(10)
+        try:
+            assert not ticker.is_alive() and sup.running() and len(popen.calls) == 1
+            assert sup.health()["pid"] == sup.proc.pid
+            sup.tick()
+            assert len(popen.calls) == 2 and sup.restarts == 1, \
+                "a restart requested during the start is not lost"
+        finally:
+            sup.stop()
+    print("ok: /health answers at once while a start waits on the refresh")
+
+
 # ── control API ──────────────────────────────────────────────────────────────
 
 def _call(port, method, path, token=None):
@@ -376,8 +515,30 @@ def test_wiring():
     start = entry.index("python3 /workspace/scripts/claude-remote-gateway.py &")
     web = entry.index("python3 /workspace/scripts/web-gateway.py &")
     assert start < web, "token minted and gateway forked before the web gateway"
-    block = entry[entry.rindex('case "${CLAUDE_REMOTE_GATEWAY_ENABLED:-}" in', 0, start):start]
+    block = entry[entry.rindex('remote_gw_flag="${CLAUDE_REMOTE_GATEWAY_ENABLED:-}"', 0, start):start]
     assert "export CLAUDE_REMOTE_GATEWAY_TOKEN" in block and "token_hex" in block
+    # The entrypoint starts the gateway for exactly the values
+    # claude_auth.remote_gateway_configured() accepts, or the dashboard shows
+    # a remote card for a gateway that never runs (or hides a running one).
+    pattern_end = block.index(")\n", block.index(" in\n")) + 1
+    probe = block[:pattern_end] + " echo on;; *) echo off;; esac\n"
+    for value in ("1", "true", "TRUE", "tRuE", "Yes", "ON", " on ", "\ttrue\n",
+                  "", "0", "false", "off", "no", "enabled", "y", "t rue"):
+        shell = subprocess.run(
+            ["bash", "-c", 'set -euo pipefail\n' + probe],
+            env={"PATH": os.environ.get("PATH", ""),
+                 "CLAUDE_REMOTE_GATEWAY_ENABLED": value},
+            capture_output=True, text=True, check=True).stdout.strip()
+        saved = os.environ.get("CLAUDE_REMOTE_GATEWAY_ENABLED")
+        os.environ["CLAUDE_REMOTE_GATEWAY_ENABLED"] = value
+        try:
+            python = "on" if crg.claude_auth.remote_gateway_configured() else "off"
+        finally:
+            if saved is None:
+                os.environ.pop("CLAUDE_REMOTE_GATEWAY_ENABLED")
+            else:
+                os.environ["CLAUDE_REMOTE_GATEWAY_ENABLED"] = saved
+        assert shell == python, (repr(value), shell, python)
     compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     retinue = compose[compose.index("\n  retinue:"):compose.index("\n  litellm:")]
     for name in ("CLAUDE_REMOTE_GATEWAY_ENABLED", "CLAUDE_REMOTE_GATEWAY_NAME",

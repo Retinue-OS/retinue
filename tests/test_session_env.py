@@ -240,6 +240,23 @@ def test_remote_gateway_token_is_dropped():
     assert "CLAUDE_REMOTE_GATEWAY_TOKEN" not in env
     assert not se.allowed("CLAUDE_REMOTE_GATEWAY_TOKEN", src)
     assert env["CLAUDE_REMOTE_GATEWAY_ENABLED"] == "true"
+    # Not even when the operator names it in the escape hatch, by name or by
+    # prefix: EXTRA admits configuration, not the framework's control
+    # credentials. Naming it warns once on stderr; a wildcard does not.
+    se._warned_denied.clear()
+    for extra in ("CLAUDE_REMOTE_GATEWAY_TOKEN", "CLAUDE_REMOTE_*"):
+        src = _source(RETINUE_SESSION_ENV_EXTRA=extra)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            env = se.build(src)
+            se.build(src)
+        assert "CLAUDE_REMOTE_GATEWAY_TOKEN" not in env, extra
+        assert not se.allowed("CLAUDE_REMOTE_GATEWAY_TOKEN", src), extra
+        if extra == "CLAUDE_REMOTE_GATEWAY_TOKEN":
+            assert err.getvalue().count("CLAUDE_REMOTE_GATEWAY_TOKEN") == 1, err.getvalue()
+            assert "rc-control" not in err.getvalue()
+        else:
+            assert err.getvalue() == "", err.getvalue()
     print("ok: the remote gateway's control token never reaches a session")
 
 
