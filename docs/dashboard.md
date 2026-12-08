@@ -1134,9 +1134,10 @@ from a follow-up in its companion — [chat-triage.md](chat-triage.md).
   and one a fast clock stamped a little ahead of the mark that read it stays
   read. An agent's own outbound message changes nothing: it is no reply.
 - On the page's rows a **swipe right marks as read** (on *Unread*), a
-  **partial swipe left reveals the tray** and a **full swipe left (or a
-  fling) archives** at once (on *Unread* and *Read*); on the *Archived* tab a
-  swipe right restores and a swipe left reveals the tray. The tray is the
+  **swipe left reveals the tray** (on *Unread* and *Read*; however far or
+  fast, a swipe left never archives — Archive is a tap on the tray); on the
+  *Archived* tab a swipe right restores and a swipe left reveals the tray.
+  The tray is the
   same on every tab and every channel — Star, on *Unread* Mark read, Archive
   and Mute (on *Archived* Restore and Mute or Unmute), Spam and Delete — with
   one exception: **Spam** is for mail threads only (a messenger has no junk
