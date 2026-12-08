@@ -316,7 +316,8 @@ pub fn is_secret(key: &str) -> bool {
     // Values that carry credentials under a neutral name: an
     // `x-litellm-api-key: Bearer …` header, a list of gateway URLs with
     // their tokens (docker-compose.override.example.yml).
-    const NAMES: [&str; 3] = ["DATABASE_URL", "ANTHROPIC_CUSTOM_HEADERS", "MESSENGER_GATEWAYS"];
+    // A secret calendar address works without any password.
+    const NAMES: [&str; 4] = ["DATABASE_URL", "ANTHROPIC_CUSTOM_HEADERS", "MESSENGER_GATEWAYS", "CALDAV_ICS_URL"];
     MARKS.iter().any(|m| key.contains(m)) || NAMES.contains(&key) || key.ends_with("_CUSTOM_HEADERS")
 }
 
@@ -412,7 +413,7 @@ mod tests {
         for k in ["RETINUE_DOMAIN", "SIGNAL_ACCOUNT", "COMPOSE_PROFILES"] {
             assert!(!is_secret(k), "{k}");
         }
-        for k in ["ANTHROPIC_CUSTOM_HEADERS", "MESSENGER_GATEWAYS"] {
+        for k in ["ANTHROPIC_CUSTOM_HEADERS", "MESSENGER_GATEWAYS", "CALDAV_ICS_URL"] {
             assert!(is_secret(k), "{k}");
         }
         assert!(looks_secret("x-litellm-api-key: Bearer sk-1"));

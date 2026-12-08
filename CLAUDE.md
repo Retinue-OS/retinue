@@ -326,6 +326,11 @@ The calendar is a gateway like a messenger, not a tool: credentials stay in
   approval URL the script prints as a labeled link; `--retract <id>` takes a
   queued event back before approval. Updating and deleting events are not
   supported — say so rather than improvising.
+- **A read-only calendar** (Google Calendar via its secret iCal address) is
+  read the same way, but `caldav-push.py` adds nothing there: it saves the
+  event as an `.ics` file and prints its path. Attach that file to your reply
+  (`--reply-attach`) and say it must be opened to import the event — the event
+  is not in the calendar until the user does.
 
 Endpoints, semantics (window inclusivity, recurrence expansion, which calendars
 a read spans) and configuration: README, "Calendar (CalDAV)".

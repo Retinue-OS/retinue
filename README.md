@@ -769,6 +769,26 @@ CALDAV_READ_DEFAULT_DAYS=30 # optional: window a read covers when it names no en
 CALDAV_READ_MAX_EVENTS=500  # optional: cap on events per read response (not per query)
 ```
 
+**Google Calendar, read only.** Google's CalDAV server takes OAuth only, not
+an app password ("Sign in with Google" is issue #489). Until then a Google
+calendar is connected through its *Secret address in iCal format* (Google
+Calendar → Settings → the calendar → Integrate calendar):
+
+```bash
+CALDAV_ICS_URL=https://calendar.google.com/calendar/ical/you%40gmail.com/private-…/basic.ics
+```
+
+It is used while `CALDAV_SERVER_URL` is unset. Reads (`/calendars`, `/events`,
+`/event`) come from that feed, downloaded at most every
+`CALDAV_ICS_CACHE_SECONDS` (300), with recurring events expanded as usual;
+`/calendars` reports `read_only: true` and no write target. `/create-event`
+writes nothing: it answers `{"status": "ics", "ics": …, "filename": …}`, the
+event as an `.ics` file (times in UTC), which `caldav-push.py` saves under
+`--ics-dir` (default `/tmp/retinue-events`) for the agent to attach to its
+reply. No send policy applies, since nothing reaches the calendar until the
+user imports the file. The address is a secret in itself: whoever has it
+reads the calendar.
+
 The containers run on UTC, so a deployment whose owner does not should name its
 zone — the approval page and the `/sends` index render every event time in it:
 

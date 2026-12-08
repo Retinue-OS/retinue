@@ -6,6 +6,11 @@ the calendar analogue of signal-push.py. Agents use it to put something on the
 user's real calendar ("add this to my agenda") instead of the old workarounds
 (a downloaded .ics file, an external "add to calendar" link).
 
+A read-only calendar (an iCal address, such as Google Calendar's secret
+address: CALDAV_ICS_URL) cannot be written to. Then the gateway hands the
+event back as an .ics file, which this script saves (--ics-dir) and names:
+attach it to the reply, and the user imports it.
+
 A timed event must state its zone: a bare 14:00 is ambiguous, and the gateway
 refuses it rather than guess. Prefer naming the zone with --tz (an IANA name
 such as Europe/Zurich) — the offset for that date, summer or winter time, is
@@ -34,6 +39,7 @@ import datetime
 import json
 import os
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -43,6 +49,7 @@ import send_origin
 
 DEFAULT_URL = os.environ.get("CALDAV_GATEWAY_CREATE_URL", "http://caldav-gateway:8094/create-event")
 TOKEN = os.environ.get("CALDAV_GATEWAY_TOKEN", "").strip()
+DEFAULT_ICS_DIR = os.environ.get("CALDAV_ICS_DIR") or os.path.join(tempfile.gettempdir(), "retinue-events")
 DEFAULT_TIMEOUT = float(os.environ.get("CALDAV_GATEWAY_TIMEOUT", "30"))
 
 
@@ -70,6 +77,21 @@ def _with_offset(value: str, zone) -> str:
     return value
 
 
+def _save_ics(body: dict, directory: str) -> str:
+    """Write the .ics file a read-only calendar handed back; return its path."""
+    name = os.path.basename(str(body.get("filename") or "event.ics")) or "event.ics"
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, name)
+    stem, ext = os.path.splitext(path)
+    n = 2
+    while os.path.exists(path):
+        path = f"{stem}-{n}{ext}"
+        n += 1
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(str(body.get("ics") or ""))
+    return path
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Create a calendar event via the caldav-gateway.")
     parser.add_argument("summary", nargs="?", default="", help="event title")
@@ -93,6 +115,9 @@ def main() -> int:
     parser.add_argument("--retract", metavar="REQUEST_ID",
                         help="retract a queued event you created (the id printed when it "
                              "was queued) before the user approves it; nothing is added")
+    parser.add_argument("--ics-dir", default=DEFAULT_ICS_DIR,
+                        help="where the .ics file of a read-only calendar's event goes "
+                             f"(default {DEFAULT_ICS_DIR})")
     parser.add_argument("--url", default=DEFAULT_URL, help=f"gateway create-event URL (default {DEFAULT_URL})")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="HTTP timeout in seconds")
     args = parser.parse_args()
@@ -158,6 +183,14 @@ def main() -> int:
             note = body.get("note", "")
             if note:
                 print(f"caldav-push: {note}")
+            return 0
+        if body.get("status") == "ics":
+            path = _save_ics(body, args.ics_dir)
+            print(f"caldav-push: this calendar is read only (an iCal address, such as Google "
+                  f"Calendar's): nothing was added. The event is in {path}")
+            print(f"caldav-push: attach that file to your reply (conversation-push.py "
+                  f"--reply-attach {path}, or --attach); the user opens it to import the "
+                  f"event into their calendar")
             return 0
         print(f"caldav-push: created (uid={body.get('event_uid', '?')})")
         return 0

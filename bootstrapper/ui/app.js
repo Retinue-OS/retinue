@@ -627,6 +627,7 @@ function messengerForm(gw, s, done) {
 }
 
 const CALDAV_PROVIDERS = [
+  { id: "google", name: "Google Calendar (read only)", google: true },
   { id: "icloud", name: "iCloud (Apple)", url: "https://caldav.icloud.com/", user: "your Apple Account e-mail address",
     password: ["At ", ["account.apple.com", "https://account.apple.com"], " → Sign-In and Security → App-Specific Passwords, make one named Retinue."] },
   { id: "fastmail", name: "Fastmail", url: "https://caldav.fastmail.com/", user: "your Fastmail address",
@@ -645,8 +646,9 @@ function linkify(parts) {
 }
 
 function caldavForm(gw, s, done) {
-  const guess = CALDAV_PROVIDERS.find((p) => p.url && s.url && s.url.startsWith(p.url.replace("YOUR-CLOUD/", ""))) ||
-    (s.url ? CALDAV_PROVIDERS.find((p) => p.id === "other") : null);
+  const guess = s.read_only ? CALDAV_PROVIDERS[0]
+    : CALDAV_PROVIDERS.find((p) => p.url && s.url && s.url.startsWith(p.url.replace("YOUR-CLOUD/", ""))) ||
+      (s.url ? CALDAV_PROVIDERS.find((p) => p.id === "other") : null);
   const provider = el("select", {}, el("option", { value: "", text: "Choose…" }),
     CALDAV_PROVIDERS.map((p) => el("option", { value: p.id, text: p.name, selected: guess && guess.id === p.id })));
   const url = el("input", { type: "url", value: s.url, placeholder: "https://…" });
@@ -656,21 +658,34 @@ function caldavForm(gw, s, done) {
   const how = el("p", { class: "muted" });
   const rule = sendRuleBox(s.send, "events to your calendar", "event");
   const result = el("div", {});
+  const icsUrl = el("input", { type: "password", autocomplete: "off",
+    placeholder: s.read_only ? "stored; paste a new one to replace it" : "https://calendar.google.com/calendar/ical/…/private-…/basic.ics" });
+  let caldavPart, googlePart;
   const pick = () => {
     const p = CALDAV_PROVIDERS.find((x) => x.id === provider.value);
+    if (caldavPart) {
+      caldavPart.hidden = !!(p && p.google);
+      googlePart.hidden = !(p && p.google);
+    }
+    if (p && p.google) return;
     how.replaceChildren(...(p ? linkify(p.password) : []));
     if (!p) return;
     if (!url.value || CALDAV_PROVIDERS.some((x) => x.url && x.url === url.value)) url.value = p.url;
     user.placeholder = p.user;
   };
   provider.addEventListener("change", pick);
-  pick();
   const check = async (btn) => {
     result.replaceChildren(el("p", { class: "muted", text: "Checking… (a few seconds)" }));
     const r = await act(btn, "gateways/caldav-check", {});
     if (!r) return result.replaceChildren();
     if (r.caldav !== "ok") {
       return result.replaceChildren(el("p", { class: "error", text: `Not yet: ${r.caldav}.` }));
+    }
+    if (r.read_only) {
+      return result.replaceChildren(el("div", { class: "card" },
+        el("p", {}, el("strong", { text: "Connected, read only." }),
+          ` Calendar "${r.calendars[0].name}", ${r.events} event(s) and series in it.`),
+        applyRow(null)));
     }
     const name = "cal-" + Math.random().toString(36).slice(2);
     const choices = [{ name: "The account's default calendar", id: "" }, ...r.calendars].map((c) => el("label", { class: "check" },
@@ -685,27 +700,54 @@ function caldavForm(gw, s, done) {
       applyRow(null)));
   };
   const save = async (btn, thenCheck) => {
-    const r = await act(btn, "gateways/setup", { service: gw.service, url: url.value, username: user.value, password: password.value, send: rule.value() });
+    const google = provider.value === "google";
+    const r = await act(btn, "gateways/setup", google
+      ? { service: gw.service, mode: "ics", ics_url: icsUrl.value }
+      : { service: gw.service, url: url.value, username: user.value, password: password.value, send: rule.value() });
     if (!r) return;
     password.value = "";
     password.placeholder = "stored; type a new one to replace it";
+    icsUrl.value = "";
+    if (google) icsUrl.placeholder = "stored; paste a new one to replace it";
     // The form stays open for the check: mark the card set up in place.
     const chip = btn.closest(".card").querySelector("h3 + .chip");
     if (chip) chip.replaceWith(el("span", { class: "chip ok", text: "set up" }));
     if (thenCheck) await check(btn);
   };
-  return el("div", {},
-    el("p", { text: "Retinue reads your calendar before it proposes a time, and adds events as you allow below. CalDAV is the standard most calendar services speak." }),
-    el("p", { class: "muted", text: "Google Calendar does not take app passwords over CalDAV, so it cannot be connected this way yet." }),
-    el("h4", { text: "1. Your calendar service" }), provider,
+  const buttons = (stored) => el("div", { class: "row" },
+    el("button", { class: "primary", type: "button", onclick: (e) => save(e.target, true) }, "Save and check"),
+    stored ? el("button", { type: "button", onclick: (e) => check(e.target) }, "Check") : null);
+  caldavPart = el("div", {},
     el("label", { text: "Calendar address (CalDAV)" }), url,
     el("h4", { text: "2. Your sign-in" }),
     el("label", { text: "User name" }), user,
     el("label", { text: "App password" }), password, how,
     el("div", {}, rule),
-    el("div", { class: "row" },
-      el("button", { class: "primary", type: "button", onclick: (e) => save(e.target, true) }, "Save and check"),
-      s.has_password ? el("button", { type: "button", onclick: (e) => check(e.target) }, "Check") : null),
+    buttons(s.has_password && !s.read_only));
+  // Google answers CalDAV only after "Sign in with Google" (issue #489).
+  // Until then: its secret iCal address, read only.
+  googlePart = el("div", {},
+    el("p", { text: "Google Calendar connects with a Google sign-in, which Retinue cannot do yet. Until then it can read your Google calendar through its secret address. New events come to you as a small file to import." }),
+    el("h4", { text: "2. The calendar's secret address" }),
+    stepList(
+      ["On a computer, open ", el("a", { href: "https://calendar.google.com/calendar/r/settings", target: "_blank", rel: "noopener", text: "Google Calendar's settings" }), "."],
+      "On the left, under Settings for my calendars, click your calendar.",
+      "Scroll to Integrate calendar. Copy the Secret address in iCal format (not the public address).",
+      "Paste it here."),
+    icsUrl,
+    el("p", { class: "muted", text: "Whoever has this address can read the calendar: it is stored like a password. If it ever leaks, reset it in the same place and paste the new one." }),
+    el("h4", { text: "3. How new events get in" }),
+    el("p", { text: "When Retinue adds an event, it sends you an .ics file in the chat. Open it:" }),
+    el("ul", {},
+      el("li", { text: "on an iPhone or iPad: tap it, then Add;" }),
+      el("li", { text: "on a computer: open it with your calendar program, or in Google Calendar: Settings → Import & export → Import;" }),
+      el("li", { text: "on Android: Google's calendar app does not open these files, so forward it to a computer or use a calendar app that imports .ics files." })),
+    buttons(s.read_only));
+  pick();
+  return el("div", {},
+    el("p", { text: "Retinue reads your calendar before it proposes a time, and adds events as you allow. CalDAV is the standard most calendar services speak." }),
+    el("h4", { text: "1. Your calendar service" }), provider,
+    caldavPart, googlePart,
     el("p", { class: "muted", text: "The check needs the calendar gateway built: Start Retinue once before it." }),
     result);
 }

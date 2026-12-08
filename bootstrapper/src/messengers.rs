@@ -169,6 +169,9 @@ pub fn get(env: &EnvFile, service: &str) -> Result<Value, String> {
                 "calendar": g("CALDAV_CALENDAR_ID"),
                 "send": category(&g("CALDAV_SEND_POLICY"), "account", &account),
                 "listed": listed_on_dashboard(&g("MESSENGER_GATEWAYS")),
+                // Read only, from an iCal address (Google Calendar's secret
+                // address): the gateway uses it while no CalDAV server is set.
+                "read_only": !g("CALDAV_ICS_URL").is_empty() && g("CALDAV_SERVER_URL").is_empty(),
             })
         }
     };
@@ -185,7 +188,7 @@ pub fn is_set_up(setup: &Value) -> bool {
         Some("signal") | Some("whatsapp") => has("number"),
         Some("telegram") => has("api_id") && setup["has_api_hash"] == true,
         Some("sms") => setup["enabled"] == true,
-        _ => has("url") && setup["has_password"] == true,
+        _ => (has("url") && setup["has_password"] == true) || setup["read_only"] == true,
     }
 }
 
@@ -303,6 +306,31 @@ pub fn save(env: &mut EnvFile, service: &str, body: &Value) -> Result<Vec<String
                 env.set("SMS_SEND_POLICY", &policy);
             }
         },
+        _ if s("mode") == "ics" => {
+            // Read only: the calendar's address in iCal format. It is a
+            // secret in itself (whoever has it reads the calendar).
+            let ics = s("ics_url");
+            if !ics.is_empty() {
+                if !ics.starts_with("https://") || ics.contains(char::is_whitespace) {
+                    return Err("the secret address starts with https:// (copy it whole from the calendar's settings)".into());
+                }
+                if ics.contains("/public/") {
+                    return Err("that is the public address: copy the secret address in iCal format instead".into());
+                }
+                env.set("CALDAV_ICS_URL", &ics);
+            }
+            if get_real(env, "CALDAV_ICS_URL").is_empty() {
+                return Err("paste the secret address in iCal format".into());
+            }
+            // The gateway reads the feed only while no CalDAV server is set.
+            for key in ["CALDAV_SERVER_URL", "CALDAV_USERNAME", "CALDAV_PASSWORD", "CALDAV_CALENDAR_ID"] {
+                env.unset(key);
+            }
+            ensure_token(env, "CALDAV_GATEWAY_TOKEN");
+            let token = env.get("CALDAV_GATEWAY_TOKEN").unwrap_or_default();
+            let gateways = enrol_calendar(&get_real(env, "MESSENGER_GATEWAYS"), &token)?;
+            env.set("MESSENGER_GATEWAYS", &gateways);
+        }
         _ => {
             let url = s("url");
             if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains(char::is_whitespace) {
@@ -314,6 +342,7 @@ pub fn save(env: &mut EnvFile, service: &str, body: &Value) -> Result<Vec<String
             }
             env.set("CALDAV_SERVER_URL", &url);
             env.set("CALDAV_USERNAME", &user);
+            env.unset("CALDAV_ICS_URL");
             if let Some(p) = body.get("password").and_then(Value::as_str).filter(|p| !p.trim().is_empty()) {
                 // App passwords shown in groups ("abcd-efgh-…" at Apple,
                 // "abcd efgh …" elsewhere) are typed in as one word, but the
@@ -351,6 +380,8 @@ def why(e):
     if "Authoriz" in name or "401" in text or "403" in text:
         return "the server refused the user name or the password: use an app password, and check the user name"
     if "NotFound" in name or "404" in text:
+        if env("CALDAV_ICS_URL", "") and not env("CALDAV_SERVER_URL", ""):
+            return "nothing found at that address: copy the secret address again (it changes when it is reset)"
         return "nothing found at that address: check the calendar address (the provider's help names it)"
     if isinstance(e, socket.gaierror) or "Name or service not known" in text or "NameResolution" in text:
         return "the server's name is not found: check the calendar address"
@@ -362,7 +393,18 @@ def why(e):
         return "the server cannot be reached: check the calendar address"
     return f"{name}: {text}"[:300]
 out = {"caldav": None, "calendars": []}
+ics = env("CALDAV_ICS_URL", "") if not env("CALDAV_SERVER_URL", "") else ""
 try:
+    if ics:
+        # Read only: download the feed and read its name.
+        import icalendar, urllib.request
+        with urllib.request.urlopen(urllib.request.Request(ics, headers={"User-Agent": "retinue-bootstrapper"}), timeout=20) as r:
+            cal = icalendar.Calendar.from_ical(r.read())
+        n = len(list(cal.walk("VEVENT")))
+        out.update(caldav="ok", read_only=True, events=n,
+                   calendars=[{"name": str(cal.get("X-WR-CALNAME") or "Calendar"), "id": "ics"}])
+        print(json.dumps(out))
+        raise SystemExit
     import caldav
     client = caldav.DAVClient(url=env("CALDAV_SERVER_URL", ""), username=env("CALDAV_USERNAME", ""),
                               password=env("CALDAV_PASSWORD", ""), timeout=20)
@@ -489,6 +531,26 @@ mod tests {
         assert_eq!(gws.len(), 2);
         assert_eq!(get(&env, "caldav-gateway").unwrap()["send"], "allow");
         assert!(save(&mut env, "caldav-gateway", &json!({"url": "caldav.icloud.com", "username": "x"})).is_err());
+    }
+
+    #[test]
+    fn google_read_only() {
+        let mut env = EnvFile::parse("CALDAV_SERVER_URL=https://caldav.icloud.com/\nCALDAV_USERNAME=u\nCALDAV_PASSWORD=p\n");
+        let public = "https://calendar.google.com/calendar/ical/me%40gmail.com/public/basic.ics";
+        assert!(save(&mut env, "caldav-gateway", &json!({"mode": "ics", "ics_url": public})).unwrap_err().contains("public"));
+        assert!(save(&mut env, "caldav-gateway", &json!({"mode": "ics"})).is_err());
+        let secret = "https://calendar.google.com/calendar/ical/me%40gmail.com/private-0123abcd/basic.ics";
+        save(&mut env, "caldav-gateway", &json!({"mode": "ics", "ics_url": secret})).unwrap();
+        assert_eq!(env.get("CALDAV_SERVER_URL"), None, "CalDAV would win over the feed");
+        assert_eq!(env.get("CALDAV_PASSWORD"), None);
+        let v = get(&env, "caldav-gateway").unwrap();
+        assert_eq!(v["read_only"], true);
+        assert!(is_set_up(&v));
+        // Saving again keeps the stored address; back to CalDAV drops it.
+        save(&mut env, "caldav-gateway", &json!({"mode": "ics"})).unwrap();
+        save(&mut env, "caldav-gateway", &json!({"url": "https://caldav.fastmail.com/", "username": "u", "password": "p"})).unwrap();
+        assert_eq!(env.get("CALDAV_ICS_URL"), None);
+        assert_eq!(get(&env, "caldav-gateway").unwrap()["read_only"], false);
     }
 
     #[test]

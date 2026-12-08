@@ -1395,6 +1395,9 @@ services:
       - .env
     environment:
       - CALDAV_SERVER_URL
+      # Read only, instead of a CalDAV server: an iCal address (Google
+      # Calendar's secret address). New events come back as .ics files.
+      - CALDAV_ICS_URL
       - CALDAV_USERNAME
       - CALDAV_PASSWORD
       # Optional: which calendar to write to (id/URL/display name). Unset =
