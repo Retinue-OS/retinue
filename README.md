@@ -971,6 +971,14 @@ gateway's server, never the `retinue` container; a restart of the container
 (for instance a main sign-in renewal) ends open remote sessions too
 ([`docs/claude-auth.md`](docs/claude-auth.md), "The second sign-in").
 
+What a remote session adds over a dashboard thread: it is interactive, so a
+tool or command the dashboard's unattended `claude -p` turns are not allowed
+(web search, a command outside the permission allowlist) is simply asked for
+in the app and approved there; you can set model and effort (`/model`,
+`/effort`) per session; and long, multi-step work keeps its context instead of
+starting fresh every turn. Use it whenever a dashboard turn says it lacks a
+permission or the job outgrows a few turns.
+
 ## Normal start
 
 After the first-time setup, start the system in remote-control mode (detached,
