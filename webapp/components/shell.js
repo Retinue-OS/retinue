@@ -14,11 +14,13 @@
 //     (endpoints(), selectEndpoint(id); openSettings takes a section), from
 //     RetinueShell/5 the keyboard members (keyboardStatus(),
 //     keyboardType(text, opts), keyboardKey(name, opts),
-//     keyboardSecret(opts), keyboardOpen(), keyboardCancel()), and from
-//     RetinueShell/6 placeCall(number);
+//     keyboardSecret(opts), keyboardOpen(), keyboardCancel()), from
+//     RetinueShell/6 placeCall(number), and from RetinueShell/8
+//     healthSyncForMessage(opts);
 //   - the shell dispatches `retinue-shell` window events, detail.type `wake`
 //     (the wake phrase), `home` (a Home press while the shell is in front),
-//     `health-sync` (a Health Connect sync started, done, failed or skipped),
+//     `health-sync` (a Health Connect sync started, done, failed or skipped;
+//     from RetinueShell/8 with the `id` of a message's sync),
 //     `endpoints` (the shell's endpoint list changed), `keyboard` (from
 //     RetinueShell/5: what became of a keyboard request) or `call` (what
 //     became of a placeCall).
@@ -247,6 +249,119 @@ export function onHealthSync(cb) {
   };
   window.addEventListener('retinue-shell', listener);
   return () => window.removeEventListener('retinue-shell', listener);
+}
+
+// ── A sync with every message (RetinueShell/8) ─────────────────────────────
+// When the user sends a message from the dashboard inside the shell, the
+// shell syncs Health Connect at once, in parallel with Ara's turn: the send
+// is never held back for it. The message carries the request's id
+// (`shell_health_sync`), so a turn that needs the phone's health data can
+// wait for exactly that sync (scripts/health-sync-wait.py), and every other
+// turn is as fast as before. healthSyncForMessage(optsJson) answers at once,
+// "started" or "skipped:<reason>"; the outcome follows as one final
+// `health-sync` event carrying the id, which this module relays to the
+// gateway (POST /shell-health-sync/<id>). The ids still waiting for theirs
+// are kept in sessionStorage, so an event that reaches another dashboard
+// page of this tab — the user navigated meanwhile — is relayed all the same.
+
+const HEALTH_SYNC_PENDING_KEY = 'retinue.shellHealthSync.pending';
+// An id nobody answered for this long is dropped (the shell sends exactly
+// one final event per id; one that never comes must not pile up).
+const HEALTH_SYNC_PENDING_MAX_MS = 10 * 60 * 1000;
+// A final event can beat the message itself to the gateway, which then does
+// not know the id yet (404): the report is tried again after these delays.
+const HEALTH_SYNC_RETRY_MS = [1000, 3000, 8000];
+const HEALTH_SYNC_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+const HEALTH_SYNC_FINAL = new Set(['done', 'error', 'skipped']);
+
+export function canHealthSyncForMessage() {
+  const s = typeof window !== 'undefined' ? window.RetinueShell : null;
+  return !!s && typeof s.healthSyncForMessage === 'function';
+}
+
+function healthSyncPending() {
+  try {
+    const raw = JSON.parse(sessionStorage.getItem(HEALTH_SYNC_PENDING_KEY) || '{}');
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const now = Date.now();
+    const out = {};
+    for (const [id, at] of Object.entries(raw)) {
+      if (HEALTH_SYNC_ID_RE.test(id) && Number.isFinite(at) && now - at < HEALTH_SYNC_PENDING_MAX_MS) out[id] = at;
+    }
+    return out;
+  } catch (_e) { return {}; }
+}
+
+function setHealthSyncPending(map) {
+  try {
+    if (Object.keys(map).length) sessionStorage.setItem(HEALTH_SYNC_PENDING_KEY, JSON.stringify(map));
+    else sessionStorage.removeItem(HEALTH_SYNC_PENDING_KEY);
+  } catch (_e) { /* ignore */ }
+}
+
+function newHealthSyncId() {
+  try {
+    if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
+  } catch (_e) { /* fall through */ }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+// Ask the shell for a sync on behalf of a message about to be sent. Returns
+// the request's id when the shell started (or queued) one — the caller puts
+// it in the message as `shell_health_sync: {id}` — and null otherwise: no
+// shell, an older one, or a sync it skipped (disabled for this endpoint, no
+// permission, …), for which nothing is sent. Never throws, never waits.
+export function requestMessageHealthSync() {
+  if (!canHealthSyncForMessage()) return null;
+  const id = newHealthSyncId();
+  // Kept before the call: the final event may come quickly.
+  const pending = healthSyncPending();
+  pending[id] = Date.now();
+  setHealthSyncPending(pending);
+  const [called, result] = shellInvoke('healthSyncForMessage', JSON.stringify({ id }));
+  if (called && String(result) === 'started') return id;
+  const after = healthSyncPending();
+  delete after[id];
+  setHealthSyncPending(after);
+  return null;
+}
+
+// Report a final `health-sync` event `d` for a pending id to the gateway.
+// True once the gateway took it (or refused it for good); the id is then
+// dropped. `fetchImpl` and `wait` are seams for the tests.
+export async function relayHealthSync(d, fetchImpl = (typeof fetch === 'function' ? fetch : null),
+  wait = (ms) => new Promise((r) => setTimeout(r, ms))) {
+  if (!d || d.type !== 'health-sync' || !HEALTH_SYNC_FINAL.has(d.state)) return false;
+  const id = typeof d.id === 'string' ? d.id : '';
+  if (!id || !(id in healthSyncPending()) || !fetchImpl) return false;
+  const body = { state: d.state };
+  if (d.state === 'done' && Number.isFinite(d.count)) body.count = d.count;
+  if (d.state === 'error' && d.error) body.error = String(d.error).slice(0, 200);
+  if (d.state === 'skipped' && d.reason) body.reason = String(d.reason).slice(0, 64);
+  let settled = false;
+  for (let i = 0; i <= HEALTH_SYNC_RETRY_MS.length && !settled; i++) {
+    if (i) await wait(HEALTH_SYNC_RETRY_MS[i - 1]);
+    try {
+      const res = await fetchImpl(`/shell-health-sync/${encodeURIComponent(id)}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body), keepalive: true,
+      });
+      // 404: the message has not reached the gateway yet — or never will;
+      // anything else but a 5xx is final either way.
+      if (res && (res.ok || (res.status !== 404 && res.status < 500))) settled = true;
+    } catch (_e) { /* offline: tried again */ }
+  }
+  const after = healthSyncPending();
+  delete after[id];
+  setHealthSyncPending(after);
+  return settled;
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('retinue-shell', (e) => {
+    const d = e && e.detail;
+    if (d && d.type === 'health-sync' && d.id && HEALTH_SYNC_FINAL.has(d.state)) relayHealthSync(d);
+  });
 }
 
 // ── Keyboard (RetinueShell/5) ──────────────────────────────────────────────

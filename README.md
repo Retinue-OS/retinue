@@ -702,7 +702,9 @@ that gap:
   recovery in the same thread quietly (no push, no unread badge), then
   archives and mutes that thread — it is obsolete — unless the user starred it. Tunables (all optional):
   `GATEWAY_MONITOR_INTERVAL`, `GATEWAY_MONITOR_FAILURES`,
-  `GATEWAY_MONITOR_REMIND_SECONDS`, `GATEWAY_MONITOR_IGNORE` (comma-separated
+  `GATEWAY_MONITOR_REMIND_SECONDS`, `GATEWAY_MONITOR_UNFILED_SECONDS` (how long
+  a mail the mail gateway sent may lack its copy in the Sent folder before a
+  notice says so; default 1 h), `GATEWAY_MONITOR_IGNORE` (comma-separated
   slugs to skip, e.g. a deliberately unlinked channel). It watches the same
   registry `/sends` uses — the built-in channels named in
   `MESSENGER_BUILTIN_CHANNELS` (default: all five — SMS only where

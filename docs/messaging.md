@@ -772,6 +772,17 @@ draft — the backend tells the gateway whose mail it was
 so the bubble says *Ara* rather than *mail client*. A retraction of the wrong
 kind finds nothing: the id says which queue.
 
+The second queue lives in a mailbox, so reading it is an IMAP round trip — and
+a mail server having a bad day once held every `/sends` page with it (the
+list, each approval page's *Skip* target, the status poll after an approval),
+though the gateway's own entries answer in milliseconds. Each account's Drafts
+scan now runs in a worker of its own; a page waits for all of them together at
+most `SENDS_IMAP_WAIT_SECONDS` (2) and otherwise shows that account's last
+scan, the worker refreshing it for the next view (one scan per account at a
+time). Every `email_client.py` IMAP connection carries a socket timeout,
+`EMAIL_IMAP_TIMEOUT_SECONDS` (60), so a server that stops answering fails the
+call rather than holding it.
+
 ### The model trim
 
 A mail the deterministic trim left `wanting` gets one router-tier turn the

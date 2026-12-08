@@ -28,7 +28,7 @@ suffixes below. Deployments whose chamber scripts read variables the framework
 does not know about name them in RETINUE_SESSION_ENV_EXTRA (comma-separated;
 a trailing `*` admits a prefix) instead of editing this file.
 
-Seven per-session values are never inherited, whatever the source holds:
+Nine per-session values are never inherited, whatever the source holds:
 RETINUE_SESSION_MODEL (the model stamp scripts/memory.py records; a stale one
 would mislabel a session), RETINUE_ESCALATE_FILE (Ara junior's escape hatch,
 docs/model-routing.md), RETINUE_REPLY_ATTACHMENTS_FILE (the manifest a
@@ -40,9 +40,12 @@ are linked to, docs/messaging.md), RETINUE_ARRIVAL_TURN (the token that
 tells the web gateway a chat-flags call comes from the arrival turn it was
 minted for, docs/dashboard.md) and RETINUE_USER_TURN (its counterpart for a
 dashboard thread's turn: the proof that a chat-flags call is on the user's
-word) — the spawner sets them per spawn through the `model`,
-`escalate_file`, `reply_attachments_file`, `reply_shell_actions_file`,
-`thread_id`, `arrival_turn` and `user_turn` arguments, so a session another
+word), RETINUE_SHELL_HEALTH_SYNC and RETINUE_SHELL_HEALTH_SYNC_DIR (the
+phone's health sync the user's message started, and where its record is,
+for scripts/health-sync-wait.py) — the spawner sets them per spawn through
+the `model`, `escalate_file`, `reply_attachments_file`,
+`reply_shell_actions_file`, `thread_id`, `arrival_turn`, `user_turn`,
+`shell_health_sync` and `shell_health_sync_dir` arguments, so a session another
 session spawns through build() never carries its spawner's.
 
 What this does NOT do: a session runs as the same uid as the daemons, so it can
@@ -90,6 +93,9 @@ SESSION_ENV_NAMES: frozenset[str] = frozenset({
     # Where the chambers are (scripts/memory.py, news-fetch.py, refresh.py,
     # triage_policy.py, recurring-projects.py, chamber refresh commands).
     "CHAMBERS_DIR", "CHAMBERS_MANIFEST", "CHAMBERS_ROOT", "CHAMBER_DIR",
+    # Where the letterbox is (scripts/letterbox.py), for health-sync-wait.py,
+    # which waits for an upload to be filed from it.
+    "LETTERBOX_DIR",
     # Capability tokens and the in-container service URLs they authorise
     # against. A token lets a session *ask* a framework service (send this
     # mail, open this thread, file this news item); the service still applies
@@ -186,7 +192,8 @@ SESSION_ENV_EXCLUDED: frozenset[str] = frozenset({"RETINUE_LITELLM_KEY"})
 _PER_SPAWN: tuple[str, ...] = ("RETINUE_SESSION_MODEL", "RETINUE_ESCALATE_FILE",
                                "RETINUE_REPLY_ATTACHMENTS_FILE",
                                "RETINUE_REPLY_SHELL_ACTIONS_FILE", "RETINUE_THREAD_ID",
-                               "RETINUE_ARRIVAL_TURN", "RETINUE_USER_TURN")
+                               "RETINUE_ARRIVAL_TURN", "RETINUE_USER_TURN",
+                               "RETINUE_SHELL_HEALTH_SYNC", "RETINUE_SHELL_HEALTH_SYNC_DIR")
 
 EXTRA_VAR = "RETINUE_SESSION_ENV_EXTRA"
 
@@ -243,6 +250,8 @@ def build(source: Mapping[str, str] | None = None, *, model: str = "",
           thread_id: str | None = None,
           arrival_turn: str | None = None,
           user_turn: str | None = None,
+          shell_health_sync: str | None = None,
+          shell_health_sync_dir: "str | os.PathLike[str] | None" = None,
           ) -> dict[str, str]:
     """Return the environment for one spawned session.
 
@@ -269,6 +278,11 @@ def build(source: Mapping[str, str] | None = None, *, model: str = "",
     for it, as RETINUE_USER_TURN: that turn's proof, which chat-flags.py
     sends too, so the web gateway can tell a call on the user's word from
     one an arrival turn made without its token.
+    `shell_health_sync` is the id of the phone's health sync the user's
+    message started (RetinueShell/8), as RETINUE_SHELL_HEALTH_SYNC, and
+    `shell_health_sync_dir` the directory its record is in, as
+    RETINUE_SHELL_HEALTH_SYNC_DIR (scripts/health-sync-wait.py); both only
+    for the dashboard turn that answers that message.
 
     E-mail goes through the gateway's backend: whenever the spawner holds the
     EMAIL_BACKEND_TOKEN (the entrypoint always mints one in remote-control
@@ -293,6 +307,10 @@ def build(source: Mapping[str, str] | None = None, *, model: str = "",
         env["RETINUE_ARRIVAL_TURN"] = arrival_turn
     if user_turn:
         env["RETINUE_USER_TURN"] = user_turn
+    if shell_health_sync:
+        env["RETINUE_SHELL_HEALTH_SYNC"] = shell_health_sync
+        if shell_health_sync_dir is not None:
+            env["RETINUE_SHELL_HEALTH_SYNC_DIR"] = str(shell_health_sync_dir)
     if env.get("EMAIL_BACKEND_TOKEN"):
         port = env.get("WEB_GATEWAY_PORT", "8080")
         env["EMAIL_BACKEND_URL"] = f"http://localhost:{port}/internal/email"
