@@ -70,7 +70,10 @@ nothing new.
   the egress log. Its sessions also bypass a Claude-compatible gateway's
   logging, fallback and tier pins, and run with the tool permissions of the
   gateway's permission mode on whatever is typed in the Claude app — anyone
-  signed in to that Claude account can drive them. Its control API listens
+  signed in to that Claude account can drive them. They also load the
+  claude.ai account's MCP connectors (off in every other session), whose
+  mail and messenger tools are not bound by Retinue's send policies; each
+  such tool call is approved in the app. Its control API listens
   on loopback only and requires `CLAUDE_REMOTE_GATEWAY_TOKEN` on every
   request (the gateway refuses to start without one); the token is kept out
   of every session's environment, though, like every daemon secret, a

@@ -268,6 +268,24 @@ started in the app, on the gateway's server. A `claude -p` a tool starts
 inside a remote session inherits the server's `CLAUDE_CONFIG_DIR` and so runs
 on the remote sign-in.
 
+**MCP connectors.** The connectors configured on the claude.ai account
+(mail, messengers, smart home, custom remote MCP servers) are **on** in remote
+sessions and **off** everywhere else. The switch, `disableClaudeAiConnectors`,
+lives in the main config dir's user settings (`/root/.claude/settings.json`,
+set by the entrypoint), not in the project's `.claude/settings.json`: project
+settings also apply to remote sessions (they run in `/workspace`) and cannot
+be overridden there, not even with the server's `--settings`. The gateway
+seeds `false` into its own config dir. Remote sessions are interactive: each
+connector tool call is approved in the app, which is also why a connector's
+mail or messenger tools there are not bound by Retinue's send policies. A
+connector that needs its own sign-in on claude.ai shows as failed until that
+is done there. What Claude Code does not offer in a Remote Control session at
+all: adding or toggling MCP servers from the app (the "+ → Connectors"
+switches answer "MCP servers are loaded only from the verified startup config
+on this machine"), and the app's device tools, such as the browser or
+control of the computer the app runs on. Those stay with sessions the app
+runs itself.
+
 ## The monitor (`scripts/claude-auth-monitor.py`)
 
 Forked by the entrypoint alongside the messenger gateway monitor; it costs no

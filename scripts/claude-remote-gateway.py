@@ -254,7 +254,9 @@ def prepare_config_dir(config_dir: Path, workdir: Path, main_config_dir: Path) -
       Anything else in the file is Claude Code's and stays.
     - settings.json: the main config dir's settings (enabled plugins, the
       marketplace) merged over the remote one's, so a plugin the entrypoint
-      enables for the agents is enabled here too.
+      enables for the agents is enabled here too — except
+      `disableClaudeAiConnectors`, always false here: the claude.ai account
+      connectors are on in remote sessions.
     - plugins/, skills/: symlinks to the main config dir's, so the plugin
       cache the entrypoint maintains is shared, not duplicated.
     """
@@ -288,6 +290,10 @@ def prepare_config_dir(config_dir: Path, workdir: Path, main_config_dir: Path) -
         settings_path = config_dir / "settings.json"
         current = _read_json(settings_path) or {}
         merged = {**current, **main_settings}
+        # The agents' sessions keep claude.ai connectors off (entrypoint);
+        # remote sessions are interactive, the owner approves each tool call,
+        # so the connectors of the claude.ai account are offered here.
+        merged["disableClaudeAiConnectors"] = False
         if merged != current:
             _write_json(settings_path, merged)
             changes.append("settings.json")

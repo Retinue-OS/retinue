@@ -134,7 +134,8 @@ def test_prepare_config_dir():
         (main / "plugins").mkdir(parents=True)
         (main / "skills").mkdir()
         (main / "settings.json").write_text(json.dumps(
-            {"enabledPlugins": {"x@retinue": True}, "extraKnownMarketplaces": {"retinue": {}}}))
+            {"enabledPlugins": {"x@retinue": True}, "extraKnownMarketplaces": {"retinue": {}},
+             "disableClaudeAiConnectors": True}))
         cfg = d / "remote" / "config"
         cfg.mkdir(parents=True)
         (cfg / ".claude.json").write_text(json.dumps(
@@ -149,8 +150,10 @@ def test_prepare_config_dir():
         assert state["projects"]["/workspace"] == {"allowedTools": ["Bash"],
                                                    "hasTrustDialogAccepted": True}
         settings = json.loads((cfg / "settings.json").read_text())
+        # The agents' connector switch is not inherited: connectors are on here.
         assert settings == {"own": 1, "enabledPlugins": {"x@retinue": True},
-                            "extraKnownMarketplaces": {"retinue": {}}}, settings
+                            "extraKnownMarketplaces": {"retinue": {}},
+                            "disableClaudeAiConnectors": False}, settings
         assert (cfg / "plugins").resolve() == (main / "plugins").resolve()
         assert oct((cfg / ".claude.json").stat().st_mode & 0o777) == "0o600"
         assert crg.prepare_config_dir(cfg, Path("/workspace"), main) == []
@@ -382,6 +385,13 @@ def test_wiring():
                  "CLAUDE_REMOTE_GATEWAY_PORT", "CLAUDE_REMOTE_GATEWAY_TOKEN",
                  "CLAUDE_REMOTE_CONFIG_DIR"):
         assert f"      - {name}\n" in retinue, name
+    # claude.ai connectors: off for the agents via the main config dir's user
+    # settings (set before any session is forked), never in the project
+    # settings, which remote sessions share and could not override.
+    project = json.loads((REPO_ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    assert "disableClaudeAiConnectors" not in project
+    switch = entry.index('data["disableClaudeAiConnectors"] = True')
+    assert switch < start and switch < web
     print("ok: entrypoint and compose wire the gateway into the retinue container")
 
 

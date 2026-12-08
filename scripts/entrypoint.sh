@@ -57,6 +57,36 @@ python3 /workspace/scripts/migrate-triage.py --step snapshot \
 # that settings scope.)
 export CLAUDE_CODE_DISABLE_AUTO_MEMORY=1
 
+# claude.ai account connectors (the MCP servers configured on the owner's
+# claude.ai account: mail, messengers, smart home …) stay out of every
+# unattended session this container spawns: their tool schemas inflate the
+# prompt-cache prefix, and mail and messengers go through Retinue's own
+# channels and send policies. The switch lives in the main config dir's user
+# settings rather than in the project's .claude/settings.json, so it covers
+# the dashboard, the scheduler and Ask-Ara but not the Claude Code remote
+# gateway, whose interactive sessions run on a config dir of their own and
+# offer the connectors (docs/claude-auth.md, "The second sign-in").
+python3 - "${CLAUDE_CONFIG_DIR:-/root/.claude}/settings.json" <<'PY' \
+  || echo "[entrypoint][warn] could not switch off claude.ai connectors in the user settings" >&2
+import json, os, sys
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+except FileNotFoundError:
+    data = {}
+if not isinstance(data, dict):
+    raise SystemExit("settings.json is not a JSON object")
+if data.get("disableClaudeAiConnectors") is not True:
+    data["disableClaudeAiConnectors"] = True
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
+PY
+
 # ── Ensure egress-audit CA exists (auto-generate if missing) ────────
 # The MITM proxy needs a CA. Generating it at container start means a
 # deployment can update to a version that includes egress auditing without
