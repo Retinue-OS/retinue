@@ -716,6 +716,191 @@ def test_ensure_fresh_never_raises():
         assert any("refresh on its own" in line for line in logged)
 
 
+# ── Named sign-ins (main + the remote gateway's own) ─────────────────────────
+
+_SIGNIN_ENV = ("CLAUDE_REMOTE_GATEWAY_URL", "CLAUDE_REMOTE_GATEWAY_ENABLED",
+               "CLAUDE_REMOTE_GATEWAY_PORT",
+               "CLAUDE_REMOTE_CONFIG_DIR", "ANTHROPIC_BASE_URL",
+               "RETINUE_GATEWAY_USES_CLAUDE_OAUTH")
+
+
+@contextmanager
+def _signin_env(**values):
+    """Pin the sign-in-related environment for a test, restoring it after."""
+    saved = {k: os.environ.pop(k, None) for k in _SIGNIN_ENV}
+    os.environ.update({k: v for k, v in values.items() if v is not None})
+    try:
+        yield
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+
+
+def test_signins_lists_only_main_without_the_remote_gateway():
+    with _signin_env():
+        assert not ca.remote_gateway_configured()
+        assert ca.signins() == {"main": ca.CRED_FILE}
+        assert ca.cred_file_for() == ca.CRED_FILE
+        assert ca.cred_file_for("main") == ca.CRED_FILE
+
+
+def test_remote_gateway_gate():
+    for env, expected in (({}, False),
+                          # The URL only overrides where the control API is
+                          # reached; it switches nothing on.
+                          ({"CLAUDE_REMOTE_GATEWAY_URL": "http://127.0.0.1:9"}, False),
+                          ({"CLAUDE_REMOTE_GATEWAY_ENABLED": "true"}, True),
+                          ({"CLAUDE_REMOTE_GATEWAY_ENABLED": "1"}, True),
+                          ({"CLAUDE_REMOTE_GATEWAY_ENABLED": "false"}, False),
+                          ({"CLAUDE_REMOTE_GATEWAY_ENABLED": ""}, False)):
+        with _signin_env(**env):
+            assert ca.remote_gateway_configured() is expected, env
+
+
+def test_remote_gateway_gate_ignores_the_model_gateway():
+    """The deployment's other sessions going through a Claude-compatible
+    gateway (oauth_in_use() and remote_control_available() both False) is
+    exactly the case the remote gateway exists for — it must not hide it."""
+    with _signin_env(ANTHROPIC_BASE_URL="http://litellm:4000",
+                     CLAUDE_REMOTE_GATEWAY_ENABLED="true"):
+        assert not ca.oauth_in_use() and not ca.remote_control_available()
+        assert ca.remote_gateway_configured()
+        assert list(ca.signins()) == ["main", "remote"]
+        assert ca.signin_uses_oauth("remote")
+        assert not ca.signin_uses_oauth("main")
+
+
+def test_remote_cred_file_default_and_override():
+    with _signin_env(CLAUDE_REMOTE_GATEWAY_ENABLED="true"):
+        assert ca.cred_file_for("remote") == \
+            Path(ca.REMOTE_CONFIG_DIR_DEFAULT) / ".credentials.json"
+        assert not str(ca.cred_file_for("remote")).startswith(str(ca.CRED_FILE.parent) + "/")
+    with tempfile.TemporaryDirectory() as d, \
+            _signin_env(CLAUDE_REMOTE_CONFIG_DIR=d,
+                        CLAUDE_REMOTE_GATEWAY_ENABLED="yes"):
+        assert ca.cred_file_for("remote") == Path(d) / ".credentials.json"
+        assert ca.signins()["remote"] == Path(d) / ".credentials.json"
+    # Resolvable without the gate: the console's --signin remote works where
+    # the gateway has been switched off again.
+    with _signin_env():
+        assert ca.cred_file_for("remote").name == ".credentials.json"
+
+
+def test_remote_gateway_address():
+    with _signin_env():
+        assert ca.remote_gateway_port() == 8790
+        assert ca.remote_gateway_url() == "http://127.0.0.1:8790"
+    with _signin_env(CLAUDE_REMOTE_GATEWAY_PORT="9123"):
+        assert ca.remote_gateway_url() == "http://127.0.0.1:9123"
+    for bad in ("x", "0", "70000"):
+        with _signin_env(CLAUDE_REMOTE_GATEWAY_PORT=bad):
+            assert ca.remote_gateway_port() == 8790, bad
+    with _signin_env(CLAUDE_REMOTE_GATEWAY_URL="http://example.invalid:1/"):
+        assert ca.remote_gateway_url() == "http://example.invalid:1"
+
+
+def test_note_signin_writes_a_stamp_beside_the_file():
+    with tempfile.TemporaryDirectory() as d:
+        cred = Path(d) / "cfg" / ".credentials.json"
+        before = time.time()
+        ca.note_signin(cred)
+        stamp = ca.signin_stamp(cred)
+        assert stamp == Path(d) / "cfg" / ".credentials.json.signed-in"
+        assert stamp.stat().st_mtime >= before - 1
+
+
+def test_unknown_signin_is_refused():
+    for bad in ("", "other", "../main", "MAIN"):
+        try:
+            ca.cred_file_for(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted sign-in name {bad!r}")
+
+
+def test_ensure_fresh_resolves_the_remote_signin_and_bypasses_the_model_gateway():
+    """The remote sign-in is refreshed in its own file, under its own locks,
+    even where the main one is gateway mode and skipped; the main file is
+    never touched."""
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        main_cred = _cfg(tmp) / ".credentials.json"
+        _write(main_cred, expires_at=NOW + 60_000)
+        remote_dir = tmp / "claude-remote" / "config"
+        remote_cred = remote_dir / ".credentials.json"
+        _write(remote_cred, expires_at=NOW + 60_000)
+        main_before = main_cred.read_text()
+        saved_main = ca.CRED_FILE
+        ca.CRED_FILE = main_cred
+        ep = _Endpoint()
+        try:
+            with _signin_env(ANTHROPIC_BASE_URL="http://litellm:4000",
+                             CLAUDE_REMOTE_CONFIG_DIR=str(remote_dir)):
+                res_main = ca.ensure_fresh_credentials(
+                    now=NOW, ahead_seconds=900, wait_seconds=5, http_post=ep,
+                    log=lambda m: None)
+                res_remote = ca.ensure_fresh_credentials(
+                    now=NOW, ahead_seconds=900, wait_seconds=5, http_post=ep,
+                    log=lambda m: None, signin="remote")
+        finally:
+            ca.CRED_FILE = saved_main
+        assert res_main["action"] == "gateway", res_main
+        assert res_remote["action"] == "refreshed", res_remote
+        assert len(ep.calls) == 1
+        assert json.loads(remote_cred.read_text())["claudeAiOauth"]["refreshToken"] == "rt2"
+        assert main_cred.read_text() == main_before
+        assert (remote_dir / ".credentials.json.lock").exists()
+        assert not (main_cred.parent / ".credentials.json.lock").exists()
+        # The CLI's own refresh locks are scoped to the remote config dir.
+        assert ca.cli_refresh_locks(remote_cred)[0] == remote_dir / ".oauth_refresh.lock"
+
+
+def test_ensure_fresh_with_an_unknown_signin_never_raises():
+    res = ca.ensure_fresh_credentials(signin="nope", log=lambda m: None)
+    assert res["action"] == "failed" and "nope" in res["reason"], res
+
+
+def test_cli_signin_option():
+    """status/login/refresh take --signin; an unknown name is a usage error,
+    and the default stays the main sign-in."""
+    import io
+    from contextlib import redirect_stdout, redirect_stderr
+    with tempfile.TemporaryDirectory() as d:
+        remote_dir = Path(d) / "remote"
+        _write(remote_dir / ".credentials.json", refresh_expires_at=NOW + 20 * DAY)
+        with _signin_env(CLAUDE_REMOTE_CONFIG_DIR=str(remote_dir)):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = ca.main(["status", "--signin", "remote"])
+            text = out.getvalue()
+            assert "sign-in:         remote" in text, text
+            assert str(remote_dir / ".credentials.json") in text, text
+            assert "configured:      no" in text, text
+            assert rc in (0, 1)
+            seen = []
+            saved = dict(ca._CLI_COMMANDS)
+            ca._CLI_COMMANDS.update({k: (lambda s, k=k: seen.append((k, s)) or 0)
+                                     for k in saved})
+            try:
+                assert ca.main([]) == 0
+                assert ca.main(["refresh", "--signin", "remote"]) == 0
+                assert ca.main(["login"]) == 0
+            finally:
+                ca._CLI_COMMANDS.clear()
+                ca._CLI_COMMANDS.update(saved)
+            assert seen == [("status", "main"), ("refresh", "remote"), ("login", "main")], seen
+            for argv in (["status", "--signin", "other"], ["bogus"]):
+                try:
+                    with redirect_stderr(io.StringIO()):
+                        ca.main(argv)
+                except SystemExit as exc:
+                    assert exc.code == 2, argv
+                else:
+                    raise AssertionError(f"accepted {argv}")
+
+
 def main() -> int:
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

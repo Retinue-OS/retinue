@@ -240,6 +240,15 @@ starting one by hand beside the live system, run
 `python3 /workspace/scripts/claude_auth.py refresh`. Details:
 `/workspace/docs/claude-auth.md`.
 
+Where the optional Claude Code remote gateway runs, there is a second
+sign-in, `remote`, in its own config dir (`CLAUDE_REMOTE_CONFIG_DIR`): the
+monitor watches it too (its notices are never critical — only the remote
+sessions in the Claude app depend on it), `/claude-auth` shows a second card
+for it, and `claude_auth.py status|login|refresh --signin remote` are its
+console equivalents. Never point a process at that config dir by hand, and
+never start remote-control sessions on the main sign-in beside it; sessions
+for the Claude app are started in the app, on the gateway's server.
+
 ## Session environment — the allowlist
 
 Every `claude -p` the framework spawns — dashboard turns, the transcript
@@ -291,7 +300,11 @@ names what it passes). `python3 /workspace/scripts/session_env.py` prints the
 names the current environment would pass, `--dropped` the names it withholds
 — names only, never a value. The remote-control main session is not spawned
 this way: it keeps the entrypoint's own scrub (mail credentials and the API
-key, for OAuth). What the allowlist cannot do is stop a session from reading a
+key, for OAuth). Nor is the remote gateway's server: it builds its own
+environment for direct access to `api.anthropic.com` (`docs/claude-auth.md`,
+"The second sign-in"), and since `CLAUDE_*` passes the allowlist, a
+`claude -p` a tool starts inside one of its sessions inherits its
+`CLAUDE_CONFIG_DIR` and runs on the remote sign-in. What the allowlist cannot do is stop a session from reading a
 daemon's `/proc/<pid>/environ`, since everything runs as one uid; that is the
 sidecar work tracked separately (`SECURITY.md`, "Known limitations").
 

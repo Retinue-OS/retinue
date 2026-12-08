@@ -125,6 +125,19 @@ services:
       - CLAUDE_OAUTH_CLIENT_ID
       - CLAUDE_OAUTH_SCOPES
       - CLAUDE_OAUTH_USER_AGENT
+      # Claude Code remote gateway (scripts/claude-remote-gateway.py,
+      # docs/claude-auth.md "The second sign-in"): Remote Control sessions for
+      # the Claude app, run inside this container on a second sign-in of their
+      # own. Off unless CLAUDE_REMOTE_GATEWAY_ENABLED is true; the rest is
+      # optional. The control API listens on loopback only; its token is
+      # minted at start when unset and never reaches a session.
+      - CLAUDE_REMOTE_GATEWAY_ENABLED
+      - CLAUDE_REMOTE_GATEWAY_NAME
+      - CLAUDE_REMOTE_GATEWAY_CAPACITY
+      - CLAUDE_REMOTE_GATEWAY_PERMISSION_MODE
+      - CLAUDE_REMOTE_GATEWAY_PORT
+      - CLAUDE_REMOTE_GATEWAY_TOKEN
+      - CLAUDE_REMOTE_CONFIG_DIR
       - GITHUB_TOKEN
       # SPARQL endpoint advertisement: every SPARQL_ENDPOINT_<NAME> variable
       # advertises one read-only endpoint to agents; an optional companion

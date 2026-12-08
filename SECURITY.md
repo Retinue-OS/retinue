@@ -56,6 +56,29 @@ nothing new.
   process can unset them, use a raw socket, or speak a non-HTTP protocol. The
   layer is telemetry. Making it a boundary requires an `internal: true` network
   or in-container firewall rules, and is tracked as a roadmap item.
+- **The Claude Code remote gateway is a second Claude credential and goes
+  around the egress audit.** The optional remote gateway
+  (`scripts/claude-remote-gateway.py`, `CLAUDE_REMOTE_GATEWAY_ENABLED`, run
+  inside the `retinue` container) holds an OAuth sign-in of its own in
+  `CLAUDE_REMOTE_CONFIG_DIR/.credentials.json` (default under
+  `/root/.retinue/claude-remote/`, on the persistent `/root` volume, so any
+  session can read it, like the main one), made on `/claude-auth` behind the
+  dashboard's sign-in. Its server process adds `api.anthropic.com`,
+  `claude.ai`, `.anthropic.com` and `.claude.ai` to `NO_PROXY`, because the
+  audit proxy buffers the event stream Remote Control lives on: those calls,
+  and any a tool inside one of its sessions makes to those hosts, are not in
+  the egress log. Its sessions also bypass a Claude-compatible gateway's
+  logging, fallback and tier pins, and run with the tool permissions of the
+  gateway's permission mode on whatever is typed in the Claude app — anyone
+  signed in to that Claude account can drive them. They also load the
+  claude.ai account's MCP connectors (off in every other session), whose
+  mail and messenger tools are not bound by Retinue's send policies; each
+  such tool call is approved in the app. Its control API listens
+  on loopback only and requires `CLAUDE_REMOTE_GATEWAY_TOKEN` on every
+  request (the gateway refuses to start without one); the token is kept out
+  of every session's environment, though, like every daemon secret, a
+  session could still read it from the daemon's `/proc/<pid>/environ`. Leave
+  the gateway off where that is not wanted.
 - **Sessions run with broad tool permissions while processing untrusted
   input.** The messenger credentials (Signal keys, the WhatsApp and Telegram
   sessions) live in their own containers, so a hostile message cannot read

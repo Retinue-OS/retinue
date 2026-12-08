@@ -462,6 +462,15 @@ def rendered_gateway_pages(wg) -> dict[str, str]:
              "backup_present": True, "backup_rejected": state == "stale"})
     pages["Claude sign-in, behind a gateway"] = wg._render_claude_auth_html(
         {"state": "ok", "mode": "gateway"})
+    remote = {"state": "expiring", "mode": "oauth", "signin": "remote", "reason": "Soon.",
+              "refresh_expires_at": 1_800_000_000_000, "access_expires_at": 1_800_000_000_000,
+              "health": {"reachable": True, "ok": True,
+                         "body": {"sessions": [{}], "capacity": 8, "blocked": "<x>"}}}
+    pages["Claude sign-in, with the remote gateway"] = wg._render_claude_auth_html(
+        {"state": "ok", "mode": "oauth", "remote": remote})
+    pages["Claude sign-in, behind a gateway, remote gateway down"] = wg._render_claude_auth_html(
+        {"state": "ok", "mode": "gateway",
+         "remote": dict(remote, health={"reachable": False, "error": "unreachable: <refused>"})})
     return pages
 
 

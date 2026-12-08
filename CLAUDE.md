@@ -492,7 +492,9 @@ Sibling compose services: `qlever-life` (the life store), `stt`
 (speech-to-text), the messenger gateways, `updater`, and with their
 profiles `traefik` (the public edge) and `forgejo` (the chambers' Git host:
 a chamber without a remote of its own pushes there, `docs/chambers.md`). This container is the
-`retinue` service; core agents and scripts are baked in at `/workspace`. **A
+`retinue` service (with `CLAUDE_REMOTE_GATEWAY_ENABLED` it also runs the
+Claude Code remote gateway: Remote Control sessions for the Claude app, on a
+second sign-in of its own, `docs/claude-auth.md`; when a dashboard turn lacks a permission or tool, such as web search, or the work outgrows a few turns, suggest the user continue in a remote session, where they can approve it); core agents and scripts are baked in at `/workspace`. **A
 merged framework PR is not deployed**: a deployment runs the framework commit
 its own repo pins, and moving that pin is the operator's step. So never propose
 `scripts/self-update.py` after a merge — it rebuilds and restarts the stack
@@ -502,7 +504,8 @@ running instance itself. Claude sign-in is monitored by the
 framework — check `scripts/claude_auth.py status` and point the user at
 `/claude-auth`, never ad-hoc logins; before starting any extra `claude`
 process by hand, run `scripts/claude_auth.py refresh` so it cannot race the
-live sessions for the token rotation (details: `docs/contributing.md`,
+live sessions for the token rotation (`--signin remote` for the remote
+gateway's sign-in; details: `docs/contributing.md`,
 `docs/claude-auth.md`). Every session the framework spawns sees an
 **allowlisted environment** (`scripts/session_env.py`): capability tokens and
 model variables yes, mailbox passwords and gateway keys no — a chamber

@@ -6982,8 +6982,12 @@ _CLAUDE_LOGIN_LOCK = threading.Lock()
 _CLAUDE_LOGIN_TTL = 30 * 60
 
 
-def _claude_login_start() -> dict:
+def _claude_login_start(signin: str = claude_auth.MAIN_SIGNIN) -> dict:
+    """Open a sign-in attempt for a named sign-in. The name is kept with the
+    attempt, server-side, so the finish step installs the tokens into that
+    sign-in's credential file whatever the browser sends back."""
     attempt = claude_auth.new_login_attempt()
+    attempt["signin"] = signin
     with _CLAUDE_LOGIN_LOCK:
         cutoff = time.time() - _CLAUDE_LOGIN_TTL
         for key in [k for k, v in _CLAUDE_LOGIN_ATTEMPTS.items() if v["created"] < cutoff]:
@@ -7019,7 +7023,95 @@ def _claude_auth_status_payload() -> dict:
     status["mode"] = "oauth" if claude_auth.oauth_in_use() else "gateway"
     status["remote_control_running"] = _pid1_is_claude()
     status["remote_control_available"] = claude_auth.remote_control_available()
+    remote = _claude_remote_status_payload()
+    if remote is not None:
+        status["remote"] = remote
     return status
+
+
+# ── The Claude Code remote gateway's own sign-in (second card) ────────────────
+# An optional sibling service runs Claude Code Remote Control on a sign-in of
+# its own (claude_auth.REMOTE_SIGNIN, in its own CLAUDE_CONFIG_DIR), so its
+# token rotation can never sign the shared main sign-in out. The page shows it
+# as a second card, with its own login. Two differences from the main one: a
+# deployment behind a Claude-compatible gateway still has it (it talks to
+# api.anthropic.com directly), and completing it never restarts this
+# container — it asks the remote gateway to restart instead, over the
+# gateway's token-gated control API (scripts/claude-remote-gateway.py, a
+# daemon of this container listening on loopback).
+
+# Short: the page waits on it while rendering, and a stopped gateway is a
+# state to show, not a reason to hang the page.
+CLAUDE_REMOTE_GATEWAY_TIMEOUT = 3.0
+CLAUDE_REMOTE_GATEWAY_RESTART_PATH = "/restart"
+
+
+def _claude_remote_gateway_target() -> dict | None:
+    """The remote gateway's control API address and token
+    (claude_auth.remote_gateway_url(): loopback on CLAUDE_REMOTE_GATEWAY_PORT;
+    CLAUDE_REMOTE_GATEWAY_TOKEN, which the entrypoint mints for both)."""
+    base = claude_auth.remote_gateway_url()
+    if not base:
+        return None
+    return {"base_url": base,
+            "token": os.environ.get("CLAUDE_REMOTE_GATEWAY_TOKEN", "").strip()}
+
+
+def _claude_remote_gateway_call(path: str, method: str = "GET") -> dict:
+    """One request to the remote gateway; never raises. Returns
+    ``{"ok": bool, "status": int|None, "body": dict|None, "error": str|None}``."""
+    gw = _claude_remote_gateway_target()
+    if gw is None:
+        return {"ok": False, "status": None, "body": None,
+                "error": "no gateway address configured"}
+    headers = {"Accept": "application/json"}
+    if gw["token"]:
+        headers["Authorization"] = "Bearer " + gw["token"]
+    data = None
+    if method != "GET":
+        headers["Content-Type"] = "application/json"
+        data = b"{}"
+    req = urllib.request.Request(gw["base_url"] + path, data=data, headers=headers,
+                                 method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=CLAUDE_REMOTE_GATEWAY_TIMEOUT) as resp:
+            raw = resp.read()
+            status = resp.status
+    except urllib.error.HTTPError as exc:
+        return {"ok": False, "status": exc.code, "body": None, "error": f"HTTP {exc.code}"}
+    except Exception as exc:  # noqa: BLE001 - unreachable is a state, not a crash
+        return {"ok": False, "status": None, "body": None, "error": f"unreachable: {exc}"}
+    try:
+        body = json.loads(raw.decode("utf-8")) if raw.strip() else None
+    except (ValueError, UnicodeDecodeError):
+        body = None
+    return {"ok": 200 <= status < 300, "status": status,
+            "body": body if isinstance(body, dict) else None, "error": None}
+
+
+def _claude_remote_status_payload() -> dict | None:
+    """The remote sign-in's card data, or None when the gateway is not
+    configured: its credential state, and the gateway's /health (best effort)."""
+    if not claude_auth.remote_gateway_configured():
+        return None
+    status = claude_auth.credential_status(
+        cred_file=claude_auth.cred_file_for(claude_auth.REMOTE_SIGNIN))
+    status["signin"] = claude_auth.REMOTE_SIGNIN
+    status["mode"] = "oauth"
+    reply = _claude_remote_gateway_call("/health")
+    health = {"reachable": reply["status"] is not None, "ok": reply["ok"]}
+    if reply["body"] is not None:
+        health["body"] = reply["body"]
+    if reply["error"]:
+        health["error"] = reply["error"]
+    status["health"] = health
+    return status
+
+
+def _claude_remote_restart() -> dict:
+    """Ask the remote gateway to restart on its new sign-in."""
+    reply = _claude_remote_gateway_call(CLAUDE_REMOTE_GATEWAY_RESTART_PATH, method="POST")
+    return {"ok": reply["ok"], **({"error": reply["error"]} if reply["error"] else {})}
 
 
 def _schedule_container_restart(delay: float = 1.5) -> None:
@@ -7051,6 +7143,99 @@ _CLAUDE_AUTH_BADGES = {
     "stale": ("needs attention", "gw-warn"),
     "needs_login": ("signed out", "gw-down"),
 }
+
+
+def _claude_auth_flow_html(suffix: str, signin: str, restart_label: str | None,
+                           restart_note: str = "") -> str:
+    """The two-step sign-in flow of one card. ``suffix`` keeps the element ids
+    of each card apart ("" for the main card, whose ids predate the second);
+    ``signin`` is a name from claude_auth.SIGNIN_NAMES, which the script sends
+    back to /claude-auth/login/start — never a path. ``restart_label`` offers
+    the restart as a (ticked) choice; None means the restart is not optional,
+    and ``restart_note`` says so instead."""
+    sfx = html.escape(suffix, quote=True)
+    if restart_label is None:
+        restart = f'<span class="meta">{html.escape(restart_note)}</span>'
+    else:
+        restart = (f'<label><input type="checkbox" id="restart{sfx}" checked> '
+                   f"{html.escape(restart_label)}</label>")
+    return (
+        f'<div class="actions"><button class="btn btn-allow js-signin-start" id="start{sfx}" '
+        f'data-signin="{html.escape(signin, quote=True)}" data-suffix="{sfx}">'
+        "Sign in again</button></div>"
+        f'<div id="flow{sfx}" style="display:none">'
+        "<ol class=\"steps\">"
+        f'<li><a id="authlink{sfx}" target="_blank" rel="noopener">Open the Claude sign-in page</a> '
+        "(any device, any browser) and approve access. A code is displayed at the end.</li>"
+        '<li>Paste that code here:<br>'
+        f'<input id="code{sfx}" autocomplete="off" spellcheck="false" '
+        'data-dictate-exempt="a one-time OAuth code, pasted, never spoken" '
+        'placeholder="paste the code…"></li>'
+        f"<li>{restart}<br>"
+        f'<button class="btn btn-allow js-signin-finish" id="finish{sfx}" data-suffix="{sfx}">'
+        "Complete sign-in</button></li>"
+        "</ol></div>"
+        f'<p id="result{sfx}" class="meta" role="status"></p>'
+    )
+
+
+def _render_claude_remote_card(remote: dict, ts) -> str:
+    """The second card: the Claude Code remote gateway's own sign-in and the
+    gateway's health. Shown only when the gateway is configured."""
+    state = remote.get("state", "needs_login")
+    badge_text, badge_cls = _CLAUDE_AUTH_BADGES.get(state, ("unknown", "gw-off"))
+    rows = [f'<h2>Claude Code remote gateway <span class="gw-badge {badge_cls}">'
+            f"{html.escape(badge_text)}</span></h2>",
+            '<p class="meta">A sign-in of its own for the remote sessions you open in the '
+            "Claude app. It is separate from the account above, so neither can sign the "
+            "other out; signing in here never restarts the agents.</p>",
+            f'<p>{html.escape(str(remote.get("reason") or ""))}</p>']
+    detail = []
+    if remote.get("subscription"):
+        detail.append(("Subscription", str(remote["subscription"])))
+    detail.append(("Sign-in valid until", ts(remote.get("refresh_expires_at"))))
+    detail.append(("Access token expires", ts(remote.get("access_expires_at"))))
+    health = remote.get("health") if isinstance(remote.get("health"), dict) else {}
+    body = health.get("body") if isinstance(health.get("body"), dict) else {}
+    blocked = body.get("blocked")
+    blocked = blocked.strip() if isinstance(blocked, str) else ""
+    if health.get("ok") and blocked:
+        # The gateway answers, but its server waits for a (renewed) sign-in.
+        gateway_state = f"idle — waiting: {blocked}"
+    elif health.get("ok") and body.get("running") is False:
+        gateway_state = "starting"
+        last_exit = body.get("last_exit")
+        if isinstance(last_exit, dict) and last_exit.get("code") is not None:
+            gateway_state = f"restarting (the server exited with code {last_exit['code']})"
+    elif health.get("ok"):
+        gateway_state = "running"
+        sessions = body.get("sessions")
+        count = len(sessions) if isinstance(sessions, list) else sessions
+        if isinstance(count, int) and not isinstance(count, bool):
+            capacity = body.get("capacity")
+            gateway_state += (f", {count} of {capacity} sessions"
+                              if isinstance(capacity, int) and not isinstance(capacity, bool)
+                              else f", {count} sessions")
+    elif health.get("reachable"):
+        gateway_state = "answering, but unhealthy"
+        if health.get("error"):
+            gateway_state += f" ({health['error']})"
+    else:
+        gateway_state = "not reachable"
+        if health.get("error"):
+            gateway_state += f" ({health['error']})"
+    detail.append(("Gateway", gateway_state))
+    rows.append("<dl>" + "".join(
+        f"<dt>{html.escape(k)}</dt><dd>{html.escape(v)}</dd>" for k, v in detail
+    ) + "</dl>")
+    # No checkbox here: a server left running on the old token family would
+    # refresh with it and write that family back over the new sign-in, so
+    # the remote gateway always restarts on a new sign-in.
+    rows.append(_claude_auth_flow_html(
+        "-remote", claude_auth.REMOTE_SIGNIN, None,
+        "The remote gateway restarts on the new sign-in; open remote sessions end and "
+        "are started again from the Claude app."))
+    return '<section class="gw-card">' + "\n".join(rows) + "</section>"
 
 
 def _render_claude_auth_html(status: dict) -> str:
@@ -7096,23 +7281,13 @@ def _render_claude_auth_html(status: dict) -> str:
         rows.append("<dl>" + "".join(
             f"<dt>{html.escape(k)}</dt><dd>{html.escape(v)}</dd>" for k, v in detail
         ) + "</dl>")
-        rows.append(
-            '<div class="actions"><button class="btn btn-allow" id="start">Sign in again</button></div>'
-            '<div id="flow" style="display:none">'
-            "<ol class=\"steps\">"
-            '<li><a id="authlink" target="_blank" rel="noopener">Open the Claude sign-in page</a> '
-            "(any device, any browser) and approve access. A code is displayed at the end.</li>"
-            '<li>Paste that code here:<br>'
-            '<input id="code" autocomplete="off" spellcheck="false" '
-            'placeholder="paste the code…"></li>'
-            '<li><label><input type="checkbox" id="restart" checked> Restart the agent session '
-            "afterwards (recommended — running sessions keep using the old sign-in until "
-            "restarted)</label><br>"
-            '<button class="btn btn-allow" id="finish">Complete sign-in</button></li>'
-            "</ol></div>"
-            '<p id="result" class="meta" role="status"></p>'
-        )
+        rows.append(_claude_auth_flow_html(
+            "", claude_auth.MAIN_SIGNIN,
+            "Restart the agent session afterwards (recommended — running sessions keep "
+            "using the old sign-in until restarted)"))
     cards = ['<section class="gw-card">' + "\n".join(rows) + "</section>"]
+    if isinstance(status.get("remote"), dict):
+        cards.append(_render_claude_remote_card(status["remote"], ts))
     cards.append(
         "<section><h2>Why sign-ins end</h2>"
         '<p class="meta">The sign-in\'s refresh token has a fixed lifetime; when it runs out, a '
@@ -7121,7 +7296,10 @@ def _render_claude_auth_html(status: dict) -> str:
         "<code>claude</code> via <code>docker exec</code> while remote-control is active) rotates "
         "the tokens and can log the system out early. Without a browser, "
         "<code>python3 /workspace/scripts/claude_auth.py login</code> does what this page does, "
-        "from any shell in the container.</p></section>"
+        "from any shell in the container"
+        + (" (with <code>--signin remote</code> for the remote gateway's own)"
+           if isinstance(status.get("remote"), dict) else "")
+        + ".</p></section>"
     )
 
     # The sign-in flow's script (webapp/gateway/claude-auth.js): a file of the
@@ -7144,7 +7322,7 @@ def _render_claude_auth_html(status: dict) -> str:
           "font-size:.9rem}\n"
           "  dt{color:var(--muted)}\n  dd{margin:0}\n"
           "  ol.steps{padding-left:1.2rem}\n  ol.steps li{margin:.6rem 0;line-height:1.5}\n"
-          "  #code{width:100%;max-width:420px;padding:.55rem .7rem;margin-top:.35rem;"
+          "  #code,#code-remote{width:100%;max-width:420px;padding:.55rem .7rem;margin-top:.35rem;"
           "border-radius:8px;border:1px solid var(--line);background:var(--card-2);"
           "color:var(--fg);font-family:monospace}\n"
         "</style>\n"
@@ -24351,14 +24529,28 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def _handle_claude_login_start(self) -> None:
+        """Start a browser sign-in. The body may name the sign-in
+        (``{"signin": "remote"}``); the name must be one this deployment
+        holds (claude_auth.signins()) — it is looked up, never used as a path.
+        No body means the main sign-in, as before."""
         if not self._claude_auth_same_origin():
             self._send_json(403, {"error": "cross-site request rejected"})
             return
-        if not claude_auth.oauth_in_use():
+        payload = self._read_json_body()
+        if payload is None:
+            self._send_json(400, {"error": "invalid JSON"})
+            return
+        signin = payload.get("signin") or claude_auth.MAIN_SIGNIN
+        if not isinstance(signin, str) or signin not in claude_auth.signins():
+            self._send_json(404, {"error": "unknown sign-in"})
+            return
+        # Behind a Claude-compatible gateway the main sign-in is unused; the
+        # remote gateway's is not — it talks to api.anthropic.com directly.
+        if signin == claude_auth.MAIN_SIGNIN and not claude_auth.oauth_in_use():
             self._send_json(409, {"error": "this deployment authenticates through a "
                                            "Claude-compatible gateway, not an OAuth sign-in"})
             return
-        self._send_json(200, _claude_login_start())
+        self._send_json(200, _claude_login_start(signin))
 
     def _handle_claude_login_finish(self) -> None:
         if not self._claude_auth_same_origin():
@@ -24373,9 +24565,17 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "unknown or expired sign-in "
                                                         "attempt — start the sign-in again"})
             return
+        # The sign-in is the one the attempt was started for, kept server-side;
+        # a body that names another one is a confused page, not a choice.
+        signin = attempt.get("signin") or claude_auth.MAIN_SIGNIN
+        if payload.get("signin") not in (None, "", signin):
+            self._send_json(400, {"ok": False, "error": "the sign-in attempt belongs to "
+                                                        "another sign-in — start again"})
+            return
         try:
+            cred_file = claude_auth.cred_file_for(signin)
             reply = claude_auth.exchange_code(str(payload.get("code") or ""), attempt)
-            summary = claude_auth.install_tokens(reply)
+            summary = claude_auth.install_tokens(reply, cred_file)
         except claude_auth.ClaudeAuthError as exc:
             # The attempt stays valid: a mis-paste should not force the user
             # back through the authorize step. A consumed code fails again
@@ -24384,9 +24584,28 @@ class Handler(BaseHTTPRequestHandler):
             return
         _claude_login_drop(attempt["id"])
         until = summary.get("refresh_expires_at")
-        print("[web-gateway] Claude re-login completed via /claude-auth"
+        label = "Claude re-login" if signin == claude_auth.MAIN_SIGNIN \
+            else f"Claude re-login of the {signin!r} sign-in"
+        print(f"[web-gateway] {label} completed via /claude-auth"
               + (f" (sign-in valid until {time.strftime('%Y-%m-%d', time.gmtime(until / 1000))})"
                  if isinstance(until, (int, float)) else ""), flush=True)
+        if signin != claude_auth.MAIN_SIGNIN:
+            # Never this container: the remote gateway's sign-in concerns
+            # only the remote gateway. Its restart is not optional (a server
+            # still on the old token family would write that family back over
+            # the new sign-in), and does not hang on this request: the stamp
+            # makes the gateway restart by itself within seconds even when
+            # the request below does not get through.
+            claude_auth.note_signin(cred_file)
+            body = {"ok": True, "restarting": False, "signin": signin,
+                    "gateway_restart": _claude_remote_restart()}
+            if not body["gateway_restart"]["ok"]:
+                print("[web-gateway] remote gateway restart request after re-login "
+                      f"failed ({body['gateway_restart'].get('error')}); the gateway "
+                      "picks the new sign-in up by itself", flush=True)
+            body["status"] = _claude_auth_status_payload()
+            self._send_json(200, body)
+            return
         restarting = bool(payload.get("restart"))
         if restarting:
             _schedule_container_restart()
