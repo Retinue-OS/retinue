@@ -181,12 +181,18 @@ SESSION_ENV_SUFFIXES: tuple[str, ...] = (
     "_GATEWAY_CREATE_URL", "_GATEWAY_TIMEOUT", "_DEFAULT_RECIPIENT",
 )
 
-# A name that matches an allowed prefix but holds a secret. Keep this set at
-# one entry if at all possible: a secret named into an allowed namespace is a
-# denylist in miniature, with the same rot. RETINUE_LITELLM_KEY is the picker's
-# auth override for the model gateway (web-gateway.py); only the gateway reads
-# it. New secrets should not be named RETINUE_*.
-SESSION_ENV_EXCLUDED: frozenset[str] = frozenset({"RETINUE_LITELLM_KEY"})
+# A name that matches an allowed prefix but holds a secret. Keep this set
+# small: a secret named into an allowed namespace is a denylist in miniature,
+# with the same rot. RETINUE_LITELLM_KEY is the picker's auth override for the
+# model gateway (web-gateway.py); only the gateway reads it.
+# CLAUDE_REMOTE_GATEWAY_TOKEN guards the Claude Code remote gateway's control
+# API (scripts/claude-remote-gateway.py: /health, and /restart, which ends
+# every open remote session); only the web gateway and the remote gateway
+# read it. It matches both CLAUDE_ and _GATEWAY_TOKEN, but unlike a messenger
+# gateway's token it authorises nothing a session has any business asking
+# for. New secrets should not be named RETINUE_* or CLAUDE_*.
+SESSION_ENV_EXCLUDED: frozenset[str] = frozenset({"RETINUE_LITELLM_KEY",
+                                                  "CLAUDE_REMOTE_GATEWAY_TOKEN"})
 
 # Never inherited: set per spawn (see build()).
 _PER_SPAWN: tuple[str, ...] = ("RETINUE_SESSION_MODEL", "RETINUE_ESCALATE_FILE",

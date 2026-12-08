@@ -257,7 +257,10 @@ are served by `api.anthropic.com` only, so they are disabled whenever
 the gateway, where a session would connect to nothing and rotate the shared
 OAuth tokens out from under itself (`docs/claude-auth.md`). Omit all four
 settings to retain the default Claude Code authentication and remote-control
-session.
+session. The optional Claude Code remote gateway is the exception: it
+ignores these settings, reaches `api.anthropic.com` with a sign-in of its own,
+and so offers remote sessions in a gateway deployment too
+([below](#the-claude-code-remote-gateway-optional)).
 
 OpenRouter exposes a Claude-compatible Messages API. For example, to use
 OpenAI's GPT-4o through OpenRouter:
@@ -939,6 +942,34 @@ browser — open the sign-in link, approve, paste the displayed code back; no
 SSH, no container restart by hand. See
 [`docs/claude-auth.md`](docs/claude-auth.md) for the monitoring and the
 recovery paths.
+
+### The Claude Code remote gateway (optional)
+
+To use Retinue from the Claude app or claude.ai/code — sessions that see the
+same `/workspace`, `CLAUDE.md`, plugins and chambers as the agents, several at
+a time — switch the gateway on in `.env`:
+
+```dotenv
+CLAUDE_REMOTE_GATEWAY_ENABLED=true
+```
+
+and restart the stack (`docker compose up -d`). The gateway runs inside the
+`retinue` container (`scripts/claude-remote-gateway.py`, started by the
+entrypoint), so its sessions reach the dashboard, the mail backend and the
+chambers exactly as the agents do; there is no extra service, port or
+profile. Then open `/claude-auth`: a second card, "Claude Code remote
+gateway", has its own sign-in link — open it, approve, paste the code back.
+That sign-in is separate from the main one on purpose (its own config dir,
+its own token pair), so the long-running server cannot rotate the agents'
+sign-in away. Within seconds the gateway shows up as a server in the Claude
+app (named `Retinue`), where new sessions are started; it serves up to 8 at
+a time. Nothing else needs configuring; the optional settings
+(`CLAUDE_REMOTE_GATEWAY_NAME`, `_CAPACITY`, `_PERMISSION_MODE`, `_PORT` — the
+loopback port of its control API, default 8790) are listed in `.env.example`.
+Renewing the sign-in later works from the same card and restarts only the
+gateway's server, never the `retinue` container; a restart of the container
+(for instance a main sign-in renewal) ends open remote sessions too
+([`docs/claude-auth.md`](docs/claude-auth.md), "The second sign-in").
 
 ## Normal start
 

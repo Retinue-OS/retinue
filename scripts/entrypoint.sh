@@ -554,6 +554,25 @@ case "$MODE" in
       echo "[claude] Generated CONVERSATION_BACKEND_TOKEN (none supplied)."
     fi
     export CONVERSATION_BACKEND_TOKEN
+    # The Claude Code remote gateway (docs/claude-auth.md, "The second
+    # sign-in"): Remote Control sessions for the Claude app on a sign-in of
+    # their own. Opt-in. Its control API (/health, /restart) is token-gated
+    # even on loopback, since every session in this container could reach it;
+    # the token is minted here when none is supplied, before the web gateway
+    # forks, so both hold it — and scripts/session_env.py keeps it out of
+    # every session. Started in every remote-control-mode boot, including a
+    # Claude-compatible-gateway deployment that runs no main session: it
+    # talks to api.anthropic.com directly.
+    case "${CLAUDE_REMOTE_GATEWAY_ENABLED:-}" in
+      1|true|TRUE|True|yes|on)
+        if [ -z "${CLAUDE_REMOTE_GATEWAY_TOKEN:-}" ]; then
+          CLAUDE_REMOTE_GATEWAY_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+        fi
+        export CLAUDE_REMOTE_GATEWAY_TOKEN
+        echo "[claude] Starting Claude Code remote gateway (port ${CLAUDE_REMOTE_GATEWAY_PORT:-8790}, loopback)..."
+        python3 /workspace/scripts/claude-remote-gateway.py &
+        ;;
+    esac
     echo "[claude] Starting web gateway on port ${WEB_GATEWAY_PORT:-8080}..."
     python3 /workspace/scripts/web-gateway.py &
     # Ask-Ara MCP connector: lets an outside Claude client consult Ara instead of
