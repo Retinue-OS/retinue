@@ -71,9 +71,19 @@ the browser.
 | Overview | Install (git, curl, Docker with Compose, the Retinue checkout); Start / apply changes, Restart, Stop; updates; the containers' state |
 | Essentials | The domain (with a nip.io name from the server's address offered), the profiles (`edge` Traefik, `forge` Forgejo, `sms`), the Let's Encrypt e-mail, Forgejo's owner, the dashboard's password sign-in (hashed as `$apr1$`) |
 | Gateways | A setup form for each shipped gateway (`src/messengers.rs`, the mailbox in `src/mailbox.rs`): the phone number or the CalDAV sign-in, the send rule, and for SMS the steps on the phone. It generates the shared tokens, writes the send rule into the gateway's `*_SEND_POLICY` (other entries kept), enrols the calendar in `MESSENGER_GATEWAYS` and checks its login from a container of the gateway's image. Every `*-gateway` service (and further accounts, `*-gateway-<account>`) keeps its plain settings, and **Remove** (offered when there are settings or volumes to remove), which stops it, clears its variables in `.env` (those with its prefix, such as `SIGNAL_`; for a further account those ending in `_<ACCOUNT>`) and empties its volumes (session keys included) after you type its name. Variables that further accounts share with the shipped gateway, mail's `EMAIL_` settings and volumes another gateway also mounts are kept |
-| Chambers | `chambers.json`: add (a new empty chamber, a Git URL, a `url_env`, a `path`), update (`git pull` inside Retinue), remove (with its directory in the chambers volume, after you type its name; a `path` chamber's folder in the checkout stays) |
+| Chambers | `chambers.json`: add (a new empty chamber, an uploaded `.zip`, a Git URL, a `url_env`, a `path`), update (`git pull` inside Retinue), remove (with its directory in the chambers volume, after you type its name; a `path` chamber's folder in the checkout stays) |
 | All settings | Every key in `.env.example`, grouped by its sections, with the comment above it as help. Secret values are never sent to the page |
 | Steps | The long steps and their logs |
+
+A chamber from a `.zip`: the page sends the file as the raw body of
+`POST /api/chambers/upload` (at most 256 MiB), which waits in
+`/var/tmp/retinue-bootstrapper` (on disk, not the `/run` tmpfs) until its
+job has run. The archive is unpacked inside a one-off `retinue` container
+(`src/unzip_chamber.py`), never on the host: absolute paths, `..` and
+symbolic links are refused, at most 50 000 files and 2 GiB unpacked, one
+folder around everything is unwrapped and macOS/Windows clutter dropped.
+Without a `.git` of its own the result is committed as "Imported from
+<file>"; with Forgejo running it is pushed there like a new chamber.
 
 Long steps (installing, building, updating) run detached with a log under
 `/run/retinue-bootstrapper/jobs`, so a dropped SSH connection does not cut

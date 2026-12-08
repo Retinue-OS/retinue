@@ -120,6 +120,14 @@ pub fn handle(ctx: &Ctx, req: &mut Request) -> (Resp, After) {
         return (json_resp(401, &json!({"error": "missing or wrong token: open the link the bootstrapper printed"})), After::Continue);
     }
 
+    if method == Method::Post && api == "chambers/upload" {
+        let r = upload_chamber(ctx, req, query);
+        return (match r {
+            Ok(v) => json_resp(200, &v),
+            Err(ApiError(code, msg)) => json_resp(code, &json!({"error": msg})),
+        }, After::Continue);
+    }
+
     let body: Value = if method == Method::Post {
         let mut text = String::new();
         if req.as_reader().take(MAX_BODY).read_to_string(&mut text).is_err() {
@@ -967,20 +975,10 @@ fn save_chamber(ctx: &Ctx, body: &Value) -> ApiResult {
                 Ok(())
             };
             if create {
-                let env = ctx.inst.env()?;
-                let forge = ctx.inst.profiles(&env).iter().any(|p| p == "forge");
-                let inner = format!(
-                    "set -e\nd=\"/workspace/chambers/$1\"\nif [ -e \"$d\" ]; then echo \"$d exists already\"; exit 1; fi\n\
-                     mkdir -p \"$d\" && cd \"$d\"\ngit init -q -b main\n\
-                     printf '# %s\\n\\nA Retinue chamber.\\n' \"$1\" > README.md\ngit add README.md\n\
-                     git -c user.name=Retinue -c user.email=retinue@localhost commit -q -m 'New chamber'\n\
-                     echo \"Created $d\"\n{forgejo}",
-                    forgejo = if forge { "python3 /workspace/scripts/forgejo-chambers.py --once || true\n" } else { "" },
-                );
-                let script = format!("{}{}", in_chambers_volume(&c, &inner, &[&name]), recreate_retinue_if_running(&c));
-                let mut v = change_then_job(ctx, &files, apply, &format!("Create chamber {name}"), &script)?;
-                v["chambers"] = doc["chambers"].clone();
-                return Ok(v);
+                let inner = "git init -q -b main\nprintf '# %s\\n\\nA Retinue chamber.\\n' \"$1\" > README.md\ngit add README.md\n\
+                             git -c user.name=Retinue -c user.email=retinue@localhost commit -q -m 'New chamber'\n\
+                             echo \"Created $d\"\n";
+                return create_chamber(ctx, &doc, &url_envs, &name, inner, &[], None);
             }
             if ctx.jobs.running().is_some() {
                 return Err(ApiError(409, "a step is still running; wait for it to finish".into()));
@@ -1017,6 +1015,156 @@ fn save_chamber(ctx: &Ctx, body: &Value) -> ApiResult {
         }
         _ => Err("unknown operation".into()),
     }
+}
+
+/// The shared end of making a chamber in the chambers volume: write
+/// chambers.json and the override, then a job makes the directory, runs
+/// `fill` in it (`$1` the name, `$d` the directory, then `extra` args),
+/// hands it to Forgejo when that runs, and restarts Retinue. With `stdin`,
+/// that file is fed to the fill step and deleted when the job ends.
+fn create_chamber(
+    ctx: &Ctx,
+    doc: &Value,
+    url_envs: &[String],
+    name: &str,
+    fill: &str,
+    extra: &[&str],
+    stdin: Option<&std::path::Path>,
+) -> ApiResult {
+    let path = ctx.inst.chambers_path();
+    let files = [(path.clone(), 0o644), (ctx.inst.override_path(), 0o644)];
+    let c = ctx.inst.compose_cmd();
+    let env = ctx.inst.env()?;
+    let forge = ctx.inst.profiles(&env).iter().any(|p| p == "forge");
+    let inner = format!(
+        "set -e\nd=\"/workspace/chambers/$1\"\nif [ -e \"$d\" ]; then echo \"$d exists already\"; exit 1; fi\n\
+         mkdir -p \"$d\" && cd \"$d\"\n{fill}{forgejo}",
+        forgejo = if forge { "python3 /workspace/scripts/forgejo-chambers.py --once || true\n" } else { "" },
+    );
+    let mut args = vec![name];
+    args.extend_from_slice(extra);
+    let mut run = in_chambers_volume(&c, &inner, &args);
+    if let Some(f) = stdin {
+        let f = sh_quote(&f.to_string_lossy());
+        run = format!("trap 'rm -f {f}' EXIT\n{} < {f}\n", run.trim_end(), f = f);
+    }
+    let script = format!("{run}{}", recreate_retinue_if_running(&c));
+    let apply = || -> Result<(), ApiError> {
+        chambers::save(&path, doc)?;
+        ctx.inst.sync_override(url_envs)?;
+        Ok(())
+    };
+    let title = if stdin.is_some() { format!("Import chamber {name}") } else { format!("Create chamber {name}") };
+    let mut v = change_then_job(ctx, &files, apply, &title, &script)?;
+    v["chambers"] = doc["chambers"].clone();
+    Ok(v)
+}
+
+/// A shell script that unpacks the .zip on stdin into `$d` (inside the
+/// retinue container, so the host never parses the archive), and commits it
+/// unless it brought its own Git history.
+const UNZIP_PY: &str = include_str!("unzip_chamber.py");
+const MAX_UPLOAD: u64 = 256 * 1024 * 1024;
+
+fn unzip_fill() -> String {
+    format!(
+        "if ! python3 -I -c {py} \"$d\"; then cd /; rm -rf -- \"$d\"; exit 1; fi\n\
+         if [ -d .git ]; then echo 'It brings its own Git history: kept as it is.'; else\n\
+         git init -q -b main\ngit add -A\n\
+         git -c user.name=Retinue -c user.email=retinue@localhost commit -q -m \"Imported from $2\"\nfi\n\
+         echo \"Imported into $d\"\n",
+        py = sh_quote(UNZIP_PY),
+    )
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' if i + 2 < b.len() => match std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                Some(v) => {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+                None => out.push(b'%'),
+            },
+            b'+' => out.push(b' '),
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Where an upload waits for its job: on disk, not under /run (a tmpfs).
+fn upload_dir() -> PathBuf {
+    if is_root() {
+        PathBuf::from("/var/tmp/retinue-bootstrapper")
+    } else {
+        std::env::temp_dir().join(format!("retinue-bootstrapper-{}", std::env::var("USER").unwrap_or_else(|_| "user".into())))
+    }
+}
+
+/// POST /api/chambers/upload?name=…&contacts=…&file=… with the .zip as the
+/// raw body: a new chamber from its contents.
+fn upload_chamber(ctx: &Ctx, req: &mut Request, query: &str) -> ApiResult {
+    need_checkout(ctx)?;
+    let name = percent_decode(&query_param(query, "name").unwrap_or_default());
+    chambers::validate_name(&name)?;
+    let file = percent_decode(&query_param(query, "file").unwrap_or_default());
+    let file: String = file.chars().filter(|c| !c.is_control()).take(120).collect();
+    let file = if file.is_empty() { "a .zip".to_string() } else { file };
+    let mut doc = chambers::load(&ctx.inst.chambers_path())?;
+    if chambers::get(&doc, &name).is_some() {
+        return Err(format!("there is already a chamber {name}").into());
+    }
+    if let Some(r) = ctx.jobs.running() {
+        return Err(ApiError(409, format!("\"{}\" is still running; wait for it to finish", r["title"].as_str().unwrap_or("a step"))));
+    }
+    let mut entry = Map::new();
+    entry.insert("name".into(), json!(name));
+    let contacts = percent_decode(&query_param(query, "contacts").unwrap_or_default());
+    if !contacts.trim().is_empty() {
+        entry.insert("contacts".into(), json!(contacts.trim()));
+    }
+    chambers::upsert(&mut doc, &entry)?;
+    let url_envs = chambers::url_envs(&doc);
+    ctx.inst.check_override(&url_envs)?;
+
+    let dir = upload_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let zip = dir.join(format!("{name}-{}.zip", util::random_hex(4)));
+    let saved = (|| -> Result<u64, ApiError> {
+        let mut out = std::fs::File::create(&zip).map_err(|e| format!("{}: {e}", zip.display()))?;
+        let n = std::io::copy(&mut req.as_reader().take(MAX_UPLOAD + 1), &mut out)
+            .map_err(|e| format!("the upload broke off: {e}"))?;
+        if n > MAX_UPLOAD {
+            return Err(ApiError(413, format!("the .zip is larger than {} MiB", MAX_UPLOAD / 1024 / 1024)));
+        }
+        let mut head = [0u8; 4];
+        let ok = std::fs::File::open(&zip).and_then(|mut f| f.read_exact(&mut head)).is_ok();
+        if !ok || &head[..2] != b"PK" {
+            return Err("this is not a .zip file".into());
+        }
+        Ok(n)
+    })();
+    if let Err(e) = saved {
+        let _ = std::fs::remove_file(&zip);
+        return Err(e);
+    }
+    let res = create_chamber(ctx, &doc, &url_envs, &name, &unzip_fill(), &[&file], Some(&zip));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&zip);
+    }
+    res
 }
 
 fn gateways(ctx: &Ctx) -> ApiResult {
@@ -1142,6 +1290,70 @@ fn remove_gateway(ctx: &Ctx, body: &Value) -> ApiResult {
 
 #[cfg(test)]
 mod tests {
+    /// Runs the import step on a zip made by Python from `entries`
+    /// (name, content; a content of "@link" makes a symbolic link) in a
+    /// scratch directory, as the job would inside the container.
+    fn import(entries: &[(&str, &str)]) -> (bool, String, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("chamber-import-{}", crate::util::random_hex(4)));
+        std::fs::create_dir_all(&root).unwrap();
+        let zip = root.join("in.zip");
+        let spec = serde_json::to_string(entries).unwrap();
+        let make = "import json,sys,zipfile\nz=zipfile.ZipFile(sys.argv[1],'w')\n\
+                    for n,c in json.loads(sys.argv[2]):\n  i=zipfile.ZipInfo(n)\n  \
+                    i.external_attr=((0o120777 if c=='@link' else 0o100644)<<16)\n  z.writestr(i,c)\nz.close()\n";
+        let made = std::process::Command::new("python3").args(["-c", make, &zip.to_string_lossy(), &spec]).status().unwrap();
+        assert!(made.success());
+        let script = format!("set -e\nd=\"$0/chamber\"\nmkdir -p \"$d\" && cd \"$d\"\n{}", super::unzip_fill());
+        let out = std::process::Command::new("sh")
+            .args(["-c", &script, &root.to_string_lossy(), "demo", "Demo.zip"])
+            .stdin(std::fs::File::open(&zip).unwrap())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        (out.status.success(), text, root.join("chamber"))
+    }
+
+    #[test]
+    fn zip_import() {
+        // A zipped folder: its one folder is unwrapped, macOS junk dropped,
+        // the result committed.
+        let (ok, text, d) = import(&[("life/README.md", "# Life\n"), ("life/data/a.ttl", "<a> <b> <c> .\n"), ("__MACOSX/._x", "x"), ("life/.DS_Store", "x")]);
+        assert!(ok, "{text}");
+        assert!(text.contains("from its folder life/"), "{text}");
+        assert_eq!(std::fs::read_to_string(d.join("data/a.ttl")).unwrap(), "<a> <b> <c> .\n");
+        assert!(!d.join(".DS_Store").exists() && !d.join("__MACOSX").exists());
+        let log = crate::util::run("git", &["-C", &d.to_string_lossy(), "log", "--format=%s"], None).unwrap();
+        assert_eq!(log.trim(), "Imported from Demo.zip");
+        let files = crate::util::run("git", &["-C", &d.to_string_lossy(), "ls-files"], None).unwrap();
+        assert_eq!(files.lines().collect::<Vec<_>>(), ["README.md", "data/a.ttl"]);
+
+        // Loose files at the top stay where they are; a .git is kept.
+        let (ok, text, d) = import(&[("a.md", "a"), ("b/c.md", "c"), (".git/HEAD", "ref: refs/heads/main\n")]);
+        assert!(ok, "{text}");
+        assert!(text.contains("own Git history"), "{text}");
+        assert!(d.join("a.md").exists() && d.join("b/c.md").exists());
+
+        // Refused, and nothing left behind.
+        for (bad, why) in [
+            (vec![("ok.md", "x"), ("../evil", "x")], "outside the chamber"),
+            (vec![("/etc/evil", "x")], "outside the chamber"),
+            (vec![("link", "@link")], "symbolic link"),
+            (vec![("__MACOSX/x", "x")], "no files"),
+        ] {
+            let (ok, text, d) = import(&bad);
+            assert!(!ok && text.contains(why), "{why}: {text}");
+            assert!(!d.exists(), "{why}: the directory stayed");
+        }
+    }
+
+    #[test]
+    fn query_values() {
+        assert_eq!(super::percent_decode("Meine%20Daten%C3%A4+x.zip"), "Meine Datenä x.zip");
+        assert_eq!(super::percent_decode("50%"), "50%");
+        assert_eq!(super::percent_decode("%zz"), "%zz");
+    }
+
     fn ctr(service: &str, state: &str, health: &str, exit: i64, job: bool) -> Value {
         json!({"service": service, "state": state, "health": health, "exit_code": exit, "job": job})
     }

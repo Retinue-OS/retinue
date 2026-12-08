@@ -135,9 +135,11 @@ Ctrl-Shift-V) and press Enter. What follows:
      scanning a code on the dashboard's `/gateways` page, which the form links
      to. SMS needs an Android phone with the SMS Gateway app; the form walks
      through it. Every variable stays reachable under *All settings*.
-   - Chambers on the Chambers page: *New, empty* for a new one, *Clone from a
-     Git URL* for one you have. A private repository needs its credentials
-     first (`GITHUB_TOKEN` for GitHub). You need no GitHub account: every
+   - Chambers on the Chambers page: *New, empty* for a new one, *Upload a
+     .zip* for a folder of files you already have (zip the folder on your
+     computer; a `.git` folder inside keeps its history), *Clone from a Git
+     URL* for a repository. A private repository needs its credentials first
+     (`GITHUB_TOKEN` for GitHub). You need no GitHub account: every
      chamber lives in Forgejo on your server, at `git.` followed by your
      domain, where you sign in with the dashboard name and password.
 

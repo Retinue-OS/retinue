@@ -43,6 +43,25 @@ async function api(path, body) {
   return data;
 }
 
+// Send a file as the raw request body (an upload is no JSON); `query` holds
+// the other values. Reports progress, since a large .zip takes a while.
+function upload(path, query, file, progress) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open("POST", "/api/" + path + "?" + new URLSearchParams(query));
+    x.setRequestHeader("X-Bootstrapper-Token", sessionStorage.getItem(TOKEN_KEY) || "");
+    x.setRequestHeader("Content-Type", "application/zip");
+    x.upload.onprogress = (e) => { if (e.lengthComputable && progress) progress(e.loaded / e.total); };
+    x.onload = () => {
+      let data = {};
+      try { data = JSON.parse(x.responseText); } catch (_) { /* not JSON */ }
+      if (x.status >= 200 && x.status < 300) resolve(data); else reject(new Error(data.error || `HTTP ${x.status}`));
+    };
+    x.onerror = () => reject(new Error("the upload broke off"));
+    x.send(file);
+  });
+}
+
 let toastTimer;
 function toast(msg, isError) {
   const t = $("#toast");
@@ -994,13 +1013,27 @@ const VIEWS = {
     const name = el("input", { type: "text", placeholder: "lowercase, e.g. life" });
     const kind = el("select", {},
       c.forge ? el("option", { value: "new", text: "New, empty (kept in Forgejo)" }) : el("option", { value: "new", text: "New, empty" }),
+      el("option", { value: "zip", text: "Upload a .zip of its files" }),
       el("option", { value: "url", text: "Clone from a Git URL" }),
       el("option", { value: "url_env", text: "Git URL from a setting (url_env)" }),
       el("option", { value: "path", text: "A folder in the Retinue checkout (path)" }));
     const source = el("input", { type: "text", placeholder: "https://… or a setting name or a folder" });
     const contacts = el("input", { type: "text", placeholder: "optional: its address book folder (default contacts/)" });
     const sourceLabel = el("label", { text: "Source" });
-    const syncKind = () => { const n = kind.value === "new"; source.hidden = n; sourceLabel.hidden = n; };
+    const zipFile = el("input", { type: "file", accept: ".zip,application/zip" });
+    const zipLabel = el("label", { text: "The .zip" });
+    const zipNote = el("p", { class: "muted", text: "Zip the chamber's folder on your computer and pick the file here (at most 256 MiB). Its files become the chamber; a folder around everything is unwrapped. A .zip that holds a .git folder keeps its history; any other is committed as it is." });
+    zipFile.addEventListener("change", () => {
+      const f = zipFile.files[0];
+      if (f && !name.value.trim()) {
+        name.value = f.name.replace(/\.zip$/i, "").toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[^a-z0-9]+|[-.]+$/g, "").slice(0, 64);
+      }
+    });
+    const syncKind = () => {
+      const n = kind.value === "new" || kind.value === "zip", z = kind.value === "zip";
+      source.hidden = n; sourceLabel.hidden = n;
+      zipFile.hidden = !z; zipLabel.hidden = !z; zipNote.hidden = !z;
+    };
     kind.addEventListener("change", syncKind);
     syncKind();
 
@@ -1034,6 +1067,24 @@ const VIEWS = {
     });
 
     const add = async (btn) => {
+      if (kind.value === "zip") {
+        const f = zipFile.files[0];
+        if (!f) { toast("Pick the .zip first.", true); return; }
+        const label = btn.textContent;
+        btn.disabled = true;
+        try {
+          const res = await upload("chambers/upload", { name: name.value.trim(), contacts: contacts.value.trim(), file: f.name }, f,
+            (p) => { btn.textContent = `Uploading… ${Math.round(p * 100)} %`; });
+          if (res.job) followJob(res.job.id);
+          afterSave(res);
+        } catch (e) {
+          toast(e.message, true);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = label;
+        }
+        return;
+      }
       const entry = { name: name.value.trim() };
       if (kind.value !== "new") entry[kind.value] = source.value.trim();
       if (contacts.value.trim()) entry.contacts = contacts.value.trim();
@@ -1053,6 +1104,7 @@ const VIEWS = {
         el("label", { text: "Name" }), name,
         el("label", { text: "Kind" }), kind,
         sourceLabel, source,
+        zipLabel, zipFile, zipNote,
         el("label", { text: "Address book" }), contacts,
         el("p", { class: "muted", text: "A new empty chamber is created in the chambers volume. A cloned one is fetched when Retinue restarts; a private repository needs its credentials (GITHUB_TOKEN for GitHub)." }),
         el("div", { class: "row" }, el("button", { class: "primary", onclick: (e) => add(e.target) }, "Add"))));
