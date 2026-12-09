@@ -73,7 +73,8 @@ scripts/session_env.py keeps it out of every session):
     POST /restart   restart the server now (open remote sessions end)
 
 Settings, all optional: CLAUDE_REMOTE_GATEWAY_NAME (the server's name in the
-app, default "Retinue"), CLAUDE_REMOTE_GATEWAY_CAPACITY (default 8),
+app, default the instance's display name: "Retinue", or "Retinue (<name>)"
+when the instance is named, scripts/instance_branding.py), CLAUDE_REMOTE_GATEWAY_CAPACITY (default 8),
 CLAUDE_REMOTE_GATEWAY_PERMISSION_MODE (default acceptEdits),
 CLAUDE_REMOTE_CONFIG_DIR, CLAUDE_REMOTE_GATEWAY_PORT.
 """
@@ -89,11 +90,14 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import claude_auth  # noqa: E402
+import instance_branding  # noqa: E402
 import session_env  # noqa: E402
 
 LOG = "[claude-remote-gateway]"
@@ -158,6 +162,18 @@ def _env_int(env, name: str, default: int, low: int, high: int) -> int:
     return value
 
 
+def default_name() -> str:
+    """The server's name when CLAUDE_REMOTE_GATEWAY_NAME sets none: the
+    instance's display name ("Retinue", or "Retinue (Hedgehog)" when the
+    dashboard's Settings › Instance or RETINUE_INSTANCE_NAME names one), so
+    two instances on one account are told apart in the Claude app."""
+    try:
+        return instance_branding.display_name() or NAME_DEFAULT
+    except Exception as exc:  # noqa: BLE001 - a name is never worth a crash
+        _log(f"instance name unreadable ({exc}); using {NAME_DEFAULT!r}")
+        return NAME_DEFAULT
+
+
 def load_settings(environ=None) -> dict:
     env = os.environ if environ is None else environ
     mode = (env.get("CLAUDE_REMOTE_GATEWAY_PERMISSION_MODE", "") or "").strip() \
@@ -167,7 +183,7 @@ def load_settings(environ=None) -> dict:
              f"mode; using {PERMISSION_MODE_DEFAULT}")
         mode = PERMISSION_MODE_DEFAULT
     return {
-        "name": (env.get("CLAUDE_REMOTE_GATEWAY_NAME", "") or "").strip() or NAME_DEFAULT,
+        "name": (env.get("CLAUDE_REMOTE_GATEWAY_NAME", "") or "").strip() or default_name(),
         "capacity": _env_int(env, "CLAUDE_REMOTE_GATEWAY_CAPACITY", CAPACITY_DEFAULT, 1, 64),
         "permission_mode": mode,
         "token": (env.get("CLAUDE_REMOTE_GATEWAY_TOKEN", "") or "").strip(),
@@ -220,8 +236,9 @@ def server_command(settings: dict, claude_bin: str = "claude") -> list[str]:
 def pty_command(cmd: list[str], log_file: Path) -> list[str]:
     """Remote Control wants a terminal; `script` gives it one and keeps a
     transcript of the server's screen (its status, never a session's
-    conversation) for diagnosis."""
-    return ["script", "-q", "-c", shlex.join(cmd), str(log_file)]
+    conversation) for diagnosis. `-e` makes `script` exit with the server's
+    own code; without it every exit reads as 0 and /health hides a crash."""
+    return ["script", "-q", "-e", "-c", shlex.join(cmd), str(log_file)]
 
 
 # ── The config dir ───────────────────────────────────────────────────────────
@@ -309,6 +326,82 @@ def prepare_config_dir(config_dir: Path, workdir: Path, main_config_dir: Path) -
         except OSError as exc:
             _log(f"could not link {link} -> {target}: {exc}")
     return changes
+
+
+# ── The account profile ──────────────────────────────────────────────────────
+
+PROFILE_URL = os.environ.get("CLAUDE_OAUTH_PROFILE_URL", "") \
+    or "https://api.anthropic.com/api/oauth/profile"
+
+# /api/oauth/profile's fields → Claude Code's `oauthAccount` keys in
+# .claude.json (as Claude Code 2.1.337 writes them after its own fetch).
+_ACCOUNT_KEYS = {"uuid": "accountUuid", "email": "emailAddress",
+                 "display_name": "displayName", "full_name": "fullName",
+                 "created_at": "accountCreatedAt"}
+_ORG_KEYS = {"uuid": "organizationUuid", "name": "organizationName",
+             "organization_type": "organizationType",
+             "billing_type": "billingType",
+             "rate_limit_tier": "organizationRateLimitTier",
+             "seat_tier": "seatTier",
+             "has_extra_usage_enabled": "hasExtraUsageEnabled",
+             "subscription_created_at": "subscriptionCreatedAt",
+             "cc_onboarding_flags": "ccOnboardingFlags",
+             "claude_code_trial_ends_at": "claudeCodeTrialEndsAt",
+             "claude_code_trial_duration_days": "claudeCodeTrialDurationDays",
+             "plan_display_name": "planDisplayName"}
+
+
+def oauth_account(profile: dict, now_ms: int) -> dict | None:
+    """The `oauthAccount` block for a /api/oauth/profile answer, or None when
+    the answer names no organization."""
+    account = profile.get("account") if isinstance(profile.get("account"), dict) else {}
+    org = profile.get("organization") if isinstance(profile.get("organization"), dict) else {}
+    if not org.get("uuid"):
+        return None
+    block = {dst: account[src] for src, dst in _ACCOUNT_KEYS.items() if src in account}
+    block.update({dst: org[src] for src, dst in _ORG_KEYS.items() if src in org})
+    block["profileFetchedAt"] = now_ms
+    return block
+
+
+def _fetch_profile(access_token: str) -> dict:
+    req = urllib.request.Request(PROFILE_URL, headers={
+        "Authorization": f"Bearer {access_token}",
+        "anthropic-beta": "oauth-2025-04-20",
+        "Content-Type": "application/json",
+        "User-Agent": claude_auth.user_agent()})
+    with urllib.request.urlopen(req, timeout=claude_auth.HTTP_TIMEOUT) as resp:
+        data = json.load(resp)
+    return data if isinstance(data, dict) else {}
+
+
+def ensure_account(config_dir: Path, fetch=_fetch_profile, now=time.time) -> str | None:
+    """Record the signed-in account's organization in .claude.json when it is
+    missing. Returns what happened, or None when nothing was needed.
+
+    `claude remote-control` refuses to start without it ("Unable to determine
+    your organization for Remote Control eligibility"), and only Claude Code's
+    own login flow — or a first model turn — fetches it; the browser sign-in
+    on /claude-auth installs the tokens alone. Only ever called while the
+    server is stopped, like prepare_config_dir."""
+    state_path = config_dir / ".claude.json"
+    state = _read_json(state_path) or {}
+    current = state.get("oauthAccount")
+    if isinstance(current, dict) and current.get("organizationUuid"):
+        return None
+    creds = _read_json(config_dir / ".credentials.json") or {}
+    token = (creds.get("claudeAiOauth") or {}).get("accessToken")
+    if not token:
+        return None
+    try:
+        block = oauth_account(fetch(token), int(now() * 1000))
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        return f"profile fetch failed: {exc}"
+    if block is None:
+        return "profile names no organization"
+    state["oauthAccount"] = block
+    _write_json(state_path, state)
+    return "account profile recorded"
 
 
 # ── The credential guard ─────────────────────────────────────────────────────
@@ -434,7 +527,7 @@ class Supervisor:
 
     def __init__(self, settings: dict, environ=None, popen=subprocess.Popen,
                  clock=time.monotonic, wall=time.time, claude_bin: str | None = None,
-                 log_file: Path | None = None, refresh=None):
+                 log_file: Path | None = None, refresh=None, fetch_profile=None):
         self.settings = settings
         self.environ = os.environ if environ is None else environ
         self.popen = popen
@@ -447,6 +540,7 @@ class Supervisor:
         self.refresh = refresh if refresh is not None else (
             lambda: claude_auth.ensure_fresh_credentials(
                 cred_file=self.cred_file, signin=claude_auth.REMOTE_SIGNIN, log=_log))
+        self.fetch_profile = fetch_profile or _fetch_profile
         self.guard = CredentialGuard(self.cred_file)
         self.lock = threading.RLock()
         self.proc = None
@@ -501,6 +595,10 @@ class Supervisor:
                      f"{outcome.get('reason') or ''}".rstrip())
         except Exception as exc:  # noqa: BLE001 - the server refreshes on its own
             _log(f"pre-start refresh failed: {exc}")
+        # After the refresh, so the profile is fetched with a live token.
+        account = ensure_account(self.config_dir, fetch=self.fetch_profile)
+        if account:
+            _log(account)
         cmd = pty_command(server_command(self.settings, self.claude_bin), self.log_file)
         self.log_file.parent.mkdir(parents=True, exist_ok=True)
         # stdin stays an open pipe nobody writes to: the server reads its

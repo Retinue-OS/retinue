@@ -962,7 +962,9 @@ gateway", has its own sign-in link — open it, approve, paste the code back.
 That sign-in is separate from the main one on purpose (its own config dir,
 its own token pair), so the long-running server cannot rotate the agents'
 sign-in away. Within seconds the gateway shows up as a server in the Claude
-app (named `Retinue`), where new sessions are started; it serves up to 8 at
+app (named `Retinue`, or `Retinue (<instance>)` for a named instance; the
+app's list of remote computers shows the container's hostname, `retinue`
+unless `RETINUE_HOSTNAME` says otherwise), where new sessions are started; it serves up to 8 at
 a time. Nothing else needs configuring; the optional settings
 (`CLAUDE_REMOTE_GATEWAY_NAME`, `_CAPACITY`, `_PERMISSION_MODE`, `_PORT` — the
 loopback port of its control API, default 8790) are listed in `.env.example`.

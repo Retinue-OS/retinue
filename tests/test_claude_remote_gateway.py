@@ -4,7 +4,10 @@
 - the server's environment: the session allowlist minus every ANTHROPIC_*
   variable and the per-session leftovers, on the remote config dir, with the
   Anthropic hosts added to NO_PROXY, and never the control token;
-- the server command: `claude remote-control` in server mode, under `script`;
+- the server command: `claude remote-control` in server mode, under `script`,
+  which passes the server's own exit code;
+- the account profile (organization) is recorded before a start, once;
+- the default name carries the instance's name; compose fixes the hostname;
 - the config dir is seeded for an unattended start (the "Enable Remote
   Control?" answer, folder trust, onboarding), keeps Claude Code's own keys,
   merges the main settings and links the plugin cache — idempotently;
@@ -105,14 +108,26 @@ def test_command():
                    "--spawn", "same-dir", "--capacity", "8",
                    "--permission-mode", "acceptEdits"], cmd
     pty = crg.pty_command(cmd, Path("/log"))
-    assert pty[:3] == ["script", "-q", "-c"] and pty[-1] == "/log"
+    assert pty[:4] == ["script", "-q", "-e", "-c"] and pty[-1] == "/log"
     settings["name"] = "Ara's box; rm -rf /"
     pty = crg.pty_command(crg.server_command(settings, "claude"), Path("/log"))
-    assert "'Ara'\"'\"'s box; rm -rf /'" in pty[3], pty[3]
+    assert "'Ara'\"'\"'s box; rm -rf /'" in pty[4], pty[4]
     print("ok: server-mode command under a pty, the name shell-quoted")
 
 
+def test_pty_passes_the_exit_code():
+    with tempfile.TemporaryDirectory() as d:
+        pty = crg.pty_command([sys.executable, "-c", "import sys; sys.exit(3)"],
+                              Path(d) / "tty.log")
+        code = subprocess.run(pty, stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=30).returncode
+    assert code == 3, code
+    print("ok: the pty wrapper exits with the server's own code")
+
+
 def test_settings():
+    os.environ["RETINUE_INSTANCE_FILE"] = "/nonexistent/instance.json"
+    os.environ.pop("RETINUE_INSTANCE_NAME", None)
     s = crg.load_settings({})
     assert (s["name"], s["capacity"], s["permission_mode"]) == ("Retinue", 8, "acceptEdits")
     s = crg.load_settings({"CLAUDE_REMOTE_GATEWAY_CAPACITY": "999",
@@ -122,7 +137,61 @@ def test_settings():
     s = crg.load_settings({"CLAUDE_REMOTE_GATEWAY_CAPACITY": "3",
                            "CLAUDE_REMOTE_GATEWAY_PERMISSION_MODE": "plan"})
     assert (s["capacity"], s["permission_mode"]) == (3, "plan")
-    print("ok: settings default, and a bad value falls back rather than looping the server")
+    # The default name carries the instance's name.
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / "instance.json"
+        f.write_text(json.dumps({"name": "Hedgehog"}))
+        os.environ["RETINUE_INSTANCE_FILE"] = str(f)
+        assert crg.load_settings({})["name"] == "Retinue (Hedgehog)"
+        assert crg.load_settings({"CLAUDE_REMOTE_GATEWAY_NAME": "Home"})["name"] == "Home"
+    os.environ["RETINUE_INSTANCE_FILE"] = "/nonexistent/instance.json"
+    print("ok: settings default (the instance's name), and a bad value falls back")
+
+
+# ── account profile ──────────────────────────────────────────────────────────
+
+PROFILE = {"account": {"uuid": "acc", "email": "a@example.org", "display_name": "A",
+                       "full_name": "A B", "created_at": "2026-01-01T00:00:00Z",
+                       "has_claude_max": True},
+           "organization": {"uuid": "org", "name": "Org", "organization_type": "claude_max",
+                            "billing_type": "stripe", "rate_limit_tier": "max_20x",
+                            "seat_tier": None, "has_extra_usage_enabled": False,
+                            "plan_display_name": "Max"},
+           "scopes": []}
+
+
+def test_ensure_account():
+    with tempfile.TemporaryDirectory() as d:
+        cfg = Path(d)
+        calls = []
+
+        def fetch(token):
+            calls.append(token)
+            return PROFILE
+        # No credentials: nothing to fetch with.
+        assert crg.ensure_account(cfg, fetch=fetch) is None and calls == []
+        _creds(cfg / ".credentials.json")
+        (cfg / ".claude.json").write_text(json.dumps({"remoteDialogSeen": True}))
+        assert crg.ensure_account(cfg, fetch=fetch, now=lambda: 1.5) == "account profile recorded"
+        state = json.loads((cfg / ".claude.json").read_text())
+        acct = state["oauthAccount"]
+        assert state["remoteDialogSeen"] is True, "Claude Code's other keys stay"
+        assert (acct["organizationUuid"], acct["accountUuid"], acct["emailAddress"],
+                acct["organizationRateLimitTier"], acct["profileFetchedAt"]) == \
+            ("org", "acc", "a@example.org", "max_20x", 1500)
+        assert calls == ["at"]
+        # Present: not fetched again.
+        assert crg.ensure_account(cfg, fetch=fetch) is None and calls == ["at"]
+        # A failing or org-less answer leaves the file alone and says so.
+        (cfg / ".claude.json").write_text("{}")
+
+        def boom(token):
+            raise OSError("down")
+        assert crg.ensure_account(cfg, fetch=boom).startswith("profile fetch failed")
+        assert crg.ensure_account(cfg, fetch=lambda t: {"account": {}}) == \
+            "profile names no organization"
+        assert json.loads((cfg / ".claude.json").read_text()) == {}
+    print("ok: the account's organization is recorded before a start, once")
 
 
 # ── config dir ───────────────────────────────────────────────────────────────
@@ -231,7 +300,8 @@ def _supervisor(tmp: Path):
     clock = _Clock()
     sup = crg.Supervisor(settings, environ={"PATH": "/usr/bin", "NO_PROXY": "localhost"},
                          popen=popen, clock=clock, claude_bin="claude",
-                         log_file=tmp / "tty.log", refresh=lambda: {"action": "fresh"})
+                         log_file=tmp / "tty.log", refresh=lambda: {"action": "fresh"},
+                         fetch_profile=lambda token: PROFILE)
     return sup, popen, clock
 
 
@@ -259,12 +329,14 @@ def test_supervisor_lifecycle():
             sup.tick()
             assert len(popen.calls) == 1 and sup.running() and sup.blocked is None
             cmd, kw = popen.calls[0]
-            assert cmd[0] == "script" and "remote-control" in cmd[3]
+            assert cmd[0] == "script" and "remote-control" in cmd[4]
             assert kw["cwd"] == str(tmp) and kw["start_new_session"] is True
             assert kw["stdin"] == subprocess.PIPE
             assert kw["env"]["CLAUDE_CONFIG_DIR"] == str(tmp / "config")
             assert "api.anthropic.com" in kw["env"]["NO_PROXY"]
-            assert json.loads((tmp / "config" / ".claude.json").read_text())["remoteDialogSeen"]
+            state = json.loads((tmp / "config" / ".claude.json").read_text())
+            assert state["remoteDialogSeen"]
+            assert state["oauthAccount"]["organizationUuid"] == "org"
             sup.tick()
             assert len(popen.calls) == 1, "a running server is left alone"
             # Restart on request.
@@ -385,6 +457,7 @@ def test_wiring():
                  "CLAUDE_REMOTE_GATEWAY_PORT", "CLAUDE_REMOTE_GATEWAY_TOKEN",
                  "CLAUDE_REMOTE_CONFIG_DIR"):
         assert f"      - {name}\n" in retinue, name
+    assert "    hostname: ${RETINUE_HOSTNAME:-retinue}\n" in retinue
     # claude.ai connectors: off for the agents via the main config dir's user
     # settings (set before any session is forked), never in the project
     # settings, which remote sessions share and could not override.

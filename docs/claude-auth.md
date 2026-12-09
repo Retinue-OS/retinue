@@ -232,15 +232,30 @@ What the gateway does differently from every other Claude process here:
 - **Supervised.** A server that exits is started again after 5 s, doubling
   to 5 min while it keeps failing. Without a usable sign-in it is stopped and
   the gateway idles, saying "no sign-in" (or "sign-in needs renewal") on its
-  `/health`.
+  `/health`. `/health`'s `last_exit.code` is the server's own exit code
+  (`script -e`), not the pty wrapper's.
+- **Account profile.** `claude remote-control` refuses to start without the
+  account's organization in `.claude.json` (`oauthAccount`): "Unable to
+  determine your organization for Remote Control eligibility". Claude Code
+  fetches it only in its own login flow or on a first model turn, and the
+  browser sign-in on `/claude-auth` installs the tokens alone — so before
+  each start the gateway fetches `/api/oauth/profile` with the remote token
+  and records the block when it is missing.
 
 Settings, all optional: `CLAUDE_REMOTE_GATEWAY_NAME` (the server's name in
-the app and the prefix of its sessions' names, default `Retinue`),
+the app and the prefix of its sessions' names, default the instance's
+display name — `Retinue`, or `Retinue (Hedgehog)` once the dashboard's
+Settings › Instance or `RETINUE_INSTANCE_NAME` names the instance),
 `CLAUDE_REMOTE_GATEWAY_CAPACITY` (concurrent sessions, default 8),
 `CLAUDE_REMOTE_GATEWAY_PERMISSION_MODE` (default `acceptEdits`),
 `CLAUDE_REMOTE_GATEWAY_PORT` (its control API on loopback, default 8790) and
 `CLAUDE_REMOTE_CONFIG_DIR`. The one that matters is the sign-in, made on
-`/claude-auth` (below).
+`/claude-auth` (below). The Claude app also lists the server as a "remote
+computer" under the container's hostname: compose fixes it to `retinue`
+(`RETINUE_HOSTNAME`), and a deployment with several instances on one Claude
+account puts the instance in it (`RETINUE_HOSTNAME=retinue-admin`), set in
+`.env` because Docker picks the hostname before the dashboard's setting can be
+read.
 
 **Control API.** `GET /health` and `POST /restart` on `127.0.0.1:<port>`,
 both behind `CLAUDE_REMOTE_GATEWAY_TOKEN` (401 otherwise). The entrypoint
