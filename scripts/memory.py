@@ -148,6 +148,7 @@ Usage:
         "IV filing submitted; response expected within three weeks."
     memory.py tags --prefix sender
     memory.py recall --tag insurance --since 2026-06-01 --limit 10
+    memory.py recall --since 2026-12-01 --summary-limit 0   # single entries only
     memory.py recall --tag health --json
     memory.py recall --expand 20261005T120000Z-a1b2c3
     memory.py reinforce 20260829T193141Z-575748
@@ -1134,6 +1135,15 @@ def _date_bound(value: str, end_of_day: bool) -> str:
     return f"{value}T23:59:59Z" if end_of_day else f"{value}T00:00:00Z"
 
 
+# Recall's two halves: a summary is the entry that carries kb:generation.
+SUMMARIES_ONLY = "FILTER EXISTS { ?m kb:generation ?m_gen }"
+ENTRIES_ONLY = "FILTER NOT EXISTS { ?m kb:generation ?m_gen }"
+# Summaries shown ahead of the single entries unless --summary-limit says
+# otherwise; --limit (default 20) counts single entries only.
+SUMMARY_LIMIT_DEFAULT = 10
+LIMIT_DEFAULT = 20
+
+
 def _recall_sparql(patterns: list[str], limit: int | None,
                    member_of: str | None = None) -> str:
     """The recall SELECT. With member_of (a summary id) the entries are that
@@ -1150,8 +1160,9 @@ def _recall_sparql(patterns: list[str], limit: int | None,
     OPTIONAL with an inner FILTER NOT EXISTS executes there.
 
     Ordering: DESC(?gen) puts summaries first, highest generation first
-    (an unbound ?gen sorts last under DESC), then newest first — so a broad
-    recall's limit cuts old episodic entries, not the consolidated rules.
+    (an unbound ?gen sorts last under DESC), then newest first. recall itself
+    runs this query twice, once per half (SUMMARIES_ONLY / ENTRIES_ONLY), each
+    with its own limit, so neither half can crowd the other out.
     """
     role_select, role_group, members = "", "", ""
     if member_of:
@@ -1281,6 +1292,10 @@ def recall(args: argparse.Namespace) -> int:
     patterns: list[str] = []
     member_of = None
     limit = args.limit
+    for flag, value in (("--limit", args.limit), ("--summary-limit", args.summary_limit)):
+        if value is not None and value < 0:
+            print(f"[memory] {flag} must not be negative", file=sys.stderr)
+            return 1
 
     if args.expand:
         # A summary's members are wanted exactly because they are hidden, so
@@ -1289,6 +1304,7 @@ def recall(args: argparse.Namespace) -> int:
             ("--tag", bool(args.tag)), ("--actor", bool(args.actor)),
             ("--since", bool(args.since)), ("--until", bool(args.until)),
             ("--min-relevance", args.min_relevance is not None),
+            ("--summary-limit", args.summary_limit is not None),
             ("--include-superseded", args.include_superseded),
             ("--include-expired", args.include_expired),
             ("--include-compacted", args.include_compacted),
@@ -1303,7 +1319,7 @@ def recall(args: argparse.Namespace) -> int:
             return 1
     else:
         if limit is None:
-            limit = 20
+            limit = LIMIT_DEFAULT
         if args.tag:
             slugged = [s for s in (_slug(t) for t in args.tag) if s]
             if not slugged:
@@ -1337,8 +1353,23 @@ def recall(args: argparse.Namespace) -> int:
             now=now,
         )
 
+    # Summaries and single entries are limited separately: under one shared
+    # limit a broad recall (--since a week or two back) returned nothing but
+    # summaries once compaction had produced as many as the limit, hiding
+    # every newer entry. --expand lists one summary's members, one query.
+    if member_of:
+        queries = [_recall_sparql(patterns, limit, member_of)]
+    else:
+        summary_limit = args.summary_limit
+        if summary_limit is None:
+            summary_limit = SUMMARY_LIMIT_DEFAULT
+        queries = []
+        if summary_limit > 0:
+            queries.append(_recall_sparql(patterns + [SUMMARIES_ONLY], summary_limit))
+        if limit > 0:
+            queries.append(_recall_sparql(patterns + [ENTRIES_ONLY], limit))
     try:
-        rows = _query(_recall_sparql(patterns, limit, member_of))
+        rows = [r for q in queries for r in _query(q)]
     except Exception as exc:  # noqa: BLE001 — one endpoint, one failure mode
         print(f"[memory] life store query failed: {exc}", file=sys.stderr)
         return 1
@@ -1893,7 +1924,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_recall.add_argument("--min-relevance", type=float, default=None,
                           help="only entries declaring at least this relevance")
     p_recall.add_argument("--limit", type=int, default=None,
-                          help="maximum rows (default 20; --expand: all members)")
+                          help="maximum single entries (default 20; summaries "
+                               "have their own --summary-limit; --expand: "
+                               "maximum members, default all)")
+    p_recall.add_argument("--summary-limit", type=int, default=None,
+                          help="maximum summaries, listed ahead of the single "
+                               "entries (default 10; 0 leaves them out)")
     p_recall.add_argument("--include-superseded", action="store_true",
                           help="also return corrected/superseded entries "
                                "(labeled; hidden by default)")
