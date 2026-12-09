@@ -6,7 +6,8 @@
   Anthropic hosts added to NO_PROXY, and never the control token;
 - the server command: `claude remote-control` in server mode, under `script`,
   which passes the server's own exit code;
-- the account profile (organization) is recorded before a start, once;
+- the account profile (organization) is recorded before a start, once per
+  sign-in, and a failed fetch keeps the one on record;
 - the default name carries the instance's name; compose fixes the hostname;
 - the config dir is seeded for an unattended start (the "Enable Remote
   Control?" answer, folder trust, onboarding), keeps Claude Code's own keys,
@@ -182,16 +183,32 @@ def test_ensure_account():
         assert calls == ["at"]
         # Present: not fetched again.
         assert crg.ensure_account(cfg, fetch=fetch) is None and calls == ["at"]
-        # A failing or org-less answer leaves the file alone and says so.
-        (cfg / ".claude.json").write_text("{}")
+        # A new sign-in may be another account: fetched again, once.
+        other = json.loads(json.dumps(PROFILE))
+        other["organization"]["uuid"] = "org-2"
+        stamp = ca.signin_stamp(cfg / ".credentials.json")
+        stamp.write_text("1700000000.000\n")
 
         def boom(token):
             raise OSError("down")
-        assert crg.ensure_account(cfg, fetch=boom).startswith("profile fetch failed")
+        # A failed fetch keeps the block, and the next start tries again.
+        said = crg.ensure_account(cfg, fetch=boom)
+        assert said.startswith("profile fetch failed") and "keeping" in said, said
+        assert json.loads((cfg / ".claude.json").read_text())["oauthAccount"] \
+            ["organizationUuid"] == "org"
+        assert crg.ensure_account(cfg, fetch=lambda t: other) == \
+            "account profile refreshed for the new sign-in"
+        state = json.loads((cfg / ".claude.json").read_text())
+        assert state["oauthAccount"]["organizationUuid"] == "org-2"
+        assert state["remoteDialogSeen"] is True
+        assert crg.ensure_account(cfg, fetch=boom) is None, "same sign-in: no fetch"
+        # A failing or org-less answer leaves the file alone and says so.
+        (cfg / ".claude.json").write_text("{}")
+        assert crg.ensure_account(cfg, fetch=boom) == "profile fetch failed: down"
         assert crg.ensure_account(cfg, fetch=lambda t: {"account": {}}) == \
             "profile names no organization"
         assert json.loads((cfg / ".claude.json").read_text()) == {}
-    print("ok: the account's organization is recorded before a start, once")
+    print("ok: the account's organization is recorded before a start, once per sign-in")
 
 
 # ── config dir ───────────────────────────────────────────────────────────────
@@ -455,7 +472,7 @@ def test_wiring():
     for name in ("CLAUDE_REMOTE_GATEWAY_ENABLED", "CLAUDE_REMOTE_GATEWAY_NAME",
                  "CLAUDE_REMOTE_GATEWAY_CAPACITY", "CLAUDE_REMOTE_GATEWAY_PERMISSION_MODE",
                  "CLAUDE_REMOTE_GATEWAY_PORT", "CLAUDE_REMOTE_GATEWAY_TOKEN",
-                 "CLAUDE_REMOTE_CONFIG_DIR"):
+                 "CLAUDE_REMOTE_CONFIG_DIR", "CLAUDE_OAUTH_PROFILE_URL"):
         assert f"      - {name}\n" in retinue, name
     assert "    hostname: ${RETINUE_HOSTNAME:-retinue}\n" in retinue
     # claude.ai connectors: off for the agents via the main config dir's user

@@ -130,6 +130,7 @@ services:
       - CLAUDE_OAUTH_CLIENT_ID
       - CLAUDE_OAUTH_SCOPES
       - CLAUDE_OAUTH_USER_AGENT
+      - CLAUDE_OAUTH_PROFILE_URL
       # Claude Code remote gateway (scripts/claude-remote-gateway.py,
       # docs/claude-auth.md "The second sign-in"): Remote Control sessions for
       # the Claude app, run inside this container on a second sign-in of their

@@ -332,6 +332,12 @@ def prepare_config_dir(config_dir: Path, workdir: Path, main_config_dir: Path) -
 
 PROFILE_URL = os.environ.get("CLAUDE_OAUTH_PROFILE_URL", "") \
     or "https://api.anthropic.com/api/oauth/profile"
+# The fetch runs under the supervisor's lock, which /health waits on, so it
+# gets a shorter leash than the sign-in flow's calls.
+PROFILE_TIMEOUT = min(claude_auth.HTTP_TIMEOUT, 10.0)
+# Which sign-in the recorded profile belongs to: the content of that sign-in's
+# stamp (claude_auth.note_signin), kept beside .claude.json.
+PROFILE_SIGNIN_FILE = ".retinue-profile-signin"
 
 # /api/oauth/profile's fields → Claude Code's `oauthAccount` keys in
 # .claude.json (as Claude Code 2.1.337 writes them after its own fetch).
@@ -370,38 +376,61 @@ def _fetch_profile(access_token: str) -> dict:
         "anthropic-beta": "oauth-2025-04-20",
         "Content-Type": "application/json",
         "User-Agent": claude_auth.user_agent()})
-    with urllib.request.urlopen(req, timeout=claude_auth.HTTP_TIMEOUT) as resp:
+    with urllib.request.urlopen(req, timeout=PROFILE_TIMEOUT) as resp:
         data = json.load(resp)
     return data if isinstance(data, dict) else {}
 
 
+def _signin_id(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
 def ensure_account(config_dir: Path, fetch=_fetch_profile, now=time.time) -> str | None:
     """Record the signed-in account's organization in .claude.json when it is
-    missing. Returns what happened, or None when nothing was needed.
+    missing, or when it was recorded for an earlier sign-in. Returns what
+    happened, or None when nothing was needed.
 
     `claude remote-control` refuses to start without it ("Unable to determine
     your organization for Remote Control eligibility"), and only Claude Code's
     own login flow — or a first model turn — fetches it; the browser sign-in
-    on /claude-auth installs the tokens alone. Only ever called while the
-    server is stopped, like prepare_config_dir."""
+    on /claude-auth installs the tokens alone, and leaves .claude.json as it
+    was. So a sign-in as another account or organization would pair the new
+    token with the previous account's block: the block is fetched again
+    whenever the sign-in's stamp is not the one it was recorded for (once,
+    too, for a block recorded before this was tracked). Only ever called
+    while the server is stopped, like prepare_config_dir."""
     state_path = config_dir / ".claude.json"
     state = _read_json(state_path) or {}
     current = state.get("oauthAccount")
-    if isinstance(current, dict) and current.get("organizationUuid"):
+    present = isinstance(current, dict) and bool(current.get("organizationUuid"))
+    marker = config_dir / PROFILE_SIGNIN_FILE
+    signin = _signin_id(claude_auth.signin_stamp(config_dir / ".credentials.json"))
+    if present and signin == _signin_id(marker):
         return None
     creds = _read_json(config_dir / ".credentials.json") or {}
     token = (creds.get("claudeAiOauth") or {}).get("accessToken")
     if not token:
         return None
+    # A failure keeps a block already there: the same account in the common
+    # case, and the next start tries again.
+    kept = "; keeping the recorded one" if present else ""
     try:
         block = oauth_account(fetch(token), int(now() * 1000))
     except (OSError, ValueError, urllib.error.URLError) as exc:
-        return f"profile fetch failed: {exc}"
+        return f"profile fetch failed: {exc}{kept}"
     if block is None:
-        return "profile names no organization"
+        return f"profile names no organization{kept}"
     state["oauthAccount"] = block
     _write_json(state_path, state)
-    return "account profile recorded"
+    try:
+        marker.write_text(signin + "\n", encoding="utf-8")
+    except OSError as exc:
+        _log(f"could not note the profile's sign-in: {exc}")
+    return "account profile refreshed for the new sign-in" if present \
+        else "account profile recorded"
 
 
 # ── The credential guard ─────────────────────────────────────────────────────
