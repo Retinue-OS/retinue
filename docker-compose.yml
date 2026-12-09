@@ -34,6 +34,11 @@ name: retinue
 
 services:
   retinue:
+    # A fixed hostname instead of Docker's container id: the Claude app lists
+    # the remote gateway's server under it ("remote computer"), and a rebuild
+    # would otherwise rename it. Deployments with several instances put the
+    # instance in it (RETINUE_HOSTNAME=retinue-admin; letters, digits, hyphens).
+    hostname: ${RETINUE_HOSTNAME:-retinue}
     build:
       context: .
       args:
