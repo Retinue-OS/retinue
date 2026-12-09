@@ -150,10 +150,26 @@ await ok('the poll: buckets, Ara\'s note escaped, not sorted with reasons, the l
   assert.deepEqual(ids(sectionOf(h, 'archive')), ['u2']);
   assert.deepEqual(ids(sectionOf(h, 'delete')), ['u3'], 'an archived chat leaves the view');
   const unsorted = sectionOf(h, 'unsorted');
-  assert.deepEqual(ids(unsorted), ['r1', 'u4'], 'newest first, as everywhere');
+  // r1's word is stale, but r1 is read: no press would sort it again, so it
+  // leaves the view rather than wait under Not sorted for good.
+  assert.deepEqual(ids(unsorted), ['u4']);
   assert.ok(unsorted.includes('Not sorted: the sorting did not complete.'));
-  assert.ok(unsorted.includes('A new message came in since it was sorted.'));
   assert.equal(el._triTimer, null, 'nothing open: no further poll');
+});
+
+await ok('Not sorted holds only what the next press sorts: unread chats, stale or failed', async () => {
+  const list = LIST.map((c) => ({ ...c, last: c.last ? { ...c.last } : c.last }));
+  list.push(chat('r2', { unread: 0, list_group: 'read', inbound_seq: 6 }));
+  const el = await mount(payload(list));
+  const doc = JSON.parse(JSON.stringify(DONE));
+  doc.entries.u2.seq = 2;  // a new message in u2, still unread
+  doc.entries.r2 = { bucket: null, error: 'the sorting did not complete', seq: 6, run: 'r' };
+  await openTriage(el, doc);
+  const unsorted = sectionOf(html(el), 'unsorted');
+  assert.deepEqual(ids(unsorted), ['u2', 'u4'], unsorted);
+  assert.ok(unsorted.includes('A new message came in since it was sorted.'));
+  assert.ok(!ids(html(el)).includes('r1') && !ids(html(el)).includes('r2'),
+    'read chats whose word went stale or failed leave the view');
 });
 
 await ok('no second press while Ara still writes a note, though the sorting is done', async () => {
@@ -206,6 +222,35 @@ await ok('Delete all takes two taps and deletes every row of the section', async
   await settle();
   assert.ok(!ids(html(el)).includes('u3'));
   assert.ok(!html(el).includes('tri-sec delete'), 'an empty section is not shown');
+});
+
+await ok('while Delete all works, the section says so instead of offering it again', async () => {
+  const list = LIST.map((c) => ({ ...c }));
+  list.push(chat('u5', { unread: 1, list_group: 'unread', inbound_seq: 1, last: { ts: '2026-11-17T09:00:00Z', direction: 'in', text: 'ad' } }));
+  const el = await mount(payload(list));
+  const doc = JSON.parse(JSON.stringify(DONE));
+  doc.entries.u5 = { bucket: 'delete', note: 'Advertising.', seq: 1, run: 'r' };
+  await openTriage(el, doc);
+  await el._triageAll('delete');
+  assert.ok(sectionOf(html(el), 'delete').includes('Delete 2 chats? For good'));
+  const run = el._triageAll('delete');
+  await settle();
+  let sec = sectionOf(html(el), 'delete');
+  assert.ok(sec.includes('Deleting… 0 of 2'), sec);
+  assert.ok(!sec.includes('data-tri-all='), 'no Delete all while it works');
+  const first = take((w) => w.method === 'POST' && /\/chats\/u[35]\/delete$/.test(w.url), 'the first');
+  first.answer({ deleted: true });
+  await settle();
+  sec = sectionOf(html(el), 'delete');
+  assert.ok(sec.includes('Deleting… 1 of 2'), sec);
+  // A poll meanwhile re-renders: still under way, still no button.
+  el._rerender();
+  assert.ok(sectionOf(html(el), 'delete').includes('Deleting… 1 of 2'));
+  take((w) => w.method === 'POST' && /\/chats\/u[35]\/delete$/.test(w.url), 'the second').answer({ deleted: true });
+  await run;
+  await settle();
+  assert.ok(!html(el).includes('tri-sec delete'), 'all gone: the section with them');
+  assert.equal(el._triDeleting, null);
 });
 
 await ok('without a follow-up an action row opens on its messages, and the heading names no Ara', async () => {
@@ -506,7 +551,7 @@ const closedHead = (h, sec) => {
 };
 
 // Two rows proposed for archive (u2, u5), one for delete (u3), one action
-// (u1); u4 and r1 are not sorted.
+// (u1); u4 is not sorted (r1 is read, its word stale: not in the view).
 const LIST2 = [...LIST, chat('u5', { unread: 1, list_group: 'unread', inbound_seq: 1,
   last: { ts: '2026-11-17T09:00:00Z', direction: 'in', text: 'old receipt' } })];
 const DONE2 = { ...DONE, entries: { ...DONE.entries, u5: { bucket: 'archive', note: 'Old receipt.', seq: 1, run: 'r' } } };
@@ -525,16 +570,16 @@ await ok('a section closes on its heading: count kept, rows and its button gone,
   const closed = closedHead(h, 'archive');
   assert.ok(closed.includes('aria-expanded="false"') && closed.includes('<span class="tri-n">2</span>'), closed);
   assert.ok(!closed.includes('data-tri-all') && !closed.includes('<ul'), closed);
-  assert.deepEqual(ids(h), ['u3', 'r1', 'u4'], 'only the open sections show rows');
+  assert.deepEqual(ids(h), ['u3', 'u4'], 'only the open sections show rows');
   assert.ok(sectionOf(h, 'delete').includes('data-tri-all="delete"'));
   // Remembered on this device: the next mount opens the view as it was left.
   assert.deepEqual(JSON.parse(stored.get('retinue.chats.triage.closed')).sort(), ['action', 'archive']);
   history.stack = [null];
   const two = await mount(payload(LIST2));
   await openTriage(two, DONE2);
-  assert.deepEqual(ids(html(two)), ['u3', 'r1', 'u4']);
+  assert.deepEqual(ids(html(two)), ['u3', 'u4']);
   two._toggleTriageSection('archive');
-  assert.deepEqual(ids(html(two)), ['u2', 'u5', 'u3', 'r1', 'u4']);
+  assert.deepEqual(ids(html(two)), ['u2', 'u5', 'u3', 'u4']);
   // An armed Delete all is disarmed by closing its section.
   await two._triageAll('delete');
   assert.equal(two._triArmed, 'delete');
@@ -567,10 +612,12 @@ await ok('multi-select in the view: the bar acts on what is selected, sections o
   assert.ok(sectionOf(h, 'archive').includes('Select none'));
   assert.deepEqual([...barOf(h).matchAll(/data-bulk="([a-z]+)"/g)].map((m) => m[1]),
     ['read', 'archive', 'mute', 'star', 'delete', 'cancel'], 'what the tray offers');
-  // A read row among them: no Mark read.
-  el._swipe._onSelect('r1', null, {});
+  // A read row among them (u1, read since it was sorted): no Mark read.
+  const u1 = el._data.chats.find((c) => c.id === 'u1');
+  u1.unread = 0; u1.list_group = 'read';
+  el._swipe._onSelect('u1', null, {});
   assert.ok(!barOf(html(el)).includes('data-bulk="read"'));
-  el._swipe._onSelect('r1', null, {});
+  el._swipe._onSelect('u1', null, {});
   // A closed section's rows leave the selection, and a pick of it does nothing.
   el._swipe._onSelect('u3', null, {});
   el._toggleTriageSection('delete');

@@ -637,6 +637,9 @@ class RetinueChats extends RetinueCard {
     this._tri = null;
     this._triMsg = '';
     this._triArmed = '';
+    // A "Delete all" under way: {total, done} — the section says so in place
+    // of its button until the last request has answered.
+    this._triDeleting = null;
     this._triTimer = null;
     // The sections the user closed (remembered on this device), and the
     // list's filter (the same).
@@ -1136,8 +1139,15 @@ class RetinueChats extends RetinueCard {
   // each that was not stays, marked failed with the server's reason (the
   // gateway answers 502 and touches nothing of the chat when its messages
   // cannot all go; a 503 is a deployment without the erase capability).
-  async _deleteMany(ids) {
-    const outs = await eachBounded(ids, BULK_CONCURRENCY, (id) => commitChatAction(id, 'delete'));
+  // `onEach(id, out)` hears of every answer as it comes (progress).
+  async _deleteMany(ids, onEach = null) {
+    const outs = await eachBounded(ids, BULK_CONCURRENCY, async (id) => {
+      const out = await commitChatAction(id, 'delete');
+      if (onEach) {
+        try { onEach(id, out); } catch (_e) { /* progress only */ }
+      }
+      return out;
+    });
     const gone = new Set();
     ids.forEach((id, k) => {
       const out = outs[k] || { ok: false, reason: 'No answer' };
@@ -1404,10 +1414,16 @@ class RetinueChats extends RetinueCard {
         if (listGroup(c) === 'unread') out.unsorted.push({ chat: c, entry: null, why: noWord });
         continue;
       }
+      // "Not sorted" promises that the next press sorts the chat, and a press
+      // sorts only the Unread tab: a chat that is read by now (opened, or
+      // read on another device) whose word failed or went stale leaves the
+      // view, as a read chat never sorted does — else it would wait there
+      // for a sorting that never comes.
+      const unread = listGroup(c) === 'unread';
       if (!['action', 'archive', 'delete'].includes(e.bucket)) {
-        out.unsorted.push({ chat: c, entry: e, why: e.error ? `Not sorted: ${e.error}.` : 'Not sorted.' });
+        if (unread) out.unsorted.push({ chat: c, entry: e, why: e.error ? `Not sorted: ${e.error}.` : 'Not sorted.' });
       } else if (Number.isInteger(c.inbound_seq) && Number.isInteger(e.seq) && c.inbound_seq !== e.seq) {
-        out.unsorted.push({ chat: c, entry: e, why: 'A new message came in since it was sorted.' });
+        if (unread) out.unsorted.push({ chat: c, entry: e, why: 'A new message came in since it was sorted.' });
       } else if (answeredSince(c, e)) {
         // The user wrote in it after the sorting: its word (an action, most
         // likely taken) no longer describes the chat. Read now, it leaves
@@ -1502,7 +1518,12 @@ class RetinueChats extends RetinueCard {
       if (!items.length) return '';
       const closed = this._triClosed.has(sec.id);
       let bulk = '';
-      if (closed) {
+      if (sec.id === 'delete' && this._triDeleting) {
+        // Under way: no second "Delete all" until every request answered.
+        const p = this._triDeleting;
+        bulk = `<button type="button" class="tri-all delete busy" disabled aria-busy="true">${
+          esc(`Deleting… ${Math.min(p.done, p.total)} of ${p.total}`)}</button>`;
+      } else if (closed) {
         // A closed section offers nothing over rows that are not on screen;
         // an armed Delete all is disarmed with them.
         if (sec.id === 'delete') this._triArmed = '';
@@ -1606,13 +1627,24 @@ class RetinueChats extends RetinueCard {
     }
     this._triArmed = '';
     this._flagging = true;
+    // Deleting takes a while (a mail thread's mails move to the Trash one
+    // request at a time): the section says it is under way, and how far,
+    // instead of offering "Delete all" again over rows still being deleted.
+    const progress = { total: ids.length, done: 0 };
+    this._triDeleting = progress;
+    this._rerender();
     try {
-      const outs = await this._deleteMany(ids);
+      const outs = await this._deleteMany(ids, () => {
+        progress.done += 1;
+        if (this._triDeleting === progress) this._rerender();
+      });
       const ok = outs.filter((o) => o && o.ok).length;
       showNotice(ok === ids.length ? `${ACTIONS.delete.done} ${ok}`
         : `${ACTIONS.delete.done} ${ok} of ${ids.length} — ${ids.length - ok} failed`);
     } finally {
       this._flagging = false;
+      if (this._triDeleting === progress) this._triDeleting = null;
+      if (this._triage) this._rerender();
     }
   }
 
@@ -2204,6 +2236,7 @@ class RetinueChats extends RetinueCard {
                  font-size: .76rem; font-weight: 600; background: var(--card-2, #1c2230); color: var(--fg, #e7ebf2); }
       .tri-all.delete { background: #d0564f; color: #fff; }
       .tri-all.delete.confirm { background: #a8322c; }
+      .tri-all.delete.busy { opacity: .75; cursor: progress; }
       /* Feedback on the sorting: saved notes, a field, a send. */
       .tri-fb { margin: 0 0 12px; padding: 8px 10px; border-radius: 12px; background: var(--card-2, #1c2230); }
       .tri-fb summary { cursor: pointer; font-size: .82rem; color: var(--accent, #6ea8fe); }
