@@ -297,10 +297,15 @@ from `NOW()`, so a query is reproducible. The same liveness definition serves
 the duplicate guard and `tags`.
 
 Filters (`--tag` any-of, `--actor`, `--since`, `--until`, `--min-relevance`)
-and `--limit` (default 20) work as before. The order is **summaries first,
-highest generation first, then everything newest first** — a broad recall's
-limit now cuts old episodic entries rather than the consolidated rules. A
-summary row reads
+work as before. The order is **summaries first, highest generation first,
+then single entries newest first**, and the two halves are **limited
+separately**: `--summary-limit` (default 10) caps the summaries, `--limit`
+(default 20) the single entries. One shared limit let summaries crowd out
+everything else: once a weekly compaction had produced twenty of them, a
+recall `--since` a week back listed nothing but summaries and hid every newer
+entry. `--summary-limit 0` lists single entries only, `--limit 0` summaries
+only. Both halves take the same filters, so `--since` also selects summaries
+by their own recording time. A summary row reads
 
 ```text
 - 2026-10-05 12:00:00Z (ara; ludmila, signal; relevance 0.8; SUMMARY gen 1 of 12 entries, 4 retired, covers 2026-08-30..2026-09-20; via claude-opus-5) [20261005T120000Z-c0ffee]
@@ -310,7 +315,8 @@ summary row reads
 where "of 12 entries" counts every member, kept and retired.
 `recall --expand <summary>` lists that summary's members regardless of any
 exclusion, each labeled `kept` or `retired`, in the same row format (no limit
-unless `--limit` is given); it does not combine with the filter flags.
+unless `--limit` is given); it does not combine with the filter flags or
+`--summary-limit`.
 `--json` returns the same rows as objects, including `expires`, `summary`,
 `generation`, `covers_from`, `covers_to`, `summarizes`, `retires` and
 `compacted_into` (and `role` under `--expand`). `compacted_into` and the

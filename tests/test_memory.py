@@ -107,6 +107,12 @@ class FakeStore:
                         row[key] = lit(f[key])
                 out.append(row)
             return out
+        # recall asks for summaries and single entries in two queries; hand
+        # each half only its own rows, as the store would.
+        if "FILTER EXISTS { ?m kb:generation ?m_gen }" in sparql:
+            return [r for r in self.rows if "gen" in r]
+        if "FILTER NOT EXISTS { ?m kb:generation ?m_gen }" in sparql:
+            return [r for r in self.rows if "gen" not in r]
         return list(self.rows)
 
     def ask(self, sparql):
@@ -478,7 +484,15 @@ def test_recall_query(mod):
     check("member counts", "COUNT(DISTINCT ?sm)" in q and "COUNT(DISTINCT ?rt)" in q, True)
     check("IRI concatenations wrapped in STR()",
           all(f"STR(?{v})" in q for v in ("cb", "sb", "qb", "sm", "rt", "ci")), True)
-    check("default limit 20", "LIMIT 20" in q, True)
+    check("two queries: summaries, then single entries", len(st.queries), 2)
+    qs, qe = st.queries
+    check("summary half", "FILTER EXISTS { ?m kb:generation ?m_gen }" in qs, True)
+    check("summary half: default limit 10", "LIMIT 10" in qs, True)
+    check("entry half", "FILTER NOT EXISTS { ?m kb:generation ?m_gen }" in qe, True)
+    check("entry half: default limit 20", "LIMIT 20" in qe, True)
+    check("both halves filtered alike",
+          all("VALUES ?want" in x and "kb:compactedInto ?m_summary" in x for x in (qs, qe)),
+          True)
 
     for flag, gone in (("--include-superseded", "kb:correctedBy ?m_corrected"),
                        ("--include-expired", "kb:expires ?m_expires"),
@@ -490,6 +504,37 @@ def test_recall_query(mod):
         others = {"kb:correctedBy ?m_corrected", "kb:expires ?m_expires",
                   "kb:compactedInto ?m_summary"} - {gone}
         check(f"{flag} keeps the others", all(o in q for o in others), True)
+
+
+def test_recall_limits(mod):
+    print("recall: summaries and entries limited separately")
+    many = [dict(SUMMARY_ROW, m=uri(PFX + f"20261005T120000Z-s{n:05d}")) for n in range(3)]
+    entry = dict(EXPIRED_ROW)
+    entry.pop("expires")
+    st = FakeStore(rows=many + [entry])
+    rc, out, _ = run(mod, ["recall", "--limit", "5", "--summary-limit", "2"], st)
+    check("ran", rc, 0)
+    check("limits applied per half",
+          ("LIMIT 2" in st.queries[0], "LIMIT 5" in st.queries[1]), (True, True))
+    check("summaries listed before the entry",
+          [l.endswith("]") for l in out.splitlines()].count(True), 4)
+    check("entry shown after summaries",
+          out.splitlines()[-2].endswith("[20260901T080000Z-exp001]"), True)
+
+    st = FakeStore(rows=many + [entry])
+    rc, out, _ = run(mod, ["recall", "--summary-limit", "0", "--json"], st)
+    check("--summary-limit 0: one query", len(st.queries), 1)
+    check("--summary-limit 0: entries only",
+          [r["summary"] for r in json.loads(out)], [False])
+
+    st = FakeStore()
+    rc, _, _ = run(mod, ["recall", "--limit", "0"], st)
+    check("--limit 0: summaries only",
+          (rc, len(st.queries), "FILTER EXISTS" in st.queries[0]), (0, 1, True))
+
+    st = FakeStore()
+    rc, _, err = run(mod, ["recall", "--summary-limit", "-1"], st)
+    check("negative limit refused", (rc, st.queries), (1, []))
 
 
 def test_recall_render(mod):
@@ -544,6 +589,12 @@ def test_expand(mod):
     check("does not combine with filters", (rc, st.queries), (1, []))
     rc, _, _ = run(mod, ["recall", "--expand", "x", "--include-compacted"], FakeStore())
     check("nor with the include flags", rc, 1)
+    rc, _, _ = run(mod, ["recall", "--expand", "20261005T120000Z-sum001",
+                         "--summary-limit", "3"], FakeStore())
+    check("nor with --summary-limit", rc, 1)
+    st = FakeStore()
+    run(mod, ["recall", "--expand", "20261005T120000Z-sum001"], st)
+    check("one query for the members", len(st.queries), 1)
     rc, out, _ = run(mod, ["recall", "--expand", "s1", "--json"],
                      FakeStore(rows=[kept]))
     check("json carries the role", json.loads(out)[0]["role"], "kept")
@@ -1048,7 +1099,7 @@ def main():
     for t in (test_parse_expires, test_normalize_model, test_session_tier,
               test_word_overlap, test_classify_and_closest, test_liveness,
               test_duplicate_guard, test_new_tag_guard, test_store_writes,
-              test_recall_query, test_recall_render, test_expand, test_tags,
+              test_recall_query, test_recall_limits, test_recall_render, test_expand, test_tags,
               test_validate_plan, test_compact_writes,
               test_review_followups):
         t(mod)
