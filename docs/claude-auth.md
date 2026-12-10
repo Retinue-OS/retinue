@@ -240,7 +240,14 @@ What the gateway does differently from every other Claude process here:
   fetches it only in its own login flow or on a first model turn, and the
   browser sign-in on `/claude-auth` installs the tokens alone — so before
   each start the gateway fetches `/api/oauth/profile` with the remote token
-  and records the block when it is missing.
+  and records the block when it is missing. A new sign-in may be another
+  account or organization, so the block is fetched again whenever the
+  sign-in's stamp differs from the one it was recorded for
+  (`.retinue-profile-signin` in the remote config dir); a failed fetch keeps
+  the block already there and is retried at the next start, while an answer
+  naming no organization removes it. The fetch has
+  10 s (less when `CLAUDE_OAUTH_HTTP_TIMEOUT` is lower), since `/health`
+  waits while a start is under way.
 
 Settings, all optional: `CLAUDE_REMOTE_GATEWAY_NAME` (the server's name in
 the app and the prefix of its sessions' names, default the instance's
@@ -439,7 +446,11 @@ them, override without a code change:
 CLAUDE_OAUTH_AUTHORIZE_URL=…   CLAUDE_OAUTH_TOKEN_URL=…
 CLAUDE_OAUTH_REDIRECT_URI=…    CLAUDE_OAUTH_CLIENT_ID=…
 CLAUDE_OAUTH_SCOPES=…          CLAUDE_OAUTH_USER_AGENT=…
+CLAUDE_OAUTH_PROFILE_URL=…
 ```
+
+`CLAUDE_OAUTH_PROFILE_URL` is the account profile the remote gateway reads
+(default `https://api.anthropic.com/api/oauth/profile`).
 
 The failure mode is graceful either way: the exchange surfaces the server's
 error on the page, and the console paths keep working.

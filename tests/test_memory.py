@@ -18,6 +18,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -109,11 +110,15 @@ class FakeStore:
             return out
         # recall asks for summaries and single entries in two queries; hand
         # each half only its own rows, as the store would.
+        # The query's LIMIT is honoured too, so a limit that never reached the
+        # query shows as too many rows.
+        rows = list(self.rows)
         if "FILTER EXISTS { ?m kb:generation ?m_gen }" in sparql:
-            return [r for r in self.rows if "gen" in r]
-        if "FILTER NOT EXISTS { ?m kb:generation ?m_gen }" in sparql:
-            return [r for r in self.rows if "gen" not in r]
-        return list(self.rows)
+            rows = [r for r in rows if "gen" in r]
+        elif "FILTER NOT EXISTS { ?m kb:generation ?m_gen }" in sparql:
+            rows = [r for r in rows if "gen" not in r]
+        limit = re.search(r"\bLIMIT (\d+)", sparql)
+        return rows[:int(limit.group(1))] if limit else rows
 
     def ask(self, sparql):
         self.asks.append(sparql)
@@ -516,10 +521,10 @@ def test_recall_limits(mod):
     check("ran", rc, 0)
     check("limits applied per half",
           ("LIMIT 2" in st.queries[0], "LIMIT 5" in st.queries[1]), (True, True))
-    check("summaries listed before the entry",
-          [l.endswith("]") for l in out.splitlines()].count(True), 4)
-    check("entry shown after summaries",
-          out.splitlines()[-2].endswith("[20260901T080000Z-exp001]"), True)
+    ids = [l[l.rindex("[") + 1:-1] for l in out.splitlines() if l.endswith("]")]
+    check("two of three summaries, then the entry",
+          ids, ["20261005T120000Z-s00000", "20261005T120000Z-s00001",
+                "20260901T080000Z-exp001"])
 
     st = FakeStore(rows=many + [entry])
     rc, out, _ = run(mod, ["recall", "--summary-limit", "0", "--json"], st)
