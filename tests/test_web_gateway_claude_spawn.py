@@ -46,7 +46,10 @@ def _load_gateway(tmp: Path, env: dict[str, str]):
                 "RETINUE_ROUTER_MODEL", "RETINUE_FRONTIER_MODEL",
                 "RETINUE_DASHBOARD_MODEL",
                 "RETINUE_CLAUDE_MODEL", "TRANSCRIPT_CLEANUP_MODEL",
-                "PRESENTATION_LINT_MODEL", "CONVERSATION_BASE_URL"):
+                "PRESENTATION_LINT_MODEL", "CONVERSATION_BASE_URL",
+                # A deployment that runs thread turns over ACP has this set;
+                # these checks are about the `claude -p` spawn.
+                "RETINUE_THREAD_BACKEND", "RETINUE_ACP_AGENT_COMMAND"):
         os.environ.pop(var, None)
     os.environ["CONVERSATIONS_DIR"] = str(tmp / "convs")
     os.environ["CONVERSATION_DIR"] = str(tmp / "convlog")
