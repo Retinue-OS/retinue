@@ -591,6 +591,9 @@ CLAUDE_SPAWN_ENOENT_DEADLINE_SECONDS = float(
     os.environ.get("CLAUDE_SPAWN_ENOENT_DEADLINE_SECONDS", "60"))
 CLAUDE_SPAWN_BACKOFF_SECONDS = 0.5
 CLAUDE_BIN = "/usr/bin/claude"
+# Where a session works: the image's framework root. A name so the ACP
+# backend's tests can point it at a directory that exists outside the image.
+SESSION_CWD = "/workspace"
 
 
 def _log_claude_auth(msg: str) -> None:
@@ -7642,7 +7645,7 @@ def _run_acp_turn(cid: str, resume_id: str | None, prompt: str, run_model: str,
 
     try:
         return acp_turn.run_turn(
-            command=ACP_AGENT_COMMAND, cwd="/workspace", env=env, prompt=prompt,
+            command=ACP_AGENT_COMMAND, cwd=SESSION_CWD, env=env, prompt=prompt,
             resume_id=resume_id, model=run_model, mode=ACP_PERMISSION_MODE,
             baseline=baseline, options=options,
             ask_permission=lambda asked: _acp_ask_permission(cid, asked),

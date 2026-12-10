@@ -66,8 +66,9 @@ def _load_gateway(tmp: Path, env: dict[str, str] | None = None):
         f"web_gateway_acp_under_test_{tmp.name}", SCRIPTS_DIR / "web-gateway.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    # No sign-in to refresh and no devices to notify in a test.
+    # No sign-in to refresh in a test, and no /workspace outside the image.
     mod.claude_auth.ensure_fresh_credentials = lambda **kwargs: None
+    mod.SESSION_CWD = str(tmp)
     return mod
 
 
