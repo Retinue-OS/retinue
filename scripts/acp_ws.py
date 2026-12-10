@@ -40,6 +40,7 @@ import ssl
 import struct
 import sys
 import threading
+import time
 import urllib.parse
 
 _GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -64,6 +65,9 @@ class WebSocket:
         self._reader, self._writer, self._mask = reader, writer, mask
         self._send_lock = threading.Lock()
         self.closed = False
+        # When the peer was last heard from (any frame, a pong included): what
+        # tells a quiet connection from one whose other end is gone.
+        self.last_heard = time.monotonic()
 
     def _read_exact(self, n: int) -> bytes:
         data = b""
@@ -122,6 +126,7 @@ class WebSocket:
                 raise Closed("message too large")
             key = self._read_exact(4) if masked else b""
             payload = self._read_exact(size)
+            self.last_heard = time.monotonic()
             if masked:
                 payload = _xor(payload, key)
             if opcode == OP_PING:

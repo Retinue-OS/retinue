@@ -969,7 +969,9 @@ two; the client was written for an agent that runs next to it):
 **Limits.** Each connection is an agent process of some 250 MB for as long as
 the client keeps it open, so at most
 `RETINUE_ACP_ENDPOINT_MAX_CONNECTIONS` (2) are served and the next is
-answered 503. The gateway pings a quiet connection every 30 s. A restart of
+answered 503. The gateway pings a quiet connection every 30 s and hangs up
+on a client that has answered none for three rounds (a closed laptop, a lost
+network), so it does not keep its agent and a connection. A restart of
 the container ends the connections; the sessions stay and can be loaded
 again.
 

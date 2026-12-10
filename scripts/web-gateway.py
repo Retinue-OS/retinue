@@ -7727,7 +7727,7 @@ def _acp_endpoint_sessions() -> acp_endpoint.OwnedSessions:
     return acp_endpoint.OwnedSessions(Path(STATE_FILE).with_name("acp-endpoint-sessions.json"))
 
 
-def _acp_endpoint_serve(ws: "acp_ws.WebSocket") -> None:
+def _acp_endpoint_serve(ws: "acp_ws.WebSocket", sock=None) -> None:
     """Run one client's connection: start the agent, pass the messages both
     ways under acp_endpoint.Policy, and end both when either side goes.
 
@@ -7764,6 +7764,15 @@ def _acp_endpoint_serve(ws: "acp_ws.WebSocket") -> None:
         for line in acp_endpoint.dump(messages):
             ws.send_text(line)
 
+    def hang_up() -> None:
+        # Unblocks the read below when the other end will never say goodbye.
+        ws.close()
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
     def agent_pump() -> None:
         try:
             for line in proc.stdout:
@@ -7776,15 +7785,23 @@ def _acp_endpoint_serve(ws: "acp_ws.WebSocket") -> None:
                 to_client(client_bound)
         except (acp_ws.Closed, OSError, ValueError):
             pass
-        ws.close()
+        hang_up()       # the agent is gone: nothing is left to talk to
 
     def pinger() -> None:
-        # Keeps a quiet connection open through proxies that drop idle ones.
+        # Keeps a quiet connection open through proxies that drop idle ones,
+        # and notices a client that vanished without closing (a laptop lid, a
+        # lost network): a peer that answers no ping for three rounds is gone,
+        # and must not keep its agent and one of the few connections.
         while proc.poll() is None and not ws.closed:
             time.sleep(ACP_ENDPOINT_PING_SECONDS)
+            if time.monotonic() - ws.last_heard > 3 * ACP_ENDPOINT_PING_SECONDS:
+                print("[web-gateway] ACP endpoint: the client stopped answering", flush=True)
+                hang_up()
+                return
             try:
                 ws.ping()
             except acp_ws.Closed:
+                hang_up()
                 return
 
     threading.Thread(target=agent_pump, daemon=True).start()
@@ -23917,7 +23934,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             ws = acp_ws.accept(self)
             print("[web-gateway] ACP endpoint: a client connected", flush=True)
-            _acp_endpoint_serve(ws)
+            _acp_endpoint_serve(ws, self.connection)
         except Exception as exc:  # noqa: BLE001 - a connection never takes the server down
             print(f"[web-gateway] ACP endpoint connection failed: {exc!r}", flush=True)
         finally:

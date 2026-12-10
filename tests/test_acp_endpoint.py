@@ -411,6 +411,18 @@ def check_endpoint_end_to_end(tmp: Path):
         client.close()
         second.close()
         _wait_for(lambda: gw._acp_endpoint_slots._value == 2, "both slots to be free")
+        # A client that vanishes without closing (it stops answering pings)
+        # is hung up on, and its slot comes back too.
+        gw.ACP_ENDPOINT_PING_SECONDS = 0.1
+        name, port = host.split(":")
+        silent = socket.create_connection((name, int(port)), timeout=10)
+        silent.sendall(("GET /acp HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\n"
+                        "Upgrade: websocket\r\nSec-WebSocket-Key: eA==\r\n\r\n").encode())
+        assert b" 101 " in silent.recv(200)
+        _wait_for(lambda: gw._acp_endpoint_slots._value == 1, "the silent client's slot to be taken")
+        _wait_for(lambda: gw._acp_endpoint_slots._value == 2, "the silent client to be dropped")
+        silent.close()
+        gw.ACP_ENDPOINT_PING_SECONDS = 30.0
         third = _Client(host)
         reply = third.call(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         assert "result" in reply
