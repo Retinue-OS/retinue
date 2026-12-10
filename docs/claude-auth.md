@@ -244,7 +244,8 @@ What the gateway does differently from every other Claude process here:
   account or organization, so the block is fetched again whenever the
   sign-in's stamp differs from the one it was recorded for
   (`.retinue-profile-signin` in the remote config dir); a failed fetch keeps
-  the block already there and is retried at the next start. The fetch has
+  the block already there and is retried at the next start, while an answer
+  naming no organization removes it. The fetch has
   10 s (less when `CLAUDE_OAUTH_HTTP_TIMEOUT` is lower), since `/health`
   waits while a start is under way.
 

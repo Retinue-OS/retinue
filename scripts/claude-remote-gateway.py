@@ -414,15 +414,21 @@ def ensure_account(config_dir: Path, fetch=_fetch_profile, now=time.time) -> str
     token = (creds.get("claudeAiOauth") or {}).get("accessToken")
     if not token:
         return None
-    # A failure keeps a block already there: the same account in the common
-    # case, and the next start tries again.
+    # A failed fetch keeps a block already there: the same account in the
+    # common case, and the next start tries again.
     kept = "; keeping the recorded one" if present else ""
     try:
         block = oauth_account(fetch(token), int(now() * 1000))
     except (OSError, ValueError, urllib.error.URLError) as exc:
         return f"profile fetch failed: {exc}{kept}"
     if block is None:
-        return f"profile names no organization{kept}"
+        if present:
+            # A definite answer, unlike a failed fetch: the block on record
+            # is another sign-in's, and the server must not run on it.
+            del state["oauthAccount"]
+            _write_json(state_path, state)
+            return "profile names no organization; dropped the previous sign-in's"
+        return "profile names no organization"
     state["oauthAccount"] = block
     _write_json(state_path, state)
     try:

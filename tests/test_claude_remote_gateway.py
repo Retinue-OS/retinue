@@ -202,6 +202,12 @@ def test_ensure_account():
         assert state["oauthAccount"]["organizationUuid"] == "org-2"
         assert state["remoteDialogSeen"] is True
         assert crg.ensure_account(cfg, fetch=boom) is None, "same sign-in: no fetch"
+        # A new sign-in without an organization: the old block must go.
+        stamp.write_text("1800000000.000\n")
+        said = crg.ensure_account(cfg, fetch=lambda t: {"account": {}})
+        assert said.startswith("profile names no organization; dropped"), said
+        state = json.loads((cfg / ".claude.json").read_text())
+        assert "oauthAccount" not in state and state["remoteDialogSeen"] is True
         # A failing or org-less answer leaves the file alone and says so.
         (cfg / ".claude.json").write_text("{}")
         assert crg.ensure_account(cfg, fetch=boom) == "profile fetch failed: down"
