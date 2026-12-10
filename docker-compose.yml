@@ -369,6 +369,13 @@ services:
       # Overrides the router tier for unpinned dashboard threads only, so the
       # door in front of the user can be strong while dispatch stays cheap.
       - RETINUE_DASHBOARD_MODEL
+      # How a dashboard thread's turn the user started is run: "print"
+      # (claude -p, the default) or "acp" — the same session driven over the
+      # Agent Client Protocol, so a tool call that needs permission becomes a
+      # question in the thread (docs/dashboard.md, "Turns over ACP").
+      - RETINUE_THREAD_BACKEND
+      - RETINUE_ACP_AGENT_COMMAND
+      - RETINUE_ACP_PERMISSION_WAIT_SECONDS
       # Per-subagent model overrides (scripts/agent_models.py): the deployment
       # default; the dashboard's Settings › Agent models card writes the file
       # (RETINUE_AGENT_MODELS_FILE, default on the persistent /root volume).

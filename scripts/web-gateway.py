@@ -49,6 +49,8 @@ Projects (dashboard project pages):
                                          content on a concurrent change.
   POST /conversations/<id>/messages   -> user reply (body {message}); async reply.
   POST /conversations/<id>/read       -> clear the thread's unread flag.
+  POST /conversations/<id>/permission -> answer the question a running turn
+                                         asked (body {id, decision}); edge only.
   POST /conversations/<id>/archive    -> the thread bar's Archive (`muted`
                                          untouched: news brings it back).
   POST /conversations/<id>/unarchive  -> back in the list, `muted` cleared.
@@ -543,6 +545,7 @@ import attention_store
 import build_stamp
 import calendar_trigger
 import chamber_apps
+import acp_turn
 import claude_auth
 import agent_models
 import content_policy
@@ -588,6 +591,9 @@ CLAUDE_SPAWN_ENOENT_DEADLINE_SECONDS = float(
     os.environ.get("CLAUDE_SPAWN_ENOENT_DEADLINE_SECONDS", "60"))
 CLAUDE_SPAWN_BACKOFF_SECONDS = 0.5
 CLAUDE_BIN = "/usr/bin/claude"
+# Where a session works: the image's framework root. A name so the ACP
+# backend's tests can point it at a directory that exists outside the image.
+SESSION_CWD = "/workspace"
 
 
 def _log_claude_auth(msg: str) -> None:
@@ -629,6 +635,29 @@ def _run_claude(cmd, **kwargs):
 STATE_FILE = os.environ.get("WEB_GATEWAY_STATE", "/tmp/web-session-state.json")
 PORT = int(os.environ.get("WEB_GATEWAY_PORT", "8080"))
 CLAUDE_PERMISSION_MODE = os.environ.get("CLAUDE_PERMISSION_MODE", "acceptEdits")
+# How a dashboard thread's turn the user started reaches its agent
+# (docs/dashboard.md, "Turns over ACP"). "print" (the default) is `claude -p`:
+# a tool call outside the allowlist is denied, nobody can be asked. "acp"
+# drives the same Claude Code session over the Agent Client Protocol
+# (scripts/acp_turn.py), so such a call becomes a question in the thread and
+# the reply shows while it is written. One switch for the deployment, not a
+# per-thread choice: the session is the same either way (each backend resumes
+# what the other wrote), so turning it off loses nothing. Turns nobody attends
+# — a chat arrival, a message posted from inside the container, POST /message —
+# stay on `claude -p` whatever this says: there is no one to answer.
+THREAD_BACKEND = os.environ.get("RETINUE_THREAD_BACKEND", "print").strip().lower() or "print"
+# The command that starts the ACP agent (the image ships Claude Code's
+# adapter). Another ACP agent can be named here; split like a shell would.
+ACP_AGENT_COMMAND = shlex.split(
+    os.environ.get("RETINUE_ACP_AGENT_COMMAND", "").strip() or "claude-agent-acp")
+# How long a permission question waits for the user before it counts as "no".
+# The turn holds its session (not a worker slot) meanwhile, so this is also
+# how long a later message in the same thread can wait behind an unanswered
+# question — which is why a message the user writes instead answers it (no).
+ACP_PERMISSION_WAIT_SECONDS = float(os.environ.get("RETINUE_ACP_PERMISSION_WAIT_SECONDS", "600"))
+# `claude -p` modes map onto ACP's: "dontAsk" (deny what is not allowed) has
+# no meaning where asking is possible and becomes "default".
+ACP_PERMISSION_MODE = {"dontAsk": "default"}.get(CLAUDE_PERMISSION_MODE, CLAUDE_PERMISSION_MODE)
 CLAUDE_MODEL = os.environ.get("RETINUE_CLAUDE_MODEL", "").strip()
 # Model tiers (docs/model-routing.md): a turn with no pinned model starts on
 # the router tier — Ara junior answers the door — and a turn junior escalates
@@ -1685,6 +1714,7 @@ _CONV_UNARCHIVE_RE = re.compile(r"^/conversations/([0-9a-f]{32})/unarchive/?$")
 _CONV_FLAGS_RE = re.compile(r"^/conversations/([0-9a-f]{32})/flags/?$")
 _CONV_DELETE_RE = re.compile(r"^/conversations/([0-9a-f]{32})/delete/?$")
 _CONV_MODEL_RE = re.compile(r"^/conversations/([0-9a-f]{32})/model/?$")
+_CONV_PERMISSION_RE = re.compile(r"^/conversations/([0-9a-f]{32})/permission/?$")
 _CONV_SHELL_OUTCOME_RE = re.compile(
     r"^/conversations/([0-9a-f]{32})/shell-actions/([0-9a-f]{32})/outcome/?$")
 _INTERNAL_CONV_REDACT_RE = re.compile(r"^/internal/conversations/([0-9a-f]{32})/redact/?$")
@@ -7450,6 +7480,228 @@ def _turn_usage(data: dict, baseline: dict | None) -> dict:
     return {"total_cost_usd": total, "modelUsage": turn_models}
 
 
+# ── Turns over ACP: what a running turn shows, and its questions ─────────────
+# (docs/dashboard.md, "Turns over ACP".) Kept in memory, never in the thread
+# file: a turn does not survive this process, so neither does what it was
+# showing — and a command line or a path under review has no business in a
+# stored thread before the user has seen it.
+_conv_live_lock = threading.Lock()
+_conv_live: dict[str, dict] = {}
+_acp_missing_logged = False
+# What a question's answer may be. "allow_thread" allows the tool for the
+# rest of this thread (stored on the thread, `allowed_tools`) and is offered
+# only where the tool's name says enough — never for a shell command, whose
+# name says nothing about what the next one does.
+_PERMISSION_DECISIONS = ("allow", "allow_thread", "deny")
+_PERMISSION_NO_THREAD_RULE = ("Bash", "BashOutput", "KillShell")
+
+
+def _acp_backend_ready() -> bool:
+    """Whether a user's turn goes over ACP: the deployment asked for it and
+    the agent command exists. A missing command is said once, and the turn
+    runs on `claude -p` — the switch must never take the dashboard down."""
+    global _acp_missing_logged
+    if THREAD_BACKEND != "acp":
+        return False
+    if shutil.which(ACP_AGENT_COMMAND[0]):
+        return True
+    if not _acp_missing_logged:
+        _acp_missing_logged = True
+        print(f"[web-gateway] RETINUE_THREAD_BACKEND=acp but {ACP_AGENT_COMMAND[0]!r} "
+              "is not installed — thread turns stay on `claude -p`", flush=True)
+    return False
+
+
+def _conv_live_update(cid: str, **fields) -> None:
+    with _conv_live_lock:
+        _conv_live.setdefault(cid, {}).update(fields)
+
+
+def _conv_live_clear(cid: str) -> None:
+    with _conv_live_lock:
+        entry = _conv_live.pop(cid, None)
+    question = (entry or {}).get("permission")
+    if question:
+        question["event"].set()   # nobody is left to hear the answer
+
+
+def _conv_with_live(conv: dict) -> dict:
+    """The thread as GET /conversations/<id> serves it: with what its running
+    turn has written so far (`live_text`), what it is doing (as
+    `pending_status`) and the question it is waiting on (`permission`)."""
+    with _conv_live_lock:
+        entry = dict(_conv_live.get(conv.get("id") or "") or {})
+    if not entry or not conv.get("pending"):
+        return conv
+    out = dict(conv)
+    if entry.get("text"):
+        out["live_text"] = entry["text"]
+    question = entry.get("permission")
+    if question:
+        out["permission"] = {k: question[k] for k in
+                             ("id", "tool", "title", "detail", "reason", "thread_rule")}
+        out["pending_status"] = "Ara is waiting for your permission"
+    elif entry.get("status"):
+        out["pending_status"] = entry["status"]
+    return out
+
+
+def _conv_answer_permission(cid: str, question_id: str, decision: str) -> bool:
+    """Record the user's answer to the question a thread's turn is waiting
+    on; False when that question is no longer open."""
+    with _conv_live_lock:
+        question = (_conv_live.get(cid) or {}).get("permission")
+        if not question or question["id"] != question_id or question["decision"]:
+            return False
+        if decision == "allow_thread" and not question["thread_rule"]:
+            decision = "allow"
+        question["decision"] = decision
+    question["event"].set()
+    return True
+
+
+def _conv_drop_permission(cid: str) -> None:
+    """The user wrote into the thread instead of answering its open question:
+    the question is withdrawn and the turn asking it cancelled (not merely
+    told no, which would let it carry on and ask again), so the turn their
+    message started can run."""
+    with _conv_live_lock:
+        question = (_conv_live.get(cid) or {}).get("permission")
+        if not question or question["decision"]:
+            return
+        question["decision"] = "cancel"
+    question["event"].set()
+
+
+def _acp_ask_permission(cid: str, asked: dict, escalate_file: str | None = None) -> str:
+    """A tool call the session may not make by itself: ask the user in the
+    thread and wait for the answer (acp_turn.ALLOW, DENY, or CANCEL when the
+    user wrote instead of answering).
+
+    A junior turn (one offered `escalate_file`) is never asked about: a tool
+    call that needs the user's yes lies outside junior's whitelist by
+    definition, and a yes given to junior would be thrown away with her
+    reply. The gateway escalates for her instead — it touches the flag and
+    cancels the turn, so the turn re-runs on the frontier tier, which asks.
+
+    Runs in the turn's own thread, which holds the thread's session lock and
+    a worker slot. The slot is given back while the question is open — an
+    unanswered question must not keep other threads from running — and the
+    wait ends after ACP_PERMISSION_WAIT_SECONDS as a no. The answer comes in
+    through POST /conversations/<id>/permission, which only the reverse proxy
+    reaches: another process in this container (a turn working a stranger's
+    mail, say) cannot say yes for the user."""
+    tool = str(asked.get("tool") or "tool")
+    conv = _load_conv(cid)
+    if conv is None:
+        return acp_turn.DENY
+    if tool in (conv.get("allowed_tools") or []):
+        return acp_turn.ALLOW
+    if escalate_file:
+        try:
+            Path(escalate_file).touch()
+        except OSError as exc:
+            print(f"[web-gateway] conversation {cid}: could not escalate junior's "
+                  f"question about {tool}: {exc!r} — denied", flush=True)
+            return acp_turn.DENY
+        print(f"[web-gateway] conversation {cid}: junior needs permission for {tool} — "
+              "escalating instead of asking", flush=True)
+        return acp_turn.CANCEL
+    question = {
+        "id": uuid.uuid4().hex, "tool": tool,
+        "title": str(asked.get("title") or "")[:300],
+        "detail": str(asked.get("detail") or "")[:4000],
+        "reason": str(asked.get("reason") or "")[:500],
+        "thread_rule": tool not in _PERMISSION_NO_THREAD_RULE,
+        "event": threading.Event(), "decision": None,
+    }
+    _conv_live_update(cid, permission=question)
+    # The user may have put the phone down while Ara worked: a question
+    # nobody sees is a turn that waits ten minutes and then gives up.
+    # Only the tool's name leaves the device's lock screen out of the detail.
+    _push_conv_notification(conv, f"Ara asks for permission to use {tool}")
+    _worker_pool.release()
+    try:
+        question["event"].wait(ACP_PERMISSION_WAIT_SECONDS)
+    finally:
+        _worker_pool.acquire()
+        with _conv_live_lock:
+            entry = _conv_live.get(cid)
+            if entry and entry.get("permission") is question:
+                entry.pop("permission", None)
+    decision = question["decision"]
+    if decision is None:
+        print(f"[web-gateway] conversation {cid}: permission for {tool} not answered "
+              f"within {ACP_PERMISSION_WAIT_SECONDS:g}s — denied", flush=True)
+        return acp_turn.DENY
+    if decision == "allow_thread":
+        with _conversations_lock:
+            current = _load_conv(cid)
+            if current is not None:
+                current["allowed_tools"] = sorted(set(current.get("allowed_tools") or []) | {tool})
+                _save_conv(current)
+    if decision == "cancel":
+        return acp_turn.CANCEL
+    return acp_turn.DENY if decision == "deny" else acp_turn.ALLOW
+
+
+# What a turn the user stopped by writing instead of answering its question
+# says in the thread (gateway copy, English like the other gateway-authored
+# replies): the turn's own words so far, then this.
+ACP_CANCELLED_NOTE = ("_Stopped here: you wrote instead of answering the permission "
+                      "question, so your message is taken up next._")
+
+
+def _acp_cancelled_reply(result, escalate_file: str | None):
+    """A turn cancelled because the user wrote instead of answering ends as a
+    reply that says so, not as "(no reply)". A junior turn cancelled to
+    escalate is left alone: its reply is discarded anyway."""
+    if escalate_file or result.returncode != 0:
+        return result
+    try:
+        data = json.loads(result.stdout)
+    except (TypeError, ValueError):
+        return result
+    if not (isinstance(data, dict) and data.get("cancelled")):
+        return result
+    text = str(data.get("result") or "").strip()
+    data["result"] = f"{text}\n\n{ACP_CANCELLED_NOTE}" if text else ACP_CANCELLED_NOTE
+    return acp_turn.Result(result.returncode, json.dumps(data), result.stderr)
+
+
+def _run_acp_turn(cid: str, resume_id: str | None, prompt: str, run_model: str,
+                  env: dict, baseline: dict | None):
+    """One thread turn over ACP, returned like a finished `claude -p`
+    (acp_turn.Result). The session sees what a `claude -p` turn sees: the
+    same environment, the same extra directories, the same agent overrides."""
+    claude_auth.ensure_fresh_credentials(log=_log_claude_auth)
+    MESSAGE_FILES_DIR.mkdir(parents=True, exist_ok=True)
+    env = dict(env)
+    env.setdefault("CLAUDE_CODE_EXECUTABLE", CLAUDE_BIN)
+    options: dict = {"additionalDirectories": [
+        "/root/.claude/uploads", str(CONVERSATION_ATTACHMENTS_DIR), str(MESSAGE_FILES_DIR)]}
+    agents = agent_models.cli_args()
+    if len(agents) == 2:
+        options["extraArgs"] = {agents[0].lstrip("-"): agents[1]}
+
+    def status(title: str) -> None:
+        _conv_live_update(cid, status=f"Ara is working: {title[:120]}")
+
+    # Offered only to junior (session_env.build): her questions escalate.
+    escalate_file = env.get("RETINUE_ESCALATE_FILE") or None
+    try:
+        result = acp_turn.run_turn(
+            command=ACP_AGENT_COMMAND, cwd=SESSION_CWD, env=env, prompt=prompt,
+            resume_id=resume_id, model=run_model, mode=ACP_PERMISSION_MODE,
+            baseline=baseline, options=options,
+            ask_permission=lambda asked: _acp_ask_permission(cid, asked, escalate_file),
+            on_status=status,
+            on_text=lambda text: _conv_live_update(cid, text=text))
+        return _acp_cancelled_reply(result, escalate_file)
+    finally:
+        _conv_live_clear(cid)
+
+
 def send_message(message: str, display_question: str | None = None,
                  session_key: str = DEFAULT_SESSION_KEY,
                  model: str | None = None,
@@ -7630,7 +7882,12 @@ def send_message(message: str, display_question: str | None = None,
             want_shell_actions = (reply_attachments if reply_shell_actions is None
                                   else reply_shell_actions)
 
-            def _spawn(cmd: list[str], run_model: str):
+            # A turn the user started in a dashboard thread (the proof is
+            # `user_turn`) can be asked things, so it may run over ACP; every
+            # other turn has nobody to answer and keeps `claude -p`.
+            live_turn = bool(thread_id and user_turn) and _acp_backend_ready()
+
+            def _spawn(resume_id: str | None, prompt: str, run_model: str):
                 # The session's environment is built from the allowlist in
                 # scripts/session_env.py, never copied from this daemon's —
                 # the gateway holds the mailbox credentials for its e-mail
@@ -7665,7 +7922,11 @@ def send_message(message: str, display_question: str | None = None,
                     shell_health_sync=shell_health_sync_id or None,
                     shell_health_sync_dir=(SHELL_HEALTH_SYNC_DIR
                                            if shell_health_sync_id else None))
-                return _run_claude(cmd, capture_output=True, text=True,
+                if live_turn:
+                    return _run_acp_turn(thread_id, resume_id, prompt, run_model, env,
+                                         state.get("usage") if resume_id else None)
+                return _run_claude(_build_cmd(resume_id, prompt, run_model),
+                                   capture_output=True, text=True,
                                    cwd="/workspace", env=env)
 
             # Known before the spawns, so the finally below can act on them
@@ -7680,8 +7941,7 @@ def send_message(message: str, display_question: str | None = None,
                 if resume and _session_is_fresh(state, session_key):
                     session_action = "resumed"
                     run_resume, run_prompt = state["session_id"], message
-                    result = _spawn(_build_cmd(run_resume, run_prompt, effective_model),
-                                    effective_model)
+                    result = _spawn(run_resume, run_prompt, effective_model)
                     if result.returncode != 0 and _resume_refused(result):
                         # The state file outlived the transcript. Start over rather
                         # than hand the user an error for a session they never chose.
@@ -7692,8 +7952,7 @@ def send_message(message: str, display_question: str | None = None,
                         )
                         session_action = "restarted"
                         run_resume, run_prompt = None, restart_message or message
-                        result = _spawn(_build_cmd(run_resume, run_prompt, effective_model),
-                                        effective_model)
+                        result = _spawn(run_resume, run_prompt, effective_model)
                 else:
                     # A new session — none stored, or the stored one went
                     # (expired, or reset by another turn while this one waited
@@ -7702,8 +7961,7 @@ def send_message(message: str, display_question: str | None = None,
                     # "what is new" fragment.
                     session_action = "new"
                     run_resume, run_prompt = None, restart_message or message
-                    result = _spawn(_build_cmd(run_resume, run_prompt, effective_model),
-                                    effective_model)
+                    result = _spawn(run_resume, run_prompt, effective_model)
 
                 escalated = False
                 if escalate_flag is not None and escalate_flag.exists():
@@ -7717,9 +7975,7 @@ def send_message(message: str, display_question: str | None = None,
                             orphaned.append(junior_session)
                         print(f"[web-gateway] {session_key}: junior escalated — "
                               f"re-running on {FRONTIER_MODEL}", flush=True)
-                        result = _spawn(
-                            _build_cmd(run_resume, run_prompt, FRONTIER_MODEL),
-                            FRONTIER_MODEL)
+                        result = _spawn(run_resume, run_prompt, FRONTIER_MODEL)
 
                 # Only the kept run's manifest is read for its contents; the
                 # discarded runs' ones are dropped. A failed run's files go
@@ -19749,6 +20005,10 @@ class Handler(BaseHTTPRequestHandler):
         if model_match:
             self._handle_conversation_model(model_match.group(1))
             return
+        permission_match = _CONV_PERMISSION_RE.match(self.path)
+        if permission_match:
+            self._handle_conversation_permission(permission_match.group(1))
+            return
         health_sync_match = _SHELL_HEALTH_SYNC_RE.match(self.path.split("?", 1)[0])
         if health_sync_match:
             self._handle_shell_health_sync(health_sync_match.group(1))
@@ -23492,8 +23752,41 @@ class Handler(BaseHTTPRequestHandler):
             self._send_conv_missing(cid)
             return
         _conv_note_health_sync(conv, sync_id)
+        if self._via_edge():
+            # Words instead of a tap on the question the running turn asked.
+            _conv_drop_permission(cid)
         _start_conv_turn(cid)
         self._send_json(200, _load_conv(cid) or conv)
+
+    def _handle_conversation_permission(self, cid: str) -> None:
+        """The user answers the question a running turn asked (a tool call
+        that needs their permission): body {"id": <question id>, "decision":
+        "allow" | "allow_thread" | "deny"}. 409 when that question is no
+        longer open (answered, timed out, or the turn ended). Behind the
+        dashboard's own auth and, like everything that acts with the user's
+        authority, only through the reverse proxy and from the dashboard's
+        own origin: the turn that asks runs in this container, and must not
+        be able to answer itself — nor may anything else in here."""
+        if not self._claude_auth_same_origin():
+            self._send_json(403, {"error": "cross-site request rejected"})
+            return
+        ok, reason = self._request_from_edge(f"permission answer for {cid}")
+        if not ok:
+            self._send_json(403, {"error": "forbidden", "reason": reason})
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            self._send_json(400, {"error": "invalid JSON"})
+            return
+        decision = payload.get("decision")
+        question_id = payload.get("id")
+        if decision not in _PERMISSION_DECISIONS or not isinstance(question_id, str):
+            self._send_json(400, {"error": "invalid answer"})
+            return
+        if not _conv_answer_permission(cid, question_id, decision):
+            self._send_json(409, {"error": "no such open question"})
+            return
+        self._send_json(200, {"status": "ok"})
 
     def _handle_conversation_read(self, cid: str) -> None:
         conv = _conv_set_flags(cid, unread=False, read_at=datetime.now(timezone.utc).isoformat())
@@ -23691,6 +23984,7 @@ class Handler(BaseHTTPRequestHandler):
             # goes when the chat is deleted, and not on its own.
             self._send_json(409, {"error": "a chat's companion thread is deleted with its chat"})
             return
+        _conv_live_clear(cid)   # a question its running turn asked dies with it
         _delete_conversation(cid, by_user=True)
         print(f"[web-gateway] deleted thread {cid} at the user's request", flush=True)
         self._send_json(200, {"deleted": True, "id": cid})
@@ -24261,7 +24555,7 @@ class Handler(BaseHTTPRequestHandler):
             if conv is None:
                 self._send_conv_missing(conv_match.group(1))
             else:
-                self._send_json(200, conv)
+                self._send_json(200, _conv_with_live(conv))
             return
         if conv_path.rstrip("/") == "/claude-auth":
             self._send_html(200, _render_claude_auth_html(_claude_auth_status_payload()))

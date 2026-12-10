@@ -494,7 +494,7 @@ profiles `traefik` (the public edge) and `forgejo` (the chambers' Git host:
 a chamber without a remote of its own pushes there, `docs/chambers.md`). This container is the
 `retinue` service (with `CLAUDE_REMOTE_GATEWAY_ENABLED` it also runs the
 Claude Code remote gateway: Remote Control sessions for the Claude app, on a
-second sign-in of its own, `docs/claude-auth.md`; when a dashboard turn lacks a permission or tool, such as web search, or the work outgrows a few turns, suggest the user continue in a remote session, where they can approve it); core agents and scripts are baked in at `/workspace`. **A
+second sign-in of its own, `docs/claude-auth.md`; when a dashboard turn is denied a permission or tool, such as web search, or the work outgrows a few turns, suggest the user continue in a remote session, where they can approve it; where `RETINUE_THREAD_BACKEND=acp` a thread turn asks the user in the thread instead of being denied, so just call the tool — `docs/dashboard.md`, "Turns over ACP"); core agents and scripts are baked in at `/workspace`. **A
 merged framework PR is not deployed**: a deployment runs the framework commit
 its own repo pins, and moving that pin is the operator's step. So never propose
 `scripts/self-update.py` after a merge — it rebuilds and restarts the stack
