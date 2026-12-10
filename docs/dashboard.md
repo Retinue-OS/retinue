@@ -800,6 +800,93 @@ can never inject an arbitrary `--model`. The picker hides itself when fewer than
 two models are offered. Model tiers and per-thread escalation:
 `docs/model-routing.md`.
 
+## Turns over ACP
+
+*Optional: `RETINUE_THREAD_BACKEND=acp`. Off, nothing below applies.*
+
+A thread is the durable thing: its messages, its files, its state. A Claude
+Code **session** is the thread while it moves — one turn of it. By default
+that turn is `claude -p --resume <session>`: a process that reads a prompt,
+runs to the end and prints one envelope. Nobody can be asked anything while
+it runs, so a tool call the allowlist (`.claude/settings.json`) does not cover
+is denied, and the reply appears only when the turn is over.
+
+With `RETINUE_THREAD_BACKEND=acp` the gateway runs the turn as a client of the
+[Agent Client Protocol](https://agentclientprotocol.com) instead
+(`scripts/acp_turn.py`): the agent — Claude Code behind the
+`claude-agent-acp` adapter the image ships — is a subprocess speaking
+JSON-RPC over stdio. Two things change for the user, and nothing has to be
+chosen or explained:
+
+- **The reply shows while it is written.** `GET /conversations/<id>` carries
+  `live_text` (the reply so far) and, as `pending_status`, the tool call in
+  progress. The thread page polls a pending thread every 1.5 s.
+- **A tool call that needs permission becomes a question in the thread**
+  (`permission`: the tool, and the command, path or address in full), with
+  the answers *Allow once*, *Allow <tool> in this thread* and *Deny*. A push
+  goes out with it, since the user may have put the phone down.
+
+What stays the same is everything else, because the process still lives for
+exactly one turn: the environment is built per turn from the allowlist
+(`session_env.py`), with the same manifests and proofs (`RETINUE_THREAD_ID`,
+`RETINUE_USER_TURN`, the reply-attachment and shell-action files); the extra
+directories and the per-agent model overrides are passed as session options;
+junior's escalation re-runs the turn as before. And the **session is the same
+session**: an ACP session id is Claude Code's own, so either backend resumes
+what the other wrote. That is what makes this a deployment switch rather than
+a per-thread mode — flipping it back loses nothing — and why a missing agent
+command only logs a line and falls back to `claude -p`.
+
+Keeping the process alive between turns would buy little: starting or
+resuming a session takes about 0.3 s, and the prompt cache lives with the
+model provider, not in the process (measured 2026-12-10; a live session
+costs about 250 MB, adapter included).
+
+**Who is asked, and who may answer.**
+
+- Only a turn **the user started in a thread** runs over ACP — the turn that
+  carries `user_turn` (`_conv_worker`). A chat arrival's turn, one started by
+  a message posted from inside the container, `POST /message`, scheduled jobs
+  and Ask-Ara stay on `claude -p`: nobody is there to answer, and they often
+  work on a stranger's words.
+- The answer comes in through `POST /conversations/<id>/permission`
+  (`{id, decision}`), accepted only through the reverse proxy and from the
+  dashboard's own origin, like every endpoint that acts with the user's
+  authority. The asking turn runs in this container and must not be able to
+  answer itself; any client the user is signed in to may.
+- **"In this thread" is stored on the thread** (`allowed_tools`), by tool
+  name, and consulted by the gateway before it asks. It is never offered for
+  a shell command, whose name says nothing about the next one. The agent's own
+  "always allow" option is **never** selected: the adapter may write such a
+  rule to `.claude/settings.local.json` of the working directory, which every
+  session reads — a yes given in one conversation would then also hold for a
+  turn working on an incoming mail. The allowlist of unattended turns changes
+  only by a pull request, as before.
+- A question waits `RETINUE_ACP_PERMISSION_WAIT_SECONDS` (600) and then
+  counts as no. The turn gives its worker slot back while it waits, but keeps
+  the thread's session, so a later message in the same thread queues behind
+  it — which is why a message the user writes instead of answering is taken
+  as a no at once.
+- The question and the live text are kept in memory, never in the thread
+  file: a command under review is not part of the thread until the user has
+  seen it, and a turn does not survive a gateway restart anyway.
+
+**Permission modes.** The session is put into `CLAUDE_PERMISSION_MODE`
+(`dontAsk` becomes `default`, since asking is now possible; a mode the agent
+does not offer also falls back to `default`, which asks more, never less).
+
+**Other agents.** `RETINUE_ACP_AGENT_COMMAND` names the command that starts
+the agent; any ACP agent can stand there. The Claude-specific parts — session
+options under `_meta.claudeCode`, the cost in `usage_update`, session ids
+being transcripts `claude -p` can resume — are read where present and
+ignored where not, but only the Claude adapter is tested.
+
+A reply junior started and then escalated shows as live text until senior's
+re-run replaces it; the stored reply is senior's alone, as before.
+
+Not built: stopping a turn from the page, a client other than the dashboard
+attached to the same session, and background work that outlives its turn.
+
 ## Agent models (the settings page)
 
 Every subagent pins its model in its definition (`model:` in the frontmatter

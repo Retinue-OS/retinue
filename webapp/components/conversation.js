@@ -1776,6 +1776,8 @@ class RetinueConversation extends HTMLElement {
       t.pending_status || '',
       t.pending_error || '',
       t.title || '',
+      t.live_text || '',
+      (t.permission && t.permission.id) || '',
     ]);
   }
 
@@ -1977,10 +1979,17 @@ class RetinueConversation extends HTMLElement {
         this._shellActionsHtml(m) +
         `</div></div>`;
     }).join('');
+    // A turn over ACP (docs/dashboard.md, "Turns over ACP") shows the reply
+    // while it is written, and may stop to ask: a tool call the session is
+    // not allowed to make by itself waits here for the user's answer.
+    const live = t.pending && t.live_text
+      ? `<div class="msg ara live-msg"><div class="bubble">${this._renderBubble(t.live_text)}</div></div>`
+      : '';
     const pending = t.pending
-      ? `<div class="msg ara pending-msg"><div class="bubble pending">` +
+      ? live + `<div class="msg ara pending-msg"><div class="bubble pending">` +
         `<span data-pending-status>${esc(this._pendingStatusText(t))}</span>` +
-        `<small class="pending-help">${esc(this._pendingHelpText(t))}</small>` +
+        (t.permission ? this._permissionHtml(t.permission)
+          : `<small class="pending-help">${esc(this._pendingHelpText(t))}</small>`) +
         `</div></div>`
       : '';
     // A turn the host sent (the chat page's Proofread and its siblings) was
@@ -1995,6 +2004,48 @@ class RetinueConversation extends HTMLElement {
         `<div class="bubble">${this._renderBubble(out.text)}</div></div>`
       : '';
     return msgs + sending + pending;
+  }
+
+  // ── Permission questions (turns over ACP) ─────────────────────────────────
+  // What the running turn wants to do, in its own words and in full (the
+  // command, the path, the address), and the answers: once, for the rest of
+  // this thread where the gateway offers that, or no. Writing a message
+  // instead also answers it — with no.
+  _permissionHtml(q) {
+    const busy = this._permissionSent === q.id;
+    const dis = busy ? ' disabled' : '';
+    const btn = (decision, label, cls = '') =>
+      `<button type="button" class="perm-btn ${cls}" data-permission="${decision}"${dis}>${esc(label)}</button>`;
+    return `<div class="perm" data-permission-id="${esc(q.id)}">` +
+      `<div class="perm-what">Ara asks for permission to use <b>${esc(q.tool || 'a tool')}</b></div>` +
+      (q.reason ? `<div class="perm-reason">${esc(q.reason)}</div>` : '') +
+      (q.detail ? `<pre class="perm-detail">${esc(q.detail)}</pre>` : '') +
+      `<div class="perm-actions">` +
+      btn('allow', 'Allow once', 'yes') +
+      (q.thread_rule ? btn('allow_thread', `Allow ${q.tool} in this thread`) : '') +
+      btn('deny', 'Deny', 'no') +
+      `</div></div>`;
+  }
+
+  async _answerPermission(decision) {
+    const q = this._thread && this._thread.permission;
+    if (!q || this._permissionSent === q.id) return;
+    this._permissionSent = q.id;
+    this._threadSig = ''; this._partialUpdate();
+    try {
+      const res = await fetch(`/conversations/${encodeURIComponent(this._id)}/permission`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: q.id, decision }),
+      });
+      // 409: the question is no longer open (answered elsewhere, or it timed
+      // out) — the next poll shows what happened instead.
+      if (!res.ok && res.status !== 409) throw new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      this._permissionSent = null;
+      this._threadSig = ''; this._partialUpdate();
+      return;
+    }
+    this._stopPolling(); this._poll();
   }
 
   // ── Shell actions (shell-keyboard.js) ─────────────────────────────────────
@@ -3735,6 +3786,8 @@ class RetinueConversation extends HTMLElement {
         if (btn) { copyToClipboard(btn, root); return; }
         const chip = e.target.closest('.md-chip');
         if (chip) { this._fillComposer(chip.getAttribute('data-fill') || ''); return; }
+        const perm = e.target.closest('[data-permission]');
+        if (perm) { this._answerPermission(perm.getAttribute('data-permission')); return; }
         const kb = e.target.closest('[data-kbd-run]');
         if (kb) { this._runShellAction(kb.getAttribute('data-kbd-run')); return; }
         if (e.target.closest('[data-kbd-open]')) { keyboardOpen(); return; }
@@ -4282,6 +4335,16 @@ const CSS = `
   .msg-copy:hover, .msg-copy:focus { opacity: 1; }
   .msg-copy.done { background: none; color: var(--ok, #57c785); text-decoration: none; }
   .bubble.pending { color: var(--muted, #8b93a3); font-style: italic; }
+  .perm { margin-top: 8px; font-style: normal; color: var(--text, #e6e9ef); }
+  .perm-reason { margin-top: 2px; font-size: .8rem; color: var(--muted, #8b93a3); }
+  .perm-detail { margin: 6px 0; padding: 8px; max-height: 14rem; overflow: auto; white-space: pre-wrap;
+    overflow-wrap: anywhere; font-size: .78rem; border-radius: 8px; background: rgba(127, 127, 127, .15); }
+  .perm-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .perm-btn { padding: 8px 12px; border-radius: 999px; border: 1px solid var(--border, #2a3140);
+    background: transparent; color: inherit; font: inherit; cursor: pointer; }
+  .perm-btn.yes { border-color: var(--accent, #6ea8fe); }
+  .perm-btn.no { border-color: var(--high, #ff6b6b); }
+  .perm-btn:disabled { opacity: .5; cursor: default; }
   .pending-help { display: block; margin-top: 4px; font-size: .72rem; line-height: 1.35; color: var(--muted, #8b93a3); }
   .msg-head { display: flex; align-items: center; gap: 6px; }
   .msg.me .msg-head { flex-direction: row-reverse; }
