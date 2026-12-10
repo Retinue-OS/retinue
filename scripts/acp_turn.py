@@ -47,6 +47,13 @@ STDERR_TAIL_BYTES = 4000
 
 ALLOW = "allow"
 DENY = "deny"
+# Not an answer to the question but the end of the turn: the question is
+# withdrawn (outcome "cancelled") and the prompt is cancelled (`session/cancel`),
+# so the agent stops instead of carrying on without the tool. The turn still
+# ends as a finished one (return code 0, `stop_reason` "cancelled",
+# `cancelled` true) with whatever it had written: its session is the thread's
+# and goes on with the next turn.
+CANCEL = "cancel"
 
 
 class Result:
@@ -224,8 +231,9 @@ def run_turn(*, command: list[str], cwd: str, env: Mapping[str, str], prompt: st
     adapter takes at session start (`_meta.claudeCode.options`:
     `additionalDirectories`, `extraArgs`); another agent ignores them.
     `ask_permission` gets `describe_permission()`'s
-    dict and returns ALLOW or DENY — it may block for as long as the answer
-    takes; without it every request is denied. `on_status` hears each tool
+    dict and returns ALLOW, DENY or CANCEL — it may block for as long as the
+    answer takes; without it every request is denied. CANCEL ends the turn
+    (see CANCEL); every later question of the same turn is withdrawn unasked. `on_status` hears each tool
     call's title, `on_text` the reply so far whenever it grows.
     """
     run_env = dict(env)
@@ -236,7 +244,7 @@ def run_turn(*, command: list[str], cwd: str, env: Mapping[str, str], prompt: st
     except OSError as exc:
         return Result(127, stderr=f"could not start the ACP agent {command[0]!r}: {exc}")
 
-    state = {"text": "", "cost": None, "models": {}}
+    state = {"text": "", "cost": None, "models": {}, "session_id": "", "cancelled": False}
     start: dict = {"cwd": cwd, "mcpServers": []}
     if options:
         start["_meta"] = {"claudeCode": {"options": dict(options)}}
@@ -276,12 +284,24 @@ def run_turn(*, command: list[str], cwd: str, env: Mapping[str, str], prompt: st
             return
         if method == "session/request_permission" and "id" in msg:
             options = params.get("options") if isinstance(params.get("options"), list) else []
-            decision = DENY
-            if ask_permission is not None:
+            decision = CANCEL if state["cancelled"] else DENY
+            if ask_permission is not None and not state["cancelled"]:
                 try:
                     decision = ask_permission(describe_permission(params))
                 except Exception as exc:  # noqa: BLE001 - an unanswerable question is a no
                     print(f"[acp-turn] permission hook failed: {exc!r}", flush=True)
+            if decision == CANCEL:
+                # The question is withdrawn and the turn cancelled: the agent
+                # stops here, rather than going on without the tool and
+                # perhaps asking the next question.
+                agent.send({"jsonrpc": "2.0", "id": msg["id"],
+                            "result": {"outcome": {"outcome": "cancelled"}}})
+                if not state["cancelled"]:
+                    state["cancelled"] = True
+                    agent.send({"jsonrpc": "2.0", "method": "session/cancel",
+                                "params": {"sessionId": state["session_id"]
+                                           or params.get("sessionId") or ""}})
+                return
             # Never the agent's own "always" option: where it stores the rule
             # (the session, or the working directory's local settings every
             # other session reads) is the agent's choice, not the caller's.
@@ -323,6 +343,7 @@ def run_turn(*, command: list[str], cwd: str, env: Mapping[str, str], prompt: st
             session_id = str((reply.get("result") or {}).get("sessionId") or "")
             if not session_id:
                 return Result(1, stderr="ACP session/new returned no session id")
+        state["session_id"] = session_id
         modes = (reply.get("result") or {}).get("modes")
         offered = [m.get("id") for m in (modes or {}).get("availableModes", [])
                    if isinstance(m, dict)]
@@ -352,6 +373,13 @@ def run_turn(*, command: list[str], cwd: str, env: Mapping[str, str], prompt: st
         envelope = _envelope(session_id, state["text"].strip(), state["cost"],
                              state["models"], baseline if resume_id else None)
         envelope["stop_reason"] = stop
+        if state["cancelled"]:
+            # Cancelled by the caller (CANCEL): a turn that ended as asked,
+            # not a failure. Whatever stop reason the agent gave, the turn
+            # is over and its session is kept.
+            envelope["stop_reason"] = "cancelled"
+            envelope["cancelled"] = True
+            return Result(0, stdout=json.dumps(envelope))
         if stop == "cancelled":
             return Result(1, stdout=json.dumps({**envelope, "result": "the turn was cancelled"}),
                           stderr="the turn was cancelled")

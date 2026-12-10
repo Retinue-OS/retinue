@@ -865,8 +865,18 @@ costs about 250 MB, adapter included).
 - A question waits `RETINUE_ACP_PERMISSION_WAIT_SECONDS` (600) and then
   counts as no. The turn gives its worker slot back while it waits, but keeps
   the thread's session, so a later message in the same thread queues behind
-  it — which is why a message the user writes instead of answering is taken
-  as a no at once.
+  it — which is why a message the user writes instead of answering **ends the
+  turn** at once. A plain no would not do: the agent would carry on without
+  the tool, perhaps ask the next question, and the message would keep
+  waiting. So the question is withdrawn and the prompt cancelled
+  (`session/cancel`); the turn ends as a finished one, its reply its words so
+  far plus a note that it stopped, and its session goes on with the turn the
+  message starts.
+- **Junior is never asked about.** A tool call that needs the user's yes is
+  outside junior's whitelist by definition, and a yes given to her would be
+  discarded with her reply. In a junior turn the gateway escalates instead —
+  it touches her escalation flag and cancels the turn — so the turn re-runs
+  on the frontier tier, which asks.
 - The question and the live text are kept in memory, never in the thread
   file: a command under review is not part of the thread until the user has
   seen it, and a turn does not survive a gateway restart anyway.

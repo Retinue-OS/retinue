@@ -3,7 +3,8 @@
 
 What it does with a prompt is named by words in the prompt itself:
   "ASK"     request permission for a Bash call first; the reply says which
-            option was chosen
+            option was chosen — a withdrawn question ("cancelled") waits
+            for session/cancel and ends the prompt as cancelled
   "ASKWEB"  the same for WebSearch
   "CRASH"   exit in the middle of the turn
 Sessions it "knows" are listed in FAKE_ACP_SESSIONS (comma-separated); a
@@ -93,6 +94,12 @@ while True:
             chosen = ask(sid, "WebSearch", "weather in Bern")
         elif "ASK" in text:
             chosen = ask(sid, "Bash", "rm -rf /tmp/x")
+        if chosen == "cancelled":
+            # A withdrawn question comes with session/cancel: the prompt ends.
+            while read().get("method") != "session/cancel":
+                pass
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}})
+            continue
         reply = f"Done ({chosen})." if chosen else "Done."
         for piece in (reply[:3], reply[3:]):
             update(sid, {"sessionUpdate": "agent_message_chunk",

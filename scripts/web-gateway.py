@@ -7562,19 +7562,27 @@ def _conv_answer_permission(cid: str, question_id: str, decision: str) -> bool:
 
 def _conv_drop_permission(cid: str) -> None:
     """The user wrote into the thread instead of answering its open question:
-    that is a no to the question, so the turn asking it ends and the one
-    their message started can run."""
+    the question is withdrawn and the turn asking it cancelled (not merely
+    told no, which would let it carry on and ask again), so the turn their
+    message started can run."""
     with _conv_live_lock:
         question = (_conv_live.get(cid) or {}).get("permission")
         if not question or question["decision"]:
             return
-        question["decision"] = "deny"
+        question["decision"] = "cancel"
     question["event"].set()
 
 
-def _acp_ask_permission(cid: str, asked: dict) -> str:
+def _acp_ask_permission(cid: str, asked: dict, escalate_file: str | None = None) -> str:
     """A tool call the session may not make by itself: ask the user in the
-    thread and wait for the answer (acp_turn.ALLOW or DENY).
+    thread and wait for the answer (acp_turn.ALLOW, DENY, or CANCEL when the
+    user wrote instead of answering).
+
+    A junior turn (one offered `escalate_file`) is never asked about: a tool
+    call that needs the user's yes lies outside junior's whitelist by
+    definition, and a yes given to junior would be thrown away with her
+    reply. The gateway escalates for her instead — it touches the flag and
+    cancels the turn, so the turn re-runs on the frontier tier, which asks.
 
     Runs in the turn's own thread, which holds the thread's session lock and
     a worker slot. The slot is given back while the question is open — an
@@ -7589,6 +7597,16 @@ def _acp_ask_permission(cid: str, asked: dict) -> str:
         return acp_turn.DENY
     if tool in (conv.get("allowed_tools") or []):
         return acp_turn.ALLOW
+    if escalate_file:
+        try:
+            Path(escalate_file).touch()
+        except OSError as exc:
+            print(f"[web-gateway] conversation {cid}: could not escalate junior's "
+                  f"question about {tool}: {exc!r} — denied", flush=True)
+            return acp_turn.DENY
+        print(f"[web-gateway] conversation {cid}: junior needs permission for {tool} — "
+              "escalating instead of asking", flush=True)
+        return acp_turn.CANCEL
     question = {
         "id": uuid.uuid4().hex, "tool": tool,
         "title": str(asked.get("title") or "")[:300],
@@ -7622,7 +7640,33 @@ def _acp_ask_permission(cid: str, asked: dict) -> str:
             if current is not None:
                 current["allowed_tools"] = sorted(set(current.get("allowed_tools") or []) | {tool})
                 _save_conv(current)
+    if decision == "cancel":
+        return acp_turn.CANCEL
     return acp_turn.DENY if decision == "deny" else acp_turn.ALLOW
+
+
+# What a turn the user stopped by writing instead of answering its question
+# says in the thread (gateway copy, English like the other gateway-authored
+# replies): the turn's own words so far, then this.
+ACP_CANCELLED_NOTE = ("_Stopped here: you wrote instead of answering the permission "
+                      "question, so your message is taken up next._")
+
+
+def _acp_cancelled_reply(result, escalate_file: str | None):
+    """A turn cancelled because the user wrote instead of answering ends as a
+    reply that says so, not as "(no reply)". A junior turn cancelled to
+    escalate is left alone: its reply is discarded anyway."""
+    if escalate_file or result.returncode != 0:
+        return result
+    try:
+        data = json.loads(result.stdout)
+    except (TypeError, ValueError):
+        return result
+    if not (isinstance(data, dict) and data.get("cancelled")):
+        return result
+    text = str(data.get("result") or "").strip()
+    data["result"] = f"{text}\n\n{ACP_CANCELLED_NOTE}" if text else ACP_CANCELLED_NOTE
+    return acp_turn.Result(result.returncode, json.dumps(data), result.stderr)
 
 
 def _run_acp_turn(cid: str, resume_id: str | None, prompt: str, run_model: str,
@@ -7643,14 +7687,17 @@ def _run_acp_turn(cid: str, resume_id: str | None, prompt: str, run_model: str,
     def status(title: str) -> None:
         _conv_live_update(cid, status=f"Ara is working: {title[:120]}")
 
+    # Offered only to junior (session_env.build): her questions escalate.
+    escalate_file = env.get("RETINUE_ESCALATE_FILE") or None
     try:
-        return acp_turn.run_turn(
+        result = acp_turn.run_turn(
             command=ACP_AGENT_COMMAND, cwd=SESSION_CWD, env=env, prompt=prompt,
             resume_id=resume_id, model=run_model, mode=ACP_PERMISSION_MODE,
             baseline=baseline, options=options,
-            ask_permission=lambda asked: _acp_ask_permission(cid, asked),
+            ask_permission=lambda asked: _acp_ask_permission(cid, asked, escalate_file),
             on_status=status,
             on_text=lambda text: _conv_live_update(cid, text=text))
+        return _acp_cancelled_reply(result, escalate_file)
     finally:
         _conv_live_clear(cid)
 

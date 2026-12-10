@@ -15,9 +15,10 @@ never the agent's "always"; an agent that dies or cannot start is a failed
 turn, not a hang. For the gateway: only a user's own thread turn takes the
 backend, and only when it is switched on and the agent is installed; the
 session the turn used is recorded and resumed; a question shows on the thread,
-is answered through the edge-only endpoint, is a no after the wait or when
-the user writes instead, and "allow in this thread" is stored on the thread
-and never offered for a shell command.
+is answered through the edge-only endpoint, is a no after the wait, ends the
+turn when the user writes instead, is never shown for junior (who escalates),
+and "allow in this thread" is stored on the thread and never offered for a
+shell command.
 
     python3 tests/test_web_gateway_acp_turn.py
 """
@@ -145,6 +146,22 @@ def check_permission_answers(tmp: Path):
     _, data = _turn(tmp, "ASK please", ask_permission=broken)
     assert data["result"] == "Done (reject).", data
     print("PASS a permission request is answered once-only; no answer is a no")
+
+
+def check_cancel_ends_the_turn(tmp: Path):
+    """CANCEL withdraws the question and cancels the prompt: the agent stops
+    rather than carrying on without the tool, and the turn ends as a finished
+    one whose session goes on."""
+    log = tmp / "cancel.log"
+    result, data = _turn(tmp, "ASK please", ask_permission=lambda q: acp_turn.CANCEL,
+                         env={"FAKE_ACP_LOG": str(log)})
+    assert result.returncode == 0, result.stderr
+    assert data["cancelled"] is True and data["stop_reason"] == "cancelled", data
+    assert data["session_id"] == "new-session" and data["result"] == "", data
+    cancels = [json.loads(line) for line in log.read_text().splitlines()
+               if json.loads(line)["method"] == "session/cancel"]
+    assert [c["params"]["sessionId"] for c in cancels] == ["new-session"], cancels
+    print("PASS a cancelled question ends the turn, which keeps its session")
 
 
 def check_mode_and_model_and_options_reach_the_agent(tmp: Path):
@@ -351,8 +368,36 @@ def check_no_answer_and_words_instead_are_a_no(tmp: Path):
     _wait_for(lambda: gw._conv_with_live(gw._load_conv(cid)).get("permission"), "the question")
     gw._conv_drop_permission(cid)       # what a message from the dashboard does
     thread.join(10)
-    assert out.get("response") == "Done (reject).", out
-    print("PASS an unanswered question, or a message written instead, is a no")
+    # Not a no the turn carries on from: the turn ends, says why, and its
+    # session is kept for the turn the user's message starts.
+    assert out.get("response") == gw.ACP_CANCELLED_NOTE, out
+    assert "error" not in out, out
+    assert gw._get_session_entry("conv:" + cid)["session_id"] == "new-session"
+    print("PASS an unanswered question is a no; a message written instead ends the turn")
+
+
+def check_junior_escalates_instead_of_asking(tmp: Path):
+    """A junior turn never shows a question: the yes would be discarded with
+    her reply. The gateway escalates for her and cancels the turn."""
+    gw, _ = _acp_gateway(tmp / "junior")
+    conv = gw._new_conv("user", "owner", "t", "user", "hello", via_edge=True)
+    cid = conv["id"]
+    flag = tmp / "junior" / "escalate.flag"
+    pushed = []
+    gw._push_conv_notification = lambda *a, **k: pushed.append(a)
+    got = gw._acp_ask_permission(cid, {"tool": "WebSearch"}, escalate_file=str(flag))
+    assert got == acp_turn.CANCEL and flag.exists(), got
+    assert not pushed and "permission" not in gw._conv_with_live(gw._load_conv(cid))
+    # A tool this thread already allows needs no escalation.
+    gw._conv_set_flags(cid, allowed_tools=["WebSearch"])
+    flag.unlink()
+    assert gw._acp_ask_permission(cid, {"tool": "WebSearch"},
+                                  escalate_file=str(flag)) == acp_turn.ALLOW
+    assert not flag.exists()
+    # A cancelled junior turn is passed on untouched (its reply is discarded).
+    res = acp_turn.Result(0, json.dumps({"result": "", "cancelled": True}))
+    assert gw._acp_cancelled_reply(res, str(flag)) is res
+    print("PASS junior escalates instead of asking the user")
 
 
 def _http(base_url: str, path: str, body):
@@ -408,6 +453,7 @@ def main() -> int:
         check_resumed_turn_is_cumulative(tmp)
         check_refused_resume_reads_as_the_gateways_refusal(tmp)
         check_permission_answers(tmp)
+        check_cancel_ends_the_turn(tmp)
         check_mode_and_model_and_options_reach_the_agent(tmp)
         check_dead_agent_is_a_failed_turn(tmp)
         check_only_the_users_thread_turn_takes_acp(tmp)
@@ -416,6 +462,7 @@ def main() -> int:
         check_question_shows_and_is_answered(tmp)
         check_allow_in_thread_is_remembered(tmp)
         check_no_answer_and_words_instead_are_a_no(tmp)
+        check_junior_escalates_instead_of_asking(tmp)
         check_only_the_edge_may_answer(tmp)
     print("\nAll ACP turn checks passed.")
     return 0
