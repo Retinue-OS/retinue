@@ -49,6 +49,9 @@ Projects (dashboard project pages):
                                          content on a concurrent change.
   POST /conversations/<id>/messages   -> user reply (body {message}); async reply.
   POST /conversations/<id>/read       -> clear the thread's unread flag.
+  GET  /acp  (WebSocket)              -> the ACP endpoint: an outside ACP client
+                                         in front of an agent started here; opt-in,
+                                         edge only (docs/dashboard.md).
   POST /conversations/<id>/permission -> answer the question a running turn
                                          asked (body {id, decision}); edge only.
   POST /conversations/<id>/archive    -> the thread bar's Archive (`muted`
@@ -545,7 +548,9 @@ import attention_store
 import build_stamp
 import calendar_trigger
 import chamber_apps
+import acp_endpoint
 import acp_turn
+import acp_ws
 import claude_auth
 import agent_models
 import content_policy
@@ -658,6 +663,16 @@ ACP_PERMISSION_WAIT_SECONDS = float(os.environ.get("RETINUE_ACP_PERMISSION_WAIT_
 # `claude -p` modes map onto ACP's: "dontAsk" (deny what is not allowed) has
 # no meaning where asking is possible and becomes "default".
 ACP_PERMISSION_MODE = {"dontAsk": "default"}.get(CLAUDE_PERMISSION_MODE, CLAUDE_PERMISSION_MODE)
+# The ACP endpoint (docs/dashboard.md, "The ACP endpoint"): GET /acp, upgraded
+# to a WebSocket, puts an ACP client on the user's own machine — an editor, a
+# script, through scripts/acp_ws.py — in front of an agent started here. Off
+# unless the deployment asks for it: it is a full session with the user's
+# authority, reachable from wherever the dashboard is.
+ACP_ENDPOINT = os.environ.get("RETINUE_ACP_ENDPOINT", "").strip().lower() in ("1", "true", "yes", "on")
+# Each open connection is an agent process of some 250 MB that lives as long
+# as the client keeps it; more than this many are refused (503).
+ACP_ENDPOINT_MAX_CONNECTIONS = max(1, int(os.environ.get("RETINUE_ACP_ENDPOINT_MAX_CONNECTIONS", "2")))
+ACP_ENDPOINT_PING_SECONDS = 30.0
 CLAUDE_MODEL = os.environ.get("RETINUE_CLAUDE_MODEL", "").strip()
 # Model tiers (docs/model-routing.md): a turn with no pinned model starts on
 # the router tier — Ara junior answers the door — and a turn junior escalates
@@ -7700,6 +7715,105 @@ def _run_acp_turn(cid: str, resume_id: str | None, prompt: str, run_model: str,
         return _acp_cancelled_reply(result, escalate_file)
     finally:
         _conv_live_clear(cid)
+
+
+# ── The ACP endpoint: an outside client in front of an agent started here ───
+_acp_endpoint_slots = threading.BoundedSemaphore(ACP_ENDPOINT_MAX_CONNECTIONS)
+
+
+def _acp_endpoint_sessions() -> acp_endpoint.OwnedSessions:
+    """The sessions made through the endpoint — the only ones it shows a
+    client — beside the session state, so they survive what it survives."""
+    return acp_endpoint.OwnedSessions(Path(STATE_FILE).with_name("acp-endpoint-sessions.json"))
+
+
+def _acp_endpoint_serve(ws: "acp_ws.WebSocket") -> None:
+    """Run one client's connection: start the agent, pass the messages both
+    ways under acp_endpoint.Policy, and end both when either side goes.
+
+    The agent gets what a thread's turn gets — the allowlisted environment,
+    the deployment's default thread model, the per-agent model overrides — but
+    no proof of being a thread's turn (no RETINUE_THREAD_ID, no user-turn
+    token, no reply manifests): it is a session of its own, as a remote
+    session is."""
+    claude_auth.ensure_fresh_credentials(log=_log_claude_auth)
+    model = _default_thread_model()
+    env = session_env.build(model=model)
+    env.setdefault("CLAUDE_CODE_EXECUTABLE", CLAUDE_BIN)
+    if model:
+        env["ANTHROPIC_MODEL"] = model
+    options: dict = {}
+    agents = agent_models.cli_args()
+    if len(agents) == 2:
+        options["extraArgs"] = {agents[0].lstrip("-"): agents[1]}
+    policy = acp_endpoint.Policy(cwd=SESSION_CWD, mode=ACP_PERMISSION_MODE,
+                                 owned=_acp_endpoint_sessions(), options=options)
+    policy_lock = threading.Lock()
+    proc = subprocess.Popen(ACP_AGENT_COMMAND, cwd=SESSION_CWD, env=env,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True, bufsize=1)
+    stdin_lock = threading.Lock()
+
+    def to_agent(messages: list) -> None:
+        with stdin_lock:
+            for line in acp_endpoint.dump(messages):
+                proc.stdin.write(line + "\n")
+            proc.stdin.flush()
+
+    def to_client(messages: list) -> None:
+        for line in acp_endpoint.dump(messages):
+            ws.send_text(line)
+
+    def agent_pump() -> None:
+        try:
+            for line in proc.stdout:
+                msg = acp_endpoint.parse(line)
+                if msg is None:
+                    continue
+                with policy_lock:
+                    agent_bound, client_bound = policy.from_agent(msg)
+                to_agent(agent_bound)
+                to_client(client_bound)
+        except (acp_ws.Closed, OSError, ValueError):
+            pass
+        ws.close()
+
+    def pinger() -> None:
+        # Keeps a quiet connection open through proxies that drop idle ones.
+        while proc.poll() is None and not ws.closed:
+            time.sleep(ACP_ENDPOINT_PING_SECONDS)
+            try:
+                ws.ping()
+            except acp_ws.Closed:
+                return
+
+    threading.Thread(target=agent_pump, daemon=True).start()
+    threading.Thread(target=pinger, daemon=True).start()
+    try:
+        while True:
+            msg = acp_endpoint.parse(ws.recv_text())
+            if msg is None:
+                continue
+            with policy_lock:
+                agent_bound, client_bound = policy.from_client(msg)
+            to_agent(agent_bound)
+            to_client(client_bound)
+    except (acp_ws.Closed, OSError, ValueError):
+        pass
+    finally:
+        ws.close()
+        try:
+            proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
 
 def send_message(message: str, display_question: str | None = None,
@@ -23758,6 +23872,58 @@ class Handler(BaseHTTPRequestHandler):
         _start_conv_turn(cid)
         self._send_json(200, _load_conv(cid) or conv)
 
+    def _handle_acp_endpoint(self) -> None:
+        """GET /acp, upgraded to a WebSocket: an ACP client on the user's own
+        machine (through scripts/acp_ws.py) in front of an agent started
+        here, for as long as the client stays connected. 404 unless the
+        deployment set RETINUE_ACP_ENDPOINT; 426 without the upgrade; 503
+        when EDGE_PROXY_PEERS is not set, the agent is not installed or every
+        connection is taken.
+
+        It is a session with the user's authority, so it is accepted only
+        through the reverse proxy, like every such endpoint — nothing in this
+        container may open one — and never from a page: a browser sends an
+        Origin with a WebSocket handshake and attaches the user's ambient
+        credential to it, so another site's page could otherwise drive an
+        agent here. An ACP client is no browser and sends none."""
+        if not ACP_ENDPOINT:
+            self._send_json(404, {"error": "not found"})
+            return
+        if self.headers.get("Origin") or not self._claude_auth_same_origin():
+            self._send_json(403, {"error": "cross-site request rejected"})
+            return
+        if not (_EDGE_PEER_NETS or _EDGE_PEER_HOSTS):
+            # Without EDGE_PROXY_PEERS the edge check is a heuristic that
+            # another container of the stack passes. Good enough for a read
+            # mark; not for handing out a session.
+            self._send_json(503, {"error": "the ACP endpoint needs EDGE_PROXY_PEERS to "
+                                           "name the reverse proxy"})
+            return
+        ok, reason = self._request_from_edge("ACP endpoint connection")
+        if not ok:
+            self._send_json(403, {"error": "forbidden", "reason": reason})
+            return
+        if not acp_ws.is_upgrade(self.headers):
+            self._send_json(426, {"error": "this endpoint speaks WebSocket"},
+                            {"Upgrade": "websocket"})
+            return
+        if not shutil.which(ACP_AGENT_COMMAND[0]):
+            self._send_json(503, {"error": f"{ACP_AGENT_COMMAND[0]} is not installed"})
+            return
+        if not _acp_endpoint_slots.acquire(blocking=False):
+            self._send_json(503, {"error": "every ACP connection is in use",
+                                  "max": ACP_ENDPOINT_MAX_CONNECTIONS})
+            return
+        try:
+            ws = acp_ws.accept(self)
+            print("[web-gateway] ACP endpoint: a client connected", flush=True)
+            _acp_endpoint_serve(ws)
+        except Exception as exc:  # noqa: BLE001 - a connection never takes the server down
+            print(f"[web-gateway] ACP endpoint connection failed: {exc!r}", flush=True)
+        finally:
+            _acp_endpoint_slots.release()
+            print("[web-gateway] ACP endpoint: the client is gone", flush=True)
+
     def _handle_conversation_permission(self, cid: str) -> None:
         """The user answers the question a running turn asked (a tool call
         that needs their permission): body {"id": <question id>, "decision":
@@ -24364,6 +24530,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header(k, v)
             self.send_header("Content-Length", "0")
             self.end_headers()
+            return
+        if self.path.split("?", 1)[0].rstrip("/") == "/acp":
+            self._handle_acp_endpoint()
             return
         if self.path.split("?", 1)[0].rstrip("/") == "/internal/chats/inbound":
             # The mail gateway's liveness probe (its _rail_alive): any answer
