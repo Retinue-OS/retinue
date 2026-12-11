@@ -186,6 +186,35 @@ def check_only_endpoint_sessions(tmp: Path):
     print("PASS a client lists, loads, prompts and deletes only the endpoint's sessions")
 
 
+def check_connections_share_the_owned_file(tmp: Path):
+    # The gateway makes an OwnedSessions per connection, all on one file: two
+    # connections that each create a session at the same moment must both
+    # keep it (a lost id is later answered "no such session"), and neither
+    # may fail on the other's temporary file.
+    for round_no in range(300):
+        path = tmp / "shared" / f"r{round_no}" / "owned.json"
+        first, second = acp_endpoint.OwnedSessions(path), acp_endpoint.OwnedSessions(path)
+        barrier, errors = threading.Barrier(2), []
+
+        def add(owned, session_id):
+            barrier.wait()
+            try:
+                owned.add(session_id)
+            except OSError as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=add, args=(first, "A")),
+                   threading.Thread(target=add, args=(second, "B"))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errors, (round_no, errors)
+        assert acp_endpoint.OwnedSessions(path).all() == {"A", "B"}, round_no
+        assert [p.name for p in path.parent.iterdir()] == ["owned.json"], "no temporary file left"
+    print("PASS connections that create sessions at once all keep them")
+
+
 def check_only_session_methods(tmp: Path):
     policy, _ = _policy(tmp, "methods.json")
     for method in ("logout", "authenticate", "_claude/anything", "fs/read_text_file"):
@@ -441,6 +470,7 @@ def main() -> int:
         check_wire()
         check_session_start_is_the_gateways(tmp)
         check_only_endpoint_sessions(tmp)
+        check_connections_share_the_owned_file(tmp)
         check_only_session_methods(tmp)
         check_endpoint_is_off_and_guarded(tmp)
         check_endpoint_end_to_end(tmp)

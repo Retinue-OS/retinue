@@ -33,6 +33,8 @@ Design: docs/dashboard.md, "The ACP endpoint".
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import threading
 from pathlib import Path
 from typing import Iterable
@@ -51,13 +53,27 @@ _INVALID_PARAMS = -32602
 OWNED_MAX = 500
 
 
+# One lock per file, shared by every OwnedSessions on it: the gateway makes an
+# instance per connection, and two connections must not interleave a
+# read-modify-write of the same file (one would drop the other's id).
+_PATH_LOCKS: dict[str, threading.Lock] = {}
+_PATH_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_for(path: Path) -> threading.Lock:
+    key = os.path.realpath(path)
+    with _PATH_LOCKS_GUARD:
+        return _PATH_LOCKS.setdefault(key, threading.Lock())
+
+
 class OwnedSessions:
     """The ids of sessions created through the endpoint, kept in a JSON file
-    so a client finds its sessions again after the gateway restarts."""
+    so a client finds its sessions again after the gateway restarts. Any
+    number of instances may share a path within one process."""
 
     def __init__(self, path: Path):
         self._path = Path(path)
-        self._lock = threading.Lock()
+        self._lock = _lock_for(self._path)
 
     def _read(self) -> list[str]:
         try:
@@ -65,6 +81,23 @@ class OwnedSessions:
         except (OSError, ValueError):
             return []
         return [str(x) for x in data if isinstance(x, str)] if isinstance(data, list) else []
+
+    def _write(self, ids: list[str]) -> None:
+        # A temporary file of its own, so no two writers ever share one, then
+        # an atomic replace: a reader sees the old list or the new one.
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=self._path.parent, prefix=self._path.name + ".",
+                                   suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(ids))
+            os.replace(tmp, self._path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     def __contains__(self, session_id: object) -> bool:
         with self._lock:
@@ -77,19 +110,14 @@ class OwnedSessions:
     def add(self, session_id: str) -> None:
         with self._lock:
             ids = [x for x in self._read() if x != session_id] + [session_id]
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(ids[-OWNED_MAX:]), encoding="utf-8")
-            tmp.replace(self._path)
+            self._write(ids[-OWNED_MAX:])
 
     def discard(self, session_id: str) -> None:
         with self._lock:
             ids = self._read()
             if session_id not in ids:
                 return
-            tmp = self._path.with_suffix(".tmp")
-            tmp.write_text(json.dumps([x for x in ids if x != session_id]), encoding="utf-8")
-            tmp.replace(self._path)
+            self._write([x for x in ids if x != session_id])
 
 
 def _error(msg: dict, code: int, text: str) -> dict:
