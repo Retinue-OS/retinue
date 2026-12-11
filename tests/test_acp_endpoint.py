@@ -148,6 +148,22 @@ def check_only_endpoint_sessions(tmp: Path):
     _, to_client = policy.from_agent({"jsonrpc": "2.0", "id": 5, "result": {"sessions": [
         {"sessionId": "s1"}, {"sessionId": "a-thread-session"}]}})
     assert to_client[0]["result"]["sessions"] == [{"sessionId": "s1"}]
+    # A second listing under an id still in flight is refused: its answer
+    # would match no request and pass unfiltered, naming every session the
+    # agent knows. An answer that matches none is filtered all the same.
+    listing = {"jsonrpc": "2.0", "id": 6, "method": "session/list", "params": {}}
+    to_agent, to_client = policy.from_client(listing)
+    assert to_agent and not to_client
+    to_agent, to_client = policy.from_client(listing)
+    assert not to_agent and to_client[0]["error"]["code"] == -32600, to_client
+    agent_list = {"sessions": [{"sessionId": "s1"}, {"sessionId": "a-thread-session"}]}
+    for _ in range(2):
+        _, to_client = policy.from_agent({"jsonrpc": "2.0", "id": 6,
+                                          "result": json.loads(json.dumps(agent_list))})
+        assert to_client[0]["result"]["sessions"] == [{"sessionId": "s1"}], to_client
+    to_agent, to_client = policy.from_client({"jsonrpc": "2.0", "id": {"x": 1},
+                                              "method": "session/list", "params": {}})
+    assert not to_agent and to_client[0]["id"] is None, to_client
 
     for n, method in enumerate(("session/load", "session/resume", "session/fork",
                                 "session/prompt", "session/set_mode", "session/delete")):

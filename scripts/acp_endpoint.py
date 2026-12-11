@@ -48,6 +48,7 @@ ALLOWED_METHODS = frozenset(_CREATE + _ATTACH + (
     "initialize", "session/list", "session/prompt", "session/cancel",
     "session/set_mode", "session/set_config_option", "session/set_title",
     "session/close", "session/delete"))
+_INVALID_REQUEST = -32600
 _METHOD_NOT_FOUND = -32601
 _INVALID_PARAMS = -32602
 OWNED_MAX = 500
@@ -150,6 +151,17 @@ class Policy:
         if method not in ALLOWED_METHODS:
             return [], ([_error(msg, _METHOD_NOT_FOUND, f"method not available here: {method}")]
                         if is_request else [])
+        if is_request:
+            request_id = msg["id"]
+            # An answer is matched to its request by id alone, and the rules
+            # for it (a session/list filtered to the client's sessions) by
+            # that match: a second request under an id still in flight would
+            # have its answer pass unmatched, and unfiltered.
+            valid = isinstance(request_id, (str, int, float, type(None)))
+            if not valid or request_id in self._pending or request_id in self._held:
+                return [], [{"jsonrpc": "2.0", "id": request_id if valid else None, "error": {
+                    "code": _INVALID_REQUEST,
+                    "message": "request id malformed or already in use"}}]
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
         out = dict(msg)
         if method == "initialize":
@@ -200,7 +212,8 @@ class Policy:
         if "error" in msg:
             return [], [msg]
         result = msg.get("result") if isinstance(msg.get("result"), dict) else {}
-        if method == "session/list":
+        if method == "session/list" or (method is None and "sessions" in result):
+            # (An answer matched to no request is filtered all the same.)
             owned = self._owned.all()
             sessions = result.get("sessions")
             if isinstance(sessions, list):
@@ -225,6 +238,9 @@ class Policy:
             if isinstance(session_id, str) and session_id and wanted:
                 self._seq += 1
                 ours = f"retinue-endpoint-{self._seq}"
+                while ours in self._pending:      # a client may have used it
+                    self._seq += 1
+                    ours = f"retinue-endpoint-{self._seq}"
                 self._held[ours] = msg
                 return [{"jsonrpc": "2.0", "id": ours, "method": "session/set_mode",
                          "params": {"sessionId": session_id, "modeId": self._mode}}], []
