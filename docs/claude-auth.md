@@ -328,6 +328,10 @@ incoming message; the notice links to `/claude-auth`):
 | `stale` | Live file cleared with a valid backup (auto-restore should fix it), or access token unrefreshed for over `CLAUDE_AUTH_STALE_HOURS` (default 24) | same warning thread |
 | `needs_login` | No credentials anywhere, backup rejected by the server, or refresh token expired | "sign-in broken" thread, reminded every 6 h |
 
+A notice the user deleted stays dismissed: once a reminder finds it gone,
+no reminder or recovery note goes there again. A change of severity (the
+predicted outage arriving) is news and opens a thread of its own.
+
 Old credential files without `refreshTokenExpiresAt` classify as `ok` — no
 false alarms, just no advance warning until the file is rewritten by a login
 that records it.

@@ -244,6 +244,7 @@ class AuthMonitorEngine:
         if thread_id:
             entry.update(thread_id=thread_id, notified=True,
                          last_notice=now, level=level)
+            entry.pop("deleted", None)  # a thread of its own: reminders resume
         # else: backend unreachable — retry on the next tick
 
     def _attention(self, level: str) -> dict:
@@ -257,7 +258,8 @@ class AuthMonitorEngine:
 
         if level == "ok":
             if entry.get("level") in ("warn", "broken"):
-                if entry.get("notified") and entry.get("thread_id"):
+                if entry.get("notified") and entry.get("thread_id") \
+                        and not entry.get("deleted"):
                     self.notifier.append(entry["thread_id"], recovery_message(self.signin),
                                          quiet=True)
                 print(f"{LOG} {self.signin} sign-in recovered", flush=True)
@@ -292,11 +294,21 @@ class AuthMonitorEngine:
                 entry.update(level=level, last_notice=now)
             return
 
+        if entry.get("deleted"):
+            # The user deleted this notice: their answer on it. No reminders
+            # go there any more; a change of severity (above) still opens a
+            # thread of its own, as news this one did not carry.
+            return
         remind_after = self.remind_broken if level == "broken" else self.remind_warn
         if now - float(entry.get("last_notice", 0)) >= remind_after:
-            if self.notifier.append(entry["thread_id"],
-                                    reminder_message(level, reason, entry.get("since", now), now,
-                                                     self.signin)):
+            sent = self.notifier.append(entry["thread_id"],
+                                        reminder_message(level, reason, entry.get("since", now), now,
+                                                         self.signin))
+            if sent == conversation_notify.DELETED:
+                entry["deleted"] = True
+                print(f"{LOG} the user deleted the {self.signin} sign-in notice; "
+                      "no more reminders for it", flush=True)
+            elif sent:
                 entry["last_notice"] = now
 
 

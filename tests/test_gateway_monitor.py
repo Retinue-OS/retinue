@@ -40,6 +40,8 @@ class FakeNotifier:
         self.appended = []  # (thread_id, message)
         self.quiet_flags = []  # one per append, in order
         self.flagged = []   # (thread_id, flags)
+        self.deleted = set()  # thread ids the user deleted (append answers DELETED)
+        self.attempts = []  # every append asked for, delivered or not
         self._next_id = 0
 
     def open_thread(self, title, message, attention=None):
@@ -50,8 +52,11 @@ class FakeNotifier:
         return f"thread{self._next_id}"
 
     def append(self, thread_id, message, attention=None, quiet=False):
+        self.attempts.append(thread_id)
         if self.fail:
             return False
+        if thread_id in self.deleted:
+            return gm.conversation_notify.DELETED
         self.appended.append((thread_id, message))
         self.quiet_flags.append(quiet)
         return True
@@ -59,6 +64,8 @@ class FakeNotifier:
     def set_flags(self, thread_id, **flags):
         if self.fail:
             return None
+        if thread_id in self.deleted:
+            return gm.conversation_notify.DELETED
         self.flagged.append((thread_id, flags))
         return {"id": thread_id}
 
@@ -834,6 +841,154 @@ def test_unfiled_notice_retried_in_its_own_thread():
     n.fail = False
     check(late + 120 + 3600)
     assert len(n.opened) == 1 and n.appended[-1][0] == "thread1", (n.opened, n.appended)
+
+
+# ── A notice the user deleted ─────────────────────────────────────────────────
+
+def test_deleted_outage_thread_stops_its_reminders():
+    """The user deleted the outage's thread: their answer on it. One reminder
+    finds it gone; no further reminder is even tried, the recovery writes
+    nothing there, and a later outage opens a thread of its own."""
+    n = FakeNotifier()
+    e = gm.MonitorEngine(n, fail_threshold=1, remind_seconds=3600)
+    e.step("signal", "Signal", "down", "x", now=1000)
+    assert len(n.opened) == 1
+    n.deleted.add("thread1")
+    e.step("signal", "Signal", "down", "x", now=1000 + 3700)
+    assert n.attempts == ["thread1"] and e.state["signal"]["deleted"] is True
+    for k in range(2, 6):
+        e.step("signal", "Signal", "down", "x", now=1000 + k * 3700)
+    assert n.attempts == ["thread1"], n.attempts
+    e.step("signal", "Signal", "up", None, now=30000)
+    assert n.attempts == ["thread1"] and n.flagged == [], (n.attempts, n.flagged)
+    e.step("signal", "Signal", "down", "y", now=31000)
+    assert len(n.opened) == 2 and e.state["signal"]["thread_id"] == "thread2"
+    assert not e.state["signal"].get("deleted")
+
+
+def test_deleted_outage_thread_a_new_kind_opens_its_own():
+    """A change of kind is news the deleted thread did not carry (as in
+    claude-auth-monitor): it is told in a thread of its own, whose
+    reminders go on."""
+    n = FakeNotifier()
+    e = gm.MonitorEngine(n, fail_threshold=2, remind_seconds=3600)
+    e.step("telegram", "Telegram", "blocked", "waiting for setup", now=1000)
+    e.step("telegram", "Telegram", "blocked", "waiting for setup", now=1060)
+    assert len(n.opened) == 1
+    n.deleted.add("thread1")
+    e.step("telegram", "Telegram", "blocked", "waiting for setup", now=1060 + 3700)
+    assert e.state["telegram"]["deleted"] is True
+    e.step("telegram", "Telegram", "faulty", "login failed", now=5000)
+    assert len(n.opened) == 1  # one sighting is no change yet
+    e.step("telegram", "Telegram", "faulty", "login failed", now=5060)
+    assert len(n.opened) == 2, n.opened
+    st = e.state["telegram"]
+    assert st["thread_id"] == "thread2" and st["told"] == "faulty" and not st.get("deleted")
+    e.step("telegram", "Telegram", "faulty", "login failed", now=5060 + 3700)
+    assert n.appended and n.appended[-1][0] == "thread2"
+
+
+def test_deleted_unread_notice_stops_until_the_run_is_over():
+    n = FakeNotifier()
+    e = gm.MonitorEngine(n, fail_threshold=2, remind_seconds=3600, unread_step=5)
+
+    def check(now, standing):
+        body = {"connected": True, "placeholders": {"standing": standing, "made": standing}}
+        e.step("mail-gateway", "E-mail", "up", None, now=now, channel="email",
+               unread=gm.unread_mail(body))
+
+    check(1000, 6)
+    assert len(n.opened) == 1
+    n.deleted.add("thread1")
+    check(1000 + 3700, 12)       # would be a reminder: finds the thread gone
+    check(1000 + 2 * 3700, 20)
+    check(1000 + 3 * 3700, 30)
+    assert n.attempts == ["thread1"], n.attempts
+    assert len(n.opened) == 1
+    check(20000, 0)              # the run is over…
+    check(20060, 7)              # …so a new one is news, in a new thread
+    assert len(n.opened) == 2, n.opened
+
+
+def test_deleted_unread_notice_found_gone_by_a_later_run():
+    """The user deletes the notice of one run, which then heals before any
+    reminder found the thread gone. The next run is news the deleted thread
+    did not carry: told in a thread of its own, not silenced as if it were
+    the run the user dismissed."""
+    n = FakeNotifier()
+    e = gm.MonitorEngine(n, fail_threshold=2, remind_seconds=3600, unread_step=5)
+
+    def check(now, standing):
+        body = {"connected": True, "placeholders": {"standing": standing, "made": standing}}
+        e.step("mail-gateway", "E-mail", "up", None, now=now, channel="email",
+               unread=gm.unread_mail(body))
+
+    check(1000, 6)
+    n.deleted.add("thread1")
+    check(2000, 0)               # the run is over, nothing said of it
+    check(9000, 7)               # a new run: the old thread is found gone
+    assert n.attempts == ["thread1"] and len(n.opened) == 2, (n.attempts, n.opened)
+    seen = e.state["mail-gateway"]["unread"]
+    assert seen["thread_id"] == "thread2" and not seen.get("deleted"), seen
+    check(9000 + 3700, 13)       # and its reminders go on, in the new thread
+    assert n.appended and n.appended[-1][0] == "thread2", n.appended
+
+
+def test_deleted_unfiled_notice_stops_until_filed():
+    n = FakeNotifier()
+    e = gm.MonitorEngine(n, fail_threshold=2, remind_seconds=3600)
+    hour = gm.UNFILED_SECONDS
+
+    def check(now, count, since):
+        e.step("mail-gateway", "E-mail", "up", None, now=now, channel="email",
+               unfiled={"n": count, "since": since})
+
+    check(900 + hour, 1, 900)
+    assert len(n.opened) == 1
+    n.deleted.add("thread1")
+    check(900 + hour + 3700, 1, 900)
+    check(900 + hour + 2 * 3700, 1, 900)
+    assert n.attempts == ["thread1"], n.attempts
+    check(900 + hour + 3 * 3700, 0, None)   # filed: no note to a gone thread
+    assert n.attempts == ["thread1"] and n.flagged == [], (n.attempts, n.flagged)
+    assert "unfiled" not in e.state["mail-gateway"]
+    later = 900 + hour + 4 * 3700
+    check(later + hour, 1, later)           # a new delay is news again
+    assert len(n.opened) == 2, n.opened
+
+
+def test_unfiled_notice_deleted_before_a_reminder_found_it_gone():
+    """The user deletes the unfiled-mail notice after its last reminder, and
+    the copies then reach Sent: the "filed again" note is the first call to
+    find the thread gone. DELETED is truthy by contract (conversation_notify):
+    handled, never retried. So the incident ends on that tick, the gone
+    thread is tried once more by the archive (which counts it done), and a
+    later delay is news, in a thread of its own."""
+    assert gm.conversation_notify.DELETED, "truthy: a caller asking 'did it land?' is done"
+    n = FakeNotifier()
+    e = gm.MonitorEngine(n, fail_threshold=2, remind_seconds=3600)
+    hour = gm.UNFILED_SECONDS
+
+    def check(now, count, since):
+        e.step("mail-gateway", "E-mail", "up", None, now=now, channel="email",
+               unfiled={"n": count, "since": since})
+
+    check(900 + hour, 1, 900)
+    check(900 + hour + 3700, 1, 900)            # the last reminder lands
+    assert len(n.opened) == 1 and n.attempts == ["thread1"]
+    n.deleted.add("thread1")
+    check(900 + hour + 4000, 0, None)           # filed: the note finds it gone
+    assert n.attempts == ["thread1", "thread1"], n.attempts
+    st = e.state["mail-gateway"]
+    assert "unfiled" not in st and st.get("cleanup") == ["thread1"], st
+    check(900 + hour + 4060, 0, None)           # the archive finds it gone: done
+    assert "cleanup" not in e.state["mail-gateway"] and n.flagged == []
+    for k in range(2, 5):
+        check(900 + hour + 4000 + k * 3700, 0, None)
+    assert n.attempts == ["thread1", "thread1"] and len(n.opened) == 1
+    later = 900 + hour + 20000
+    check(later + hour, 1, later)               # a new delay is news again
+    assert len(n.opened) == 2 and e.state["mail-gateway"]["unfiled"]["thread_id"] == "thread2"
 
 
 def main() -> int:

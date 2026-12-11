@@ -972,8 +972,10 @@ def test_reply_is_queued_and_not_approved(base, wg):
     # The link is this dashboard's own path — not what the gateway stated.
     assert _ISO.match(p["ts"]) and "dash.example" not in json.dumps(out)
     # NOT approved here: the gateway was sent the mail and asked for the
-    # entry it queued, and nothing else. It still waits.
-    assert [path for path, _b in _posts(GW)] == ["/send"], _posts(GW)
+    # entry it queued, and nothing else. It still waits. (The mailbox's
+    # read of the press follows off the request: counted below, once it
+    # has landed.)
+    assert [path for path, _b in _posts(GW) if path not in _HOOKS] == ["/send"], _posts(GW)
     assert _posts(GW, "/send")[0]["user_approved"] is True, "the press is passed on"
     assert _gets(GW, "/pending-sends/") == [f"/pending-sends/{rid}"]
     assert entry["status"] == "pending" and len(GW["sent"]) == sent_before
@@ -991,6 +993,7 @@ def test_reply_is_queued_and_not_approved(base, wg):
         doc_before.get("attention") or {}).get("state", "open")
     _settle(wg)
     assert len(_posts(GW, "/chats/read")) == 1
+    assert _posts(GW, "/chats/archive") == [], "a queued reply archives nothing"
     # It shows in the chat, and is no message.
     body = _messages(base, CHAT_A)
     assert body["pending"] == [p] and body["chat"]["pending"] == 1
@@ -2954,12 +2957,15 @@ def test_an_allowed_send_that_fails_stays_in_its_chat(base, wg):
     status, said = _dismiss(base, CHAT_A, wid)
     assert status == 409 and "only a send that failed" in said["error"], said
     assert GW["pending"][wid]["status"] == "pending"
+    # The press's read of the chat reaches the mailbox off the request:
+    # let it land before the dismiss is the only POST looked for.
+    _settle(wg)
     GW["requests"].clear()
     status, out = _dismiss(base, CHAT_A, rid)
     assert status == 200 and out["id"] == CHAT_A and out["dismissed"] == rid, out
     assert [q["request_id"] for q in out["pending"]] == [wid]
     # (The gateway removes a send that failed for certain; it lists it no more.)
-    assert _posts(GW) == [(f"/pending-sends/{rid}/dismiss", {})]
+    assert _posts(GW) == [(f"/pending-sends/{rid}/dismiss", {})], _posts(GW)
     assert rid not in GW["pending"] and rid not in [e["id"] for e in _listed(GW)]
     assert [q["request_id"] for q in _messages(base, CHAT_A)["pending"]] == [wid]
     assert wg._CHAT_STATE.exists(CHAT_A), "a thread of mails is not forgotten with a send"
@@ -3734,6 +3740,12 @@ def test_the_request_that_releases_a_queued_press_is_its_reply(base, wg):
     from that entry ("repeat"), and the chat knew it — but this request is
     the one that releases the mail, so it is the reply: what landed before
     it is read (a repeat reads nothing), and the mailbox told."""
+    # The chat list compares stamps to the whole second: a mail stamped in
+    # the second of the user's last sent mail (the test before's) counts as
+    # answered by it. A loaded machine gets here within that second; let it
+    # pass first.
+    last_sent = max(m["ts"] for m in GW["sent"])
+    assert _wait_for(lambda: int(time.time()) > int(last_sent), timeout=3)
     _rail(base, chat=ROOT_C, sender=DORA, chat_name="", group=False,
           message_id="c-release@w.org", ts=time.time(), text="Are you coming?",
           participants=[DORA_PARTY], peer=DORA_PARTY)
