@@ -2047,8 +2047,8 @@ class RetinueChats extends RetinueCard {
       li { margin: 0; }
       /* A swipeable row (swipe-rows.js): the link slides over the layers
          underneath — the quick action on the left (uncovered by a swipe
-         right), and on the right either Archive (uncovered by a swipe left
-         on Unread and Read) or the tray of buttons. The row needs an opaque
+         right), and on the right the tray of buttons (uncovered by a swipe
+         left; no swipe commits Archive). The row needs an opaque
          background of its own to hide them while it rests. */
       ${SWIPE_CSS}
       li.swipe { border-radius: 12px; }

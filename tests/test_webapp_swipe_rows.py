@@ -18,8 +18,8 @@ events, and pins what a finger feels:
   * a rebuild of the list keeps an open tray open and an armed Delete armed;
   * no gesture starts while a write is on the wire, and `dragging` tells a
     list not to re-render under a finger;
-  * the chats page's opt-ins leave all of the above alone where a row does
-    not carry them: a row with `data-quick-left` reveals its tray on a
+  * the optional opt-ins (no list uses data-quick-left now) leave all of the
+    above alone where a row does not carry them: a row with `data-quick-left` reveals its tray on a
     partial swipe left (past half the tray, as any row) and commits that
     action on a full one — past the far threshold, over its own layer, which
     takes over from the tray as the finger crosses it — or on a fast fling
@@ -156,8 +156,8 @@ function list(ids) {
   }
   return { host, root };
 }
-// Rows of the chats page's Unread and Read tabs: a committing swipe left
-// (data-quick-left), and on Read no swipe right (no data-quick).
+// Rows with the optional committing swipe left (data-quick-left; no list
+// opts in now), and with no swipe right (no data-quick).
 function leftList(ids, { quick = 'read' } = {}) {
   const host = new El('section', 'host');
   const root = new El('div', 'tabs');

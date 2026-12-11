@@ -454,7 +454,7 @@ await ok('a failed read leaves the row in Unread', async () => {
   assert.deepEqual(wire.filter((w) => w.method === 'GET'), [], 'an outage is not a reason to refetch');
 });
 
-await ok('swipe left archives: the flag is posted and the row moves to Archived', async () => {
+await ok('tray Archive action: the flag is posted and the row moves to Archived', async () => {
   const el = await mount(payload(LIST, COUNTS));
   tab(el, 'read');
   el._swipe._onQuick('r1', 'archive', null);

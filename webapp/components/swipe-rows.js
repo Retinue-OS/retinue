@@ -24,9 +24,9 @@
 //                past the commit threshold — COMMITS that action at once,
 //                over a layer of its own docked to the right edge
 //                (.quick-left), which takes over from the tray as the finger
-//                crosses the far threshold. That is the chats page's Unread
-//                and Read tabs: right marks read, left reveals Star · … ·
-//                Delete, and a full swipe left archives.
+//                crosses the far threshold. Supported, but no list uses it
+//                now: the chats page dropped it so a fast swipe cannot
+//                archive a chat by accident (Archive is a tap on the tray).
 //   no data-quick               the row does not move to the right at all:
 //                there is nothing to commit on that side (a chat already read).
 //
