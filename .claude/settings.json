@@ -4,7 +4,8 @@
   "permissions": {
     "allow": [
       "Read(**)",
-      "Read(/root/.claude/uploads/**)",
+      "Read(//tmp/**)",
+      "Read(//root/.claude/uploads/**)",
       "Edit(**)",
       "Write(**)",
       "Bash(*)",
