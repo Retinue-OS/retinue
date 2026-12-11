@@ -1,0 +1,23 @@
+[package]
+name = "retinue-bootstrapper"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Installs a Retinue instance and edits its configuration through a local web page"
+license = "MIT"
+publish = false
+
+# Kept deliberately small: a blocking HTTP server, JSON, and MD5 for the
+# dashboard's apr1 password hashes. No async runtime, no TLS stack (downloads
+# go through the host's curl), so the binary stays small and builds quickly.
+[dependencies]
+tiny_http = { version = "0.12", default-features = false }
+serde_json = "1"
+md-5 = "0.10"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

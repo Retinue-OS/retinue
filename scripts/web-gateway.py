@@ -6920,6 +6920,12 @@ def _pairing_hint(slug: str) -> str:
     return "Scan this code from the messenger app on the phone (linked-devices screen)."
 
 
+def _is_calendar_slug(slug: str) -> bool:
+    """Whether a registry slug is a CalDAV gateway (which serves no chat
+    channel, so its entry declares none: the service name says it)."""
+    return slug.startswith("caldav")
+
+
 def _render_gateways_html(statuses: list[dict]) -> str:
     """Render the /gateways page. `statuses` = [{slug, label, health}, ...]."""
     cards: list[str] = []
@@ -6976,6 +6982,18 @@ def _render_gateways_html(statuses: list[dict]) -> str:
             rows.append('<p class="meta">The mailbox is not reachable — the gateway keeps '
                         'trying on its own. If the error above stays, check the '
                         'mailbox settings and the app password.</p>')
+        elif configured and not connected and _is_calendar_slug(slug):
+            # A calendar has no device either: the CalDAV server refused the
+            # login or cannot be reached (caldav-gateway.py's login check).
+            rows.append('<p class="meta">The calendar server is not reachable or refused the '
+                        'login — the gateway checks again on its own. If the error above stays, '
+                        'check the CalDAV address, the user name and the app password.</p>')
+        elif configured and not connected and _slug_channel(slug) == "sms":
+            # SMS goes through the user's own phone, which checks in: nothing
+            # to scan, the phone app is what to look at.
+            rows.append('<p class="meta">The phone has not checked in — no QR scan needed. '
+                        'Check that the SMS Gateway app on the phone is running, allowed to run '
+                        'in the background and online.</p>')
         elif configured and not connected:
             rows.append('<p class="meta">The device is still paired — no QR scan needed; '
                         'the gateway recovers on its own or reports the error above.</p>')
@@ -24574,6 +24592,7 @@ class Handler(BaseHTTPRequestHandler):
                 host_header=AUTH_CONFIG["host_header"],
                 owner_header=AUTH_CONFIG["owner_header"],
                 owner_user=AUTH_CONFIG["owner_user"],
+                revoked=AUTH_CONFIG["revoked"],
             )
             self.send_response(status)
             for k, v in extra.items():

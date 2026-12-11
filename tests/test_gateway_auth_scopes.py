@@ -249,6 +249,45 @@ def test_owner_header_from_env():
     print("ok: config_from_env names the owner only when FORGEJO_OWNER_USER is set")
 
 
+def test_revoked_certificate_is_refused():
+    """A certificate on the revocation list gets 403; the list is re-read when
+    the file changes, and the fingerprint matches openssl's."""
+    import subprocess
+    import tempfile
+    from urllib.parse import quote
+
+    with tempfile.TemporaryDirectory() as d:
+        key, crt = os.path.join(d, "k.pem"), os.path.join(d, "c.pem")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key,
+                        "-out", crt, "-days", "1", "-subj", "/CN=phone"], check=True, capture_output=True)
+        pem = open(crt).read()
+        body = "".join(l for l in pem.splitlines() if not l.startswith("-----"))
+        header = quote(body)  # what passTLSClientCert sends with pem: true
+        out = subprocess.run(["openssl", "x509", "-in", crt, "-noout", "-fingerprint", "-sha256"],
+                             check=True, capture_output=True, text=True).stdout
+        expected = out.strip().split("=", 1)[1].replace(":", "").lower()
+        assert ga.cert_fingerprint(header) == expected
+        assert ga.cert_fingerprint(header + "," + header) == expected
+        assert ga.cert_fingerprint("not base64!") == ""
+
+        path = os.path.join(d, "revoked.txt")
+        revoked = ga.RevokedCerts(path)
+        headers = {CERT_HEADER: header, CERT_INFO_HEADER: 'Subject="CN=phone"'}
+        status, _ = decide(headers, {}, revoked=revoked)
+        assert status == 200, status  # no file: nothing revoked
+        with open(path, "w") as fh:
+            fh.write("# revoked devices\n" + out.strip().split("=", 1)[1] + " phone 2026-12-07\n")
+        status, extra = decide(headers, {}, revoked=revoked, owner_header="X-WEBAUTH-USER", owner_user="reto")
+        assert (status, extra) == (403, {}), (status, extra)
+        os.utime(path, ns=(0, 1))
+        with open(path, "w") as fh:
+            fh.write("")
+        os.utime(path, ns=(0, 2))
+        status, _ = decide(headers, {}, revoked=revoked)
+        assert status == 200, status
+    print("ok: a revoked certificate is refused, and the list is re-read on change")
+
+
 def main():
     test_apr1_vector()
     test_check_basic_auth_returns_username()
@@ -263,6 +302,7 @@ def main():
     test_config_from_env()
     test_owner_header_only_for_owner_credentials()
     test_owner_header_from_env()
+    test_revoked_certificate_is_refused()
     print("\nAll gateway auth scoping checks passed.")
 
 

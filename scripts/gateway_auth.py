@@ -236,11 +236,69 @@ def _cn_matches(info_header: str, allowed_cn: str) -> bool:
     return needle in info_header
 
 
+def cert_fingerprint(cert_header_value: str) -> str:
+    """SHA-256 fingerprint (lowercase hex) of the first certificate Traefik's
+    passTLSClientCert forwarded (``pem: true``: URL-escaped base64 DER without
+    the PEM delimiters, several certificates comma-separated). Empty when the
+    value does not decode."""
+    from urllib.parse import unquote
+
+    first = unquote(cert_header_value or "").split(",")[0]
+    body = "".join(
+        line for line in first.replace("\r", "").split("\n") if line and not line.startswith("-----")
+    ).strip().replace(" ", "")
+    try:
+        der = base64.b64decode(body + "=" * (-len(body) % 4), validate=True)
+    except (ValueError, TypeError):
+        return ""
+    return hashlib.sha256(der).hexdigest() if der else ""
+
+
+class RevokedCerts:
+    """The revoked client certificates: a file of SHA-256 fingerprints, one
+    per line (hex, colons allowed, anything after the first blank a comment;
+    ``#`` starts a comment line). The bootstrapper writes it when a device is
+    revoked; it is re-read whenever its mtime changes, so a revocation takes
+    effect on the next request without a restart. Traefik itself checks no
+    revocation lists. A missing file revokes nothing; a file that cannot be
+    read keeps the last list read."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self._mtime = None
+        self._set = frozenset()
+
+    def _load(self):
+        try:
+            mtime = os.stat(self.path).st_mtime_ns
+        except OSError:
+            self._mtime, self._set = None, frozenset()
+            return
+        if mtime == self._mtime:
+            return
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                lines = fh.read().splitlines()
+        except OSError:
+            return
+        found = set()
+        for line in lines:
+            word = line.strip().split(" ")[0] if line.strip() else ""
+            if word and not word.startswith("#"):
+                found.add(word.replace(":", "").lower())
+        self._mtime, self._set = mtime, frozenset(found)
+
+    def __contains__(self, fingerprint) -> bool:
+        self._load()
+        return bool(fingerprint) and fingerprint in self._set
+
+
 def decide(headers, users, *, cert_header: str, cert_info_header: str,
            allowed_cn: str = "", realm: str = "Retinue",
            scopes: dict | None = None,
            host_header: str = "X-Forwarded-Host",
-           owner_header: str = "", owner_user: str = ""):
+           owner_header: str = "", owner_user: str = "",
+           revoked=None):
     """Forward-auth decision.
 
     ``headers`` is a mapping-like object (case-insensitive ``.get``) of the
@@ -260,6 +318,9 @@ def decide(headers, users, *, cert_header: str, cert_info_header: str,
     user, whatever host it is allowed on, never gets it: a password handed to
     a connector or a scanner must not open the owner's repositories. Both
     empty (the default) adds nothing.
+
+    ``revoked`` (a ``RevokedCerts`` or any container of fingerprints) refuses
+    a certificate whose fingerprint it holds, with 403.
     """
     owner = {owner_header: owner_user} if owner_header and owner_user else {}
     # 1. Client certificate (already CA-verified by Traefik if present).
@@ -280,6 +341,8 @@ def decide(headers, users, *, cert_header: str, cert_info_header: str,
     cert = headers.get(cert_header, "") or ""
     if cert.strip():
         info = headers.get(cert_info_header, "") or ""
+        if revoked is not None and cert_fingerprint(cert) in revoked:
+            return 403, {}
         if _cn_matches(info, allowed_cn):
             return 200, dict(owner)
         # A certificate was presented but its CN is not allowed: reject outright
@@ -325,4 +388,10 @@ def config_from_env() -> dict:
         # drops it with the rest of /auth's answer.
         "owner_header": "X-WEBAUTH-USER" if os.environ.get("FORGEJO_OWNER_USER") else "",
         "owner_user": os.environ.get("FORGEJO_OWNER_USER", ""),
+        # Written by the bootstrapper's Devices card into the deployment
+        # checkout, which this container mounts at /workspace/deployment.
+        "revoked": RevokedCerts(os.environ.get(
+            "GATEWAY_CLIENT_CERT_REVOKED_FILE",
+            "/workspace/deployment/deploy/traefik/dynamic/revoked-client-certs.txt",
+        )),
     }

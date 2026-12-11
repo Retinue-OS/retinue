@@ -235,7 +235,41 @@ WORDING = {
         "remedy": ("Check the mailbox login and the mail server; {link} shows "
                    "what the gateway reports."),
     },
+    # SMS goes through the user's own phone and its SMS Gateway app, which
+    # checks in with the server: nothing to scan, the phone is what to check.
+    "sms": {
+        "noun": "gateway",
+        "lost": ("text messages are NOT being received and outgoing ones cannot "
+                 "be sent."),
+        "cause": ("The phone has most likely stopped checking in: check that the "
+                  "SMS Gateway app is running, allowed to run in the background "
+                  "and online; {link} shows what the gateway reports."),
+        "still": "Text messages are not flowing.",
+        "remedy": "Check the SMS Gateway app on the phone; {link} shows what the gateway reports.",
+    },
+    # A CalDAV gateway logs in to a calendar server, like the mail gateway to
+    # its mailbox; no phone or QR code has anything to do with it. It serves
+    # no chat channel, so the monitor names it "calendar" (calendar_channel).
+    "calendar": {
+        "noun": "gateway",
+        "lost": "Retinue can neither read nor add calendar events.",
+        "cause": ("The calendar server most likely refused the login (a changed "
+                  "or revoked app password) or cannot be reached. Check the "
+                  "CalDAV settings and the provider's status; {link} shows what "
+                  "the gateway reports."),
+        "still": "The calendar cannot be read or written.",
+        "remedy": ("Check the calendar login and the CalDAV server; {link} shows "
+                   "what the gateway reports."),
+    },
 }
+
+
+def calendar_channel(slug: str, channel: str | None) -> str | None:
+    """The wording key for a registry entry: its channel, or "calendar" for a
+    CalDAV gateway, which serves no chat channel and declares none."""
+    if channel:
+        return channel
+    return "calendar" if slug.startswith("caldav") else None
 
 
 # A gateway that is reachable and held by something that is not its link (see
@@ -731,7 +765,7 @@ def main() -> None:
             try:
                 verdict, reason, unread, *rest = check_gateway(gw)
                 engine.step(slug, gw.get("label") or slug.title(), verdict, reason,
-                            channel=gw.get("channel"), unread=unread,
+                            channel=calendar_channel(slug, gw.get("channel")), unread=unread,
                             unfiled=rest[0] if rest else None)
             except Exception as exc:  # noqa: BLE001 - one gateway must not stall the loop
                 print(f"{LOG} error checking {slug}: {exc}\n{traceback.format_exc()}", flush=True)

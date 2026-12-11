@@ -326,6 +326,11 @@ The calendar is a gateway like a messenger, not a tool: credentials stay in
   approval URL the script prints as a labeled link; `--retract <id>` takes a
   queued event back before approval. Updating and deleting events are not
   supported — say so rather than improvising.
+- **A read-only calendar** (Google Calendar via its secret iCal address) is
+  read the same way, but `caldav-push.py` adds nothing there: it saves the
+  event as an `.ics` file and prints its path. Attach that file to your reply
+  (`--reply-attach`) and say it must be opened to import the event — the event
+  is not in the calendar until the user does.
 
 Endpoints, semantics (window inclusivity, recurrence expansion, which calendars
 a read spans) and configuration: README, "Calendar (CalDAV)".
@@ -476,7 +481,7 @@ chambers; a chamber's `INSTRUCTIONS.md` says which of its paths are Tier 1/2):
   propose it, get explicit approval in conversation first; never use a PR for
   this.
 - **Tier 3 — PR required.** Changes to how the system itself works. Framework
-  repo: `CLAUDE.md`, `agents/*.md`, `scripts/`, `Dockerfile`,
+  repo: `CLAUDE.md`, `agents/*.md`, `scripts/`, `bootstrapper/`, `Dockerfile`,
   `docker-compose.yml`, `.claude/settings.json`, `.claude/skills/`,
   `.claude-plugin/marketplace.template.json`, `chambers.example.json`,
   `webapp/` and the gateway's serving logic. Chamber repos: `STRUCTURE.md`,
@@ -532,6 +537,7 @@ variable a session needs is named in `RETINUE_SESSION_ENV_EXTRA`
 | news ranking/ingestion/learning changes | `docs/news.md` |
 | the Ask-Ara connector | `docs/ask-ara.md` |
 | opening a framework PR, self-update, sign-in issues | `docs/contributing.md` |
+| the bootstrapper (installing and configuring an instance from outside it) | `bootstrapper/README.md` |
 | Claude auth internals | `docs/claude-auth.md` |
 
 ---

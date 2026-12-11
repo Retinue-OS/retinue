@@ -28,6 +28,11 @@ Endpoints:
     POST /pending-sends/<id>/reject
     GET  /health
 
+Read only: with CALDAV_ICS_URL (an iCal address such as Google Calendar's
+secret address) instead of a CalDAV server, reads come from that feed and
+/create-event answers {"status": "ics", "ics": <file text>, "filename"}: the
+event as an .ics file for the user to import (caldav-push.py saves it).
+
 Scope: create and read. Reading exists because an agent that can only write is
 half a calendar — "am I free Thursday?", "what did we agree on?" and "is this
 already in the agenda?" all need the other direction. Updating and deleting
@@ -57,6 +62,16 @@ try:
 except ImportError:  # pragma: no cover - exercised only when the dep is absent
     caldav = None
 
+# The read-only mode (an iCal feed, see CALDAV_ICS_URL) parses with icalendar
+# and expands recurring events with recurring_ical_events — both installed as
+# dependencies of caldav, and guarded the same way.
+try:
+    import icalendar  # noqa: F401
+    import recurring_ical_events  # noqa: F401
+except ImportError:  # pragma: no cover - exercised only when the deps are absent
+    icalendar = None
+    recurring_ical_events = None
+
 
 class BadRequest(ValueError):
     """A request the caller got wrong: a malformed window, an unknown calendar.
@@ -77,6 +92,16 @@ CALDAV_PASSWORD = os.environ.get("CALDAV_PASSWORD", "").strip()
 # Which calendar on the server to write to: its CalDAV id, URL, or display
 # name. Unset = the account's default/first calendar (principal.calendar()).
 CALDAV_CALENDAR_ID = os.environ.get("CALDAV_CALENDAR_ID", "").strip() or None
+# Read-only alternative to a CalDAV server: the address of an iCal feed (the
+# "secret address in iCal format" Google Calendar gives each calendar, or any
+# published .ics). Used when CALDAV_SERVER_URL is unset. Reads work as usual;
+# a write cannot reach such a calendar, so /create-event answers with the
+# event as an .ics file for the user to import instead (see _ics_event).
+CALDAV_ICS_URL = os.environ.get("CALDAV_ICS_URL", "").strip()
+# How long one download of the feed answers reads, in seconds.
+CALDAV_ICS_CACHE_SECONDS = float(os.environ.get("CALDAV_ICS_CACHE_SECONDS", "300") or "300")
+# The largest feed accepted (a calendar of many years is a few MB).
+CALDAV_ICS_MAX_BYTES = int(os.environ.get("CALDAV_ICS_MAX_BYTES", str(50 * 1024 * 1024)))
 # HTTP timeout for talking to the CalDAV server.
 CALDAV_TIMEOUT = float(os.environ.get("CALDAV_TIMEOUT", "30"))
 
@@ -234,18 +259,93 @@ def _outbound_policy_category() -> str:
     return wildcard if wildcard is not None else DEFAULT_SEND_CATEGORY
 
 
+# How often the gateway checks that the calendar server still takes its
+# login, in seconds (0 switches the check off: /health then reports no link
+# state, which reads as up).
+try:
+    CALDAV_PROBE_SECONDS = float(os.environ.get("CALDAV_PROBE_SECONDS", "900"))
+except ValueError:
+    print("[caldav-gateway] CALDAV_PROBE_SECONDS is not a number: using 900", flush=True)
+    CALDAV_PROBE_SECONDS = 900.0
+if not math.isfinite(CALDAV_PROBE_SECONDS) or CALDAV_PROBE_SECONDS < 0:
+    CALDAV_PROBE_SECONDS = 900.0
+elif 0 < CALDAV_PROBE_SECONDS < 60:
+    CALDAV_PROBE_SECONDS = 60.0  # a login a second is no check, it is load
+
+# The last login check: None before the first one, then whether it worked,
+# the error it met, and when.
+_probe = {"ok": None, "error": None, "at": None}
+_probe_lock = threading.Lock()
+
+
+# A check that failed is repeated after this many seconds, then after twice
+# as long, and so on up to CALDAV_PROBE_SECONDS (see _probe_delay).
+CALDAV_PROBE_RETRY_SECONDS = 60.0
+
+
+def _probe_once() -> bool:
+    """Log in to the calendar server (finding the principal is one small
+    request) and note the outcome for /health. Returns whether it worked."""
+    try:
+        if _ics_mode():
+            _ics_calendar(fresh=True)
+        else:
+            _connect_principal()
+        ok, error = True, None
+    except Exception as exc:  # any failure is the server's answer to us
+        ok, error = False, f"{type(exc).__name__}: {exc}"[:300]
+    with _probe_lock:
+        was = _probe["ok"]
+        _probe.update(ok=ok, error=error, at=time.time())
+    if ok is not was:
+        print(f"[caldav-gateway] calendar server {'reachable' if ok else 'NOT reachable: ' + str(error)}", flush=True)
+    return ok
+
+
+def _probe_delay(failures: int) -> float:
+    """Seconds until the next login check, after ``failures`` failed ones in
+    a row. /health reports the last check until the next one, and
+    gateway-monitor.py tells the user of a gateway that stays "not connected"
+    for five of its minutes: one request the server did not answer must not
+    stand for a whole CALDAV_PROBE_SECONDS. So a failed check is repeated
+    soon, and a server that stays away is asked less and less often."""
+    if failures <= 0:
+        return CALDAV_PROBE_SECONDS
+    return min(CALDAV_PROBE_SECONDS, CALDAV_PROBE_RETRY_SECONDS * 2 ** min(failures - 1, 16))
+
+
+def _probe_loop() -> None:
+    failures = 0
+    while True:
+        failures = 0 if _probe_once() else failures + 1
+        time.sleep(_probe_delay(failures))
+
+
 def _health_snapshot() -> dict:
-    """No persistent link/session exists for CalDAV (unlike the phone-linked
-    messenger gateways), so there is nothing to poll continuously — a write's
-    own success/failure is what proves reachability, and that is exactly what
-    surfaces on /sends per event. /health only reports whether this gateway is
-    configured at all; a gateway that answers with configured != false counts
-    as up (see gateway-monitor.py's classify_health)."""
-    return {
+    """CalDAV holds no link to a phone, so there is nothing to re-pair: what
+    can break is the server's answer to the login (a revoked app password, a
+    moved URL) or the server itself. A light check every CALDAV_PROBE_SECONDS
+    reports that as ``connected``, with the error, and ``needs_repair: false``
+    tells the dashboard that no QR code fixes it. Before the first check, and
+    with the check off, no link state is reported, which counts as up (see
+    gateway-monitor.py's classify_health)."""
+    configured = bool(CALDAV_SERVER_URL and CALDAV_USERNAME and CALDAV_PASSWORD) or _ics_mode()
+    out = {
         "status": "ok",
-        "configured": bool(CALDAV_SERVER_URL and CALDAV_USERNAME and CALDAV_PASSWORD),
+        "configured": configured,
         "account": CALDAV_ACCOUNT,
+        "needs_repair": False,
     }
+    if _ics_mode():
+        out["read_only"] = True
+    with _probe_lock:
+        probe = dict(_probe)
+    if configured and probe["ok"] is not None:
+        out["connected"] = probe["ok"]
+        out["last_ok_age"] = round(time.time() - probe["at"]) if probe["ok"] else None
+        if not probe["ok"]:
+            out["error"] = probe["error"]
+    return out
 
 
 # ── Event creation (generic CalDAV client — no provider-specific code) ────────
@@ -673,6 +773,151 @@ def _search_calendar(cal, window_start, window_end) -> list:
     return plain
 
 
+# ── Read-only calendars: an iCal feed (CALDAV_ICS_URL) ────────────────────────
+# Google Calendar answers CalDAV only with OAuth (issue #489), but gives every
+# calendar a secret address in iCal format: the whole calendar as one file.
+# Reading that file answers the same questions as a CalDAV read. Nothing can
+# be written there, so a new event leaves as an .ics file the user imports.
+
+
+def _ics_mode() -> bool:
+    """Whether this gateway reads an iCal feed instead of a CalDAV server."""
+    return bool(CALDAV_ICS_URL) and not CALDAV_SERVER_URL
+
+
+_ics_cache = {"at": 0.0, "calendar": None}
+_ics_lock = threading.Lock()
+
+
+def _download_ics() -> bytes:
+    import urllib.request
+    req = urllib.request.Request(CALDAV_ICS_URL, headers={"User-Agent": "retinue-caldav-gateway"})
+    with urllib.request.urlopen(req, timeout=CALDAV_TIMEOUT) as resp:
+        data = resp.read(CALDAV_ICS_MAX_BYTES + 1)
+    if len(data) > CALDAV_ICS_MAX_BYTES:
+        raise RuntimeError(f"the calendar feed is larger than {CALDAV_ICS_MAX_BYTES} bytes")
+    return data
+
+
+def _ics_calendar(fresh: bool = False):
+    """The parsed feed, downloaded at most every CALDAV_ICS_CACHE_SECONDS."""
+    if icalendar is None or recurring_ical_events is None:
+        raise RuntimeError("the 'icalendar' and 'recurring_ical_events' packages are not "
+                           "installed in this environment; cannot read the calendar feed")
+    with _ics_lock:
+        cached = _ics_cache["calendar"]
+        if cached is not None and not fresh and time.time() - _ics_cache["at"] < CALDAV_ICS_CACHE_SECONDS:
+            return cached
+    data = _download_ics()
+    try:
+        cal = icalendar.Calendar.from_ical(data)
+    except Exception as exc:
+        raise RuntimeError(f"the address does not deliver a calendar in iCal format ({exc})") from exc
+    with _ics_lock:
+        _ics_cache.update(at=time.time(), calendar=cal)
+    return cal
+
+
+def _ics_identity(cal) -> dict:
+    name = str(cal.get("X-WR-CALNAME") or "") or "Calendar"
+    return {"id": "ics", "url": "", "name": name}
+
+
+def _ics_check_calendar_id(cal, calendar_id: str | None) -> None:
+    """A feed is one calendar: a request may name it ("ics", its name, "*")."""
+    if calendar_id and calendar_id not in ("*", "ics", _ics_identity(cal)["name"]):
+        raise BadRequest(f"calendar {calendar_id!r} not found: this calendar is read only "
+                         f"and holds one calendar ({_ics_identity(cal)['name']!r})")
+
+
+def _ics_list_events(window_start, window_end, calendar_id: str | None = None) -> list:
+    cal = _ics_calendar()
+    _ics_check_calendar_id(cal, calendar_id)
+    identity = _ics_identity(cal)
+    entries = [_serialize_event(c, identity)
+               for c in recurring_ical_events.of(cal).between(window_start, window_end)
+               if _is_vevent(c)]
+    entries.sort(key=_event_sort_key)
+    return entries
+
+
+def _ics_find_event(uid: str, calendar_id: str | None = None) -> dict | None:
+    cal = _ics_calendar()
+    _ics_check_calendar_id(cal, calendar_id)
+    for component in cal.walk("VEVENT"):
+        # The series itself, not one of its changed instances.
+        if str(component.get("UID", "")) == uid and component.get("RECURRENCE-ID") is None:
+            return _serialize_event(component, _ics_identity(cal))
+    return None
+
+
+ICS_WRITE_NOTE = ("This calendar is read only (an iCal address, such as Google Calendar's "
+                  "secret address): Retinue cannot add events to it. A new event comes as "
+                  "an .ics file for the user to import.")
+
+
+def _ics_calendars_snapshot() -> dict:
+    cal = _ics_calendar()
+    return {"calendars": [_ics_identity(cal)], "write_target": None,
+            "read_only": True, "write_note": ICS_WRITE_NOTE}
+
+
+def _ics_text(value: str) -> str:
+    """A TEXT value escaped per RFC 5545 §3.3.11."""
+    return (value.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,")
+            .replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\n"))
+
+
+def _ics_fold(line: str) -> str:
+    """One content line folded at 75 octets (RFC 5545 §3.1), never inside a
+    UTF-8 sequence."""
+    out, chunk, size = [], "", 0
+    for ch in line:
+        n = len(ch.encode("utf-8"))
+        if size + n > (75 if not out else 74):
+            out.append(chunk)
+            chunk, size = "", 0
+        chunk += ch
+        size += n
+    out.append(chunk)
+    return "\r\n ".join(out)
+
+
+def _ics_when(value: str, all_day: bool) -> str:
+    parsed = _parse_event_datetime(value, all_day)
+    if all_day:
+        return f";VALUE=DATE:{parsed.strftime('%Y%m%d')}"
+    return ":" + parsed.astimezone(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _ics_event(summary: str, start: str, end: str, all_day: bool, description: str) -> tuple:
+    """One event as an .ics file: (uid, text). Times go in UTC, which every
+    calendar program imports into the user's own zone."""
+    uid = f"{uuid.uuid4()}@retinue"
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Retinue//caldav-gateway//EN",
+        "METHOD:PUBLISH",
+        "BEGIN:VEVENT",
+        f"UID:{uid}",
+        f"DTSTAMP:{stamp}",
+        "DTSTART" + _ics_when(start, all_day),
+        "DTEND" + _ics_when(end, all_day),
+        "SUMMARY:" + _ics_text(summary),
+    ]
+    if description:
+        lines.append("DESCRIPTION:" + _ics_text(description))
+    lines += ["END:VEVENT", "END:VCALENDAR"]
+    return uid, "".join(_ics_fold(line) + "\r\n" for line in lines)
+
+
+def _ics_filename(summary: str, start: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", summary).strip("-")[:40] or "event"
+    return f"{start[:10]}-{slug}.ics"
+
+
 def _list_events_on_server(window_start, window_end, calendar_id: str | None = None) -> list:
     """Read the events of one window across the calendars a read covers.
 
@@ -681,6 +926,8 @@ def _list_events_on_server(window_start, window_end, calendar_id: str | None = N
     UTC offsets; an all-day event still sorts before the timed events of its day,
     starting as it does at midnight.
     """
+    if _ics_mode():
+        return _ics_list_events(window_start, window_end, calendar_id)
     principal = _connect_principal()
     entries = []
     for cal in _pick_read_calendars(principal, calendar_id):
@@ -740,6 +987,8 @@ def _find_event_by_uid(uid: str, calendar_id: str | None = None) -> dict | None:
     any other failure is raised, so a calendar the gateway cannot reach is
     reported as such rather than as a missing event.
     """
+    if _ics_mode():
+        return _ics_find_event(uid, calendar_id)
     principal = _connect_principal()
     for cal in _pick_read_calendars(principal, calendar_id):
         # Event-specific lookups first (a uid can name a todo or a journal on
@@ -770,6 +1019,8 @@ def _calendars_snapshot() -> dict:
     /create-event targets with no calendar_id of its own — the question an agent
     asks before offering to add something.
     """
+    if _ics_mode():
+        return _ics_calendars_snapshot()
     principal = _connect_principal()
     cals = list(principal.calendars())
     write_target = None
@@ -1192,6 +1443,16 @@ class _PushHandler(BaseHTTPRequestHandler):
             self._reply(400, {"error": str(exc)})
             return
 
+        if _ics_mode():
+            # Nothing is written anywhere: the user imports the file, or does
+            # not, so there is nothing for the send policy to hold back.
+            uid, text = _ics_event(summary, start, end, all_day, description)
+            print(f"[caldav-gateway] read-only calendar: event handed out as .ics (uid={uid})", flush=True)
+            self._reply(200, {"status": "ics", "event_uid": uid, "ics": text,
+                              "filename": _ics_filename(summary, start),
+                              "account": CALDAV_ACCOUNT, "note": ICS_WRITE_NOTE})
+            return
+
         category = _outbound_policy_category()
         if category == "verify" or (category == "trust" and not user_approved):
             request_id = _new_pending_send(summary, start, end, all_day, description, calendar_id, category,
@@ -1236,7 +1497,12 @@ def _serve_http() -> None:
 
 
 def main() -> None:
-    if not (CALDAV_SERVER_URL and CALDAV_USERNAME and CALDAV_PASSWORD):
+    if _ics_mode():
+        print("[caldav-gateway] started read only, from an iCal address "
+              f"(account={CALDAV_ACCOUNT}); new events are handed out as .ics files", flush=True)
+        if CALDAV_PROBE_SECONDS > 0:
+            threading.Thread(target=_probe_loop, name="caldav-probe", daemon=True).start()
+    elif not (CALDAV_SERVER_URL and CALDAV_USERNAME and CALDAV_PASSWORD):
         # Stay up (with /health reporting configured: false) instead of crash-
         # looping: an unconfigured calendar is a deliberate deployment choice,
         # not a fault — mirrors every other gateway's idle-when-unconfigured
@@ -1245,6 +1511,8 @@ def main() -> None:
               "(health reports unconfigured)", flush=True)
     else:
         print(f"[caldav-gateway] started (account={CALDAV_ACCOUNT}, server={CALDAV_SERVER_URL})", flush=True)
+        if CALDAV_PROBE_SECONDS > 0:
+            threading.Thread(target=_probe_loop, name="caldav-probe", daemon=True).start()
     _serve_http()
 
 

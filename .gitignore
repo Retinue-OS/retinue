@@ -14,6 +14,11 @@ docker-compose.override.yml
 # *public* certificate is checked in separately at
 # deploy/traefik/dynamic/retinue-client-ca.crt.
 /certs/
+# What the bootstrapper's Devices card publishes into an instance's checkout:
+# the client CA's certificate and the revoked fingerprints (the CA's key stays
+# under /var/lib/retinue-bootstrapper, outside the checkout).
+/deploy/traefik/dynamic/retinue-client-ca.crt
+/deploy/traefik/dynamic/revoked-client-certs.txt
 
 # Egress-audit CA material produced by scripts/gen-egress-ca.sh or generated
 # automatically inside the container: the CA private key and mitmproxy confdir
@@ -34,3 +39,6 @@ docker-compose.override.yml
 # YASGUI, fetched by scripts/vendor-yasgui.sh (the Dockerfile runs it at build
 # time; a checkout served directly runs it once by hand) — never committed.
 /webapp/vendor/
+
+# Build output of the bootstrapper (bootstrapper/)
+/bootstrapper/target/

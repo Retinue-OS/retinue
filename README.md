@@ -174,6 +174,27 @@ Your chamber data lives in separate repositories and is cloned into the shared
 
 ## Installation
 
+### With the bootstrapper
+
+On a Linux server you can reach over SSH, paste this line into a terminal on
+your own computer (bash, zsh or PowerShell), with your server's login in place
+of `root@203.0.113.7`:
+
+```sh
+ssh -t -o ExitOnForwardFailure=yes -L 8787:/run/retinue-bootstrapper.sock root@203.0.113.7 'B=/usr/local/bin/retinue-bootstrapper; S=; [ $(id -u) = 0 ] || S=sudo; [ -x $B ] || $S curl -fsSLo $B https://github.com/Retinue-OS/retinue/releases/download/bootstrapper/retinue-bootstrapper-$(uname -m) && $S chmod 755 $B && exec $S $B --socket /run/retinue-bootstrapper.sock --port 8787'
+```
+
+Open the link it prints. The page installs Docker and Retinue, sets the
+domain, the dashboard's sign-in and what runs, and starts the stack; later the
+same line brings it back to add or remove gateways and chambers, change any
+setting, and update.
+
+Step by step, from ordering a server to the first sign-in:
+[docs/installing.md](docs/installing.md). How the bootstrapper works:
+[bootstrapper/README.md](bootstrapper/README.md).
+
+### By hand
+
 ```bash
 git clone https://github.com/retinue-os/retinue.git
 cd retinue
@@ -752,6 +773,26 @@ CALDAV_ACCOUNT=default      # the sending-identity label CALDAV_SEND_POLICY keys
 CALDAV_READ_DEFAULT_DAYS=30 # optional: window a read covers when it names no end
 CALDAV_READ_MAX_EVENTS=500  # optional: cap on events per read response (not per query)
 ```
+
+**Google Calendar, read only.** Google's CalDAV server takes OAuth only, not
+an app password ("Sign in with Google" is issue #489). Until then a Google
+calendar is connected through its *Secret address in iCal format* (Google
+Calendar → Settings → the calendar → Integrate calendar):
+
+```bash
+CALDAV_ICS_URL=https://calendar.google.com/calendar/ical/you%40gmail.com/private-…/basic.ics
+```
+
+It is used while `CALDAV_SERVER_URL` is unset. Reads (`/calendars`, `/events`,
+`/event`) come from that feed, downloaded at most every
+`CALDAV_ICS_CACHE_SECONDS` (300), with recurring events expanded as usual;
+`/calendars` reports `read_only: true` and no write target. `/create-event`
+writes nothing: it answers `{"status": "ics", "ics": …, "filename": …}`, the
+event as an `.ics` file (times in UTC), which `caldav-push.py` saves under
+`--ics-dir` (default `/tmp/retinue-events`) for the agent to attach to its
+reply. No send policy applies, since nothing reaches the calendar until the
+user imports the file. The address is a secret in itself: whoever has it
+reads the calendar.
 
 The containers run on UTC, so a deployment whose owner does not should name its
 zone — the approval page and the `/sends` index render every event time in it:

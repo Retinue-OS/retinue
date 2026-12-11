@@ -280,6 +280,49 @@ def test_health_reports_unconfigured_by_default():
     print("ok: health reports unconfigured without credentials")
 
 
+def test_health_reports_the_login_check_and_never_a_qr():
+    """A calendar has no phone to re-pair: /health says so (needs_repair
+    false, which keeps the dashboard from offering a QR code), and reports
+    the last login check as the link state."""
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ.update(CALDAV_SERVER_URL="https://dav.example.org/", CALDAV_USERNAME="u", CALDAV_PASSWORD="p")
+        try:
+            cg = _load_caldav_gateway([], tmp)
+            snap = cg._health_snapshot()
+            assert snap["configured"] is True and snap["needs_repair"] is False
+            assert "connected" not in snap, "before the first check: no link state (reads as up)"
+
+            def refused():
+                raise RuntimeError("401 Unauthorized")
+            cg._connect_principal = refused
+            cg._probe_once()
+            snap = cg._health_snapshot()
+            assert snap["connected"] is False and "401" in snap["error"]
+            assert snap["needs_repair"] is False
+
+            cg._connect_principal = lambda: object()
+            cg._probe_once()
+            snap = cg._health_snapshot()
+            assert snap["connected"] is True and "error" not in snap
+
+            # A failed check is repeated within a minute, so that one lost
+            # request heals before the monitor's five minutes are up; a server
+            # that stays away is asked less often, never less than configured.
+            cg._connect_principal = refused
+            assert cg._probe_once() is False
+            cg._connect_principal = lambda: object()
+            assert cg._probe_once() is True
+            every = cg.CALDAV_PROBE_SECONDS
+            assert every == 900.0, every
+            assert cg._probe_delay(0) == every
+            assert [cg._probe_delay(n) for n in (1, 2, 3, 4)] == [60.0, 120.0, 240.0, 480.0]
+            assert cg._probe_delay(5) == every and cg._probe_delay(10_000) == every
+        finally:
+            for key in ("CALDAV_SERVER_URL", "CALDAV_USERNAME", "CALDAV_PASSWORD"):
+                os.environ.pop(key, None)
+    print("ok: health reports the login check, never a QR")
+
+
 def main():
     test_category_resolves_from_sending_account()
     test_policy_default_verify_without_wildcard()
@@ -292,6 +335,7 @@ def main():
     test_approval_slug_derived_from_host_header()
     test_event_datetime_validation()
     test_health_reports_unconfigured_by_default()
+    test_health_reports_the_login_check_and_never_a_qr()
     print("\nAll CalDAV send-policy checks passed.")
 
 

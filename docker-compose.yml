@@ -1431,6 +1431,9 @@ services:
       - .env
     environment:
       - CALDAV_SERVER_URL
+      # Read only, instead of a CalDAV server: an iCal address (Google
+      # Calendar's secret address). New events come back as .ics files.
+      - CALDAV_ICS_URL
       - CALDAV_USERNAME
       - CALDAV_PASSWORD
       # Optional: which calendar to write to (id/URL/display name). Unset =
@@ -1453,6 +1456,8 @@ services:
       # warns and uses its default.
       - CALDAV_READ_DEFAULT_DAYS
       - CALDAV_READ_MAX_EVENTS
+      # How often the login is checked for /health (seconds; 0 = off).
+      - CALDAV_PROBE_SECONDS
       # Public base URL for approval links returned by the verify/trust flow.
       - SEND_APPROVAL_BASE_URL
       # Outbound HTTP API (internal to the agents network; not published).
