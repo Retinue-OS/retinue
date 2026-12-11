@@ -535,6 +535,7 @@ import urllib.error
 import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -3895,6 +3896,13 @@ def _new_conv(initiator: str, owner: str, title: str | None,
     return conv
 
 
+# langdetect's first detect() builds its profile factory lazily and publishes
+# the half-filled factory before the profiles are loaded (init_factory, 1.0.9),
+# so a second thread detecting meanwhile classifies against a partial profile
+# set — and the result is remembered (_chat_text_lang). Detection is serialised.
+_lang_detect_lock = threading.Lock()
+
+
 def _detect_lang(text: str) -> str | None:
     """Best-effort BCP-47 language tag for a reply, so the dashboard's speech
     synthesis reads it with a matching voice instead of the browser default.
@@ -3912,10 +3920,23 @@ def _detect_lang(text: str) -> str | None:
         from langdetect import detect  # type: ignore
         from langdetect import DetectorFactory
         DetectorFactory.seed = 0  # deterministic output
-        code = detect(s)
+        with _lang_detect_lock:
+            code = detect(s)
     except Exception:
         return None
     return code or None
+
+
+@lru_cache(maxsize=4096)
+def _chat_text_lang(text: str) -> str | None:
+    """_detect_lang for a chat message's text, remembered by the text.
+
+    A thread message is tagged once, when it is stored; a chat message is
+    shaped anew on every GET /chats/<id>/messages — up to CHAT_PAGE_MESSAGES
+    of them per poll — so the detection is cached rather than repeated. The
+    answer depends on the text alone (the detector is seeded), so a cached
+    one is never stale."""
+    return _detect_lang(text)
 
 
 def _conv_add_message(cid: str, role: str, text: str, *,
@@ -9794,6 +9815,12 @@ def _shape_chat_message(chat_id: str, channel: str, *, direction: str,
         "text": text or "",
         "ts": ts,
     }
+    # The language the dashboard reads the message aloud in, as a thread
+    # message carries it (_conv_add_message): without it the phone falls
+    # back to its default voice, whatever language the message is in.
+    lang = _chat_text_lang(text) if text else None
+    if lang:
+        msg["lang"] = lang
     if direction == "out":
         msg["author"] = author if author in chat_state_mod.AUTHORS else "agent"
         if agent:

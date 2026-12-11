@@ -872,6 +872,91 @@ def test_chat_messages_contract(base, wg):
     print("PASS test_chat_messages_contract")
 
 
+def test_chat_messages_carry_lang(base, wg):
+    """Every chat message with words says its language, as a thread message
+    does — the dashboard reads it aloud with a matching voice instead of the
+    phone's default one. Too little text says nothing rather than guess."""
+    de = ("Lieber Reto, die Rechnung vom Oktober ist bezahlt und sollte "
+          "spätestens morgen ankommen. Es tut mir leid, dass es so lange dauerte.")
+    en = ("Dear Reto, the October invoice has been paid and should arrive "
+          "tomorrow at the latest. I am sorry it took so long.")
+    # A deterministic stand-in for langdetect (not installed in CI, and a real
+    # one would make the result depend on its profiles): German iff the text
+    # says "Rechnung vom". Installed for this test only; the cache is dropped
+    # so neither a stubbed nor a real answer leaks across tests.
+    stub = types.ModuleType("langdetect")
+    stub.detect = lambda t: "de" if "Rechnung vom" in t else "en"
+    stub.DetectorFactory = type("DetectorFactory", (), {"seed": None})
+    saved = sys.modules.get("langdetect")
+    sys.modules["langdetect"] = stub
+    wg._chat_text_lang.cache_clear()
+    STATE["msg_rows"] = [
+        _lit_row(m="urn:retinue:inbound:signal:013", type=T_IN, text="ok",
+                 sender=MARA, mid="913", ts=TS3),
+        _lit_row(m="urn:retinue:outbound:signal:012", type=T_OUT, text=en,
+                 author="user", mid="912", ts=TS2),
+        _lit_row(m="urn:retinue:inbound:signal:011", type=T_IN, text=de,
+                 sender=MARA, mid="911", ts=TS1),
+    ]
+    try:
+        status, body = _http(base, "GET", "/chats/" + _quote(CHAT1) + "/messages")
+    finally:
+        STATE["msg_rows"] = None
+        wg._chat_text_lang.cache_clear()
+        if saved is None:
+            sys.modules.pop("langdetect", None)
+        else:
+            sys.modules["langdetect"] = saved
+    assert status == 200, body
+    by_id = {m["id"]: m for m in body["messages"]}
+    assert by_id["911"].get("lang") == "de", by_id["911"]
+    assert by_id["912"].get("lang") == "en", by_id["912"]
+    assert "lang" not in by_id["913"], "too short to tell: no guess"
+    print("PASS test_chat_messages_carry_lang")
+
+
+def test_lang_detection_is_serialised(base, wg):
+    """langdetect's first detect() publishes a half-loaded profile factory, so
+    a second thread detecting meanwhile gets a wrong answer — which the chat
+    cache would keep. _detect_lang therefore never lets two detections overlap."""
+    state = {"inside": 0, "overlap": False}
+    guard = threading.Lock()
+
+    def slow_detect(text):
+        with guard:
+            state["inside"] += 1
+            if state["inside"] > 1:
+                state["overlap"] = True
+        time.sleep(0.05)
+        with guard:
+            state["inside"] -= 1
+        return "en"
+
+    stub = types.ModuleType("langdetect")
+    stub.detect = slow_detect
+    stub.DetectorFactory = type("DetectorFactory", (), {"seed": None})
+    saved = sys.modules.get("langdetect")
+    sys.modules["langdetect"] = stub
+    try:
+        results = []
+        threads = [threading.Thread(
+            target=lambda i=i: results.append(
+                wg._detect_lang("A sentence long enough to classify %d." % i)))
+            for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    finally:
+        if saved is None:
+            sys.modules.pop("langdetect", None)
+        else:
+            sys.modules["langdetect"] = saved
+    assert results == ["en"] * 4, results
+    assert not state["overlap"], "two detections ran at once"
+    print("PASS test_lang_detection_is_serialised")
+
+
 def test_messages_before_paging(base, wg):
     path = "/chats/" + _quote(CHAT1) + "/messages?before=" + urllib.parse.quote(TS1)
     status, body = _http(base, "GET", path)
@@ -2925,6 +3010,8 @@ def main():
         test_chat_list_filter_facts(base, wg)
         test_contact_chats(base, wg)
         test_chat_messages_contract(base, wg)
+        test_chat_messages_carry_lang(base, wg)
+        test_lang_detection_is_serialised(base, wg)
         test_messages_before_paging(base, wg)
         test_read_watermark(base, wg)
         test_draft_guard(base, wg)
