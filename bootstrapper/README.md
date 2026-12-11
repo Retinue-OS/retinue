@@ -61,8 +61,10 @@ with `--listen 127.0.0.1:8787` instead of `--socket …` and forward
 local users of the server.
 
 On a machine you sit at (a home server with a desktop), run
-`sudo retinue-bootstrapper` there: it listens on `127.0.0.1:8787` and opens
-the browser.
+`sudo retinue-bootstrapper` there: it listens on `127.0.0.1:8787` and prints
+the link to open in the browser on that machine. It does not open the browser
+itself: the link holds the token, and what is passed to another program can
+be read by every user of the machine.
 
 ## What it does
 

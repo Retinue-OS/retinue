@@ -214,13 +214,10 @@ fn main() {
     println!();
     println!("Keep this terminal open: closing it (or Ctrl-C) stops the bootstrapper.");
     println!("Steps it starts (installing, building, updating) carry on without it.");
-    if opts.socket.is_none() && (std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()) {
-        let _ = std::process::Command::new("xdg-open")
-            .arg(&link)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
+    // The link is only printed, never handed to a program that would open
+    // it: a command's arguments can be read by every user of the machine
+    // (/proc/<pid>/cmdline), and whoever has the token can do through this
+    // page whatever the bootstrapper can.
 
     let mut exec_into: Option<PathBuf> = None;
     for mut req in server.incoming_requests() {
