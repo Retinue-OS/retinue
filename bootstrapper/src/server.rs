@@ -34,6 +34,14 @@ pub enum After {
     Continue,
     /// Replace this process with the (new) binary at the path.
     Exec(PathBuf),
+    /// The request was turned away before its body was read: answer it off
+    /// the main loop. tiny_http reads what is left of a body when the request
+    /// is dropped, and a client that never sends it would hold that loop,
+    /// and with it the page, for as long as it likes.
+    Unread,
+    /// The request declares a body larger than its call takes: do not answer
+    /// it and never drop it (see `too_large`).
+    Abandon,
 }
 
 type Resp = Response<Cursor<Vec<u8>>>;
@@ -96,28 +104,48 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     })
 }
 
+/// Whether a request to `path` declares a body larger than that call takes.
+///
+/// This is checked before anything else, the token included, because of what
+/// tiny_http 0.12 does with a body nobody read: when the request is dropped
+/// it reads the rest into one buffer as large as the declared Content-Length.
+/// A length that cannot be allocated aborts the process, so one request
+/// without a token could end the bootstrapper. Such a request is neither
+/// answered nor dropped (`After::Abandon`); the page checks an upload's size
+/// before it sends one.
+fn too_large(path: &str, declared: Option<usize>) -> bool {
+    let limit = if path == "/api/chambers/upload" { MAX_UPLOAD } else { MAX_BODY };
+    declared.is_some_and(|n| n as u64 > limit)
+}
+
 pub fn handle(ctx: &Ctx, req: &mut Request) -> (Resp, After) {
-    if !header_value(req, "Host").is_some_and(loopback_host) {
-        return (json_resp(421, &json!({"error": "open the page through localhost"})), After::Continue);
-    }
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
+    if too_large(path, req.body_length()) {
+        return (json_resp(413, &json!({"error": "the request is too large"})), After::Abandon);
+    }
+    // Answers given before the body is read (see `After::Unread`).
+    let has_body = req.body_length().is_some_and(|n| n > 0);
+    let early = |resp: Resp| (resp, if has_body { After::Unread } else { After::Continue });
+    if !header_value(req, "Host").is_some_and(loopback_host) {
+        return early(json_resp(421, &json!({"error": "open the page through localhost"})));
+    }
     let method = req.method().clone();
 
     if method == Method::Get {
         match path {
-            "/" | "/index.html" => return (respond(200, "text/html; charset=utf-8", INDEX.into()), After::Continue),
-            "/app.js" => return (respond(200, "text/javascript; charset=utf-8", APP_JS.into()), After::Continue),
-            "/style.css" => return (respond(200, "text/css; charset=utf-8", STYLE.into()), After::Continue),
-            "/vendor/forge.min.js" => return (respond(200, "text/javascript; charset=utf-8", FORGE_JS.into()), After::Continue),
+            "/" | "/index.html" => return early(respond(200, "text/html; charset=utf-8", INDEX.into())),
+            "/app.js" => return early(respond(200, "text/javascript; charset=utf-8", APP_JS.into())),
+            "/style.css" => return early(respond(200, "text/css; charset=utf-8", STYLE.into())),
+            "/vendor/forge.min.js" => return early(respond(200, "text/javascript; charset=utf-8", FORGE_JS.into())),
             _ => {}
         }
     }
     let Some(api) = path.strip_prefix("/api/") else {
-        return (json_resp(404, &json!({"error": "not found"})), After::Continue);
+        return early(json_resp(404, &json!({"error": "not found"})));
     };
     if !header_value(req, "X-Bootstrapper-Token").is_some_and(|t| util::same(t, &ctx.token)) {
-        return (json_resp(401, &json!({"error": "missing or wrong token: open the link the bootstrapper printed"})), After::Continue);
+        return early(json_resp(401, &json!({"error": "missing or wrong token: open the link the bootstrapper printed"})));
     }
 
     if method == Method::Post && api == "chambers/upload" {
@@ -1345,6 +1373,17 @@ mod tests {
             assert!(!ok && text.contains(why), "{why}: {text}");
             assert!(!d.exists(), "{why}: the directory stayed");
         }
+    }
+
+    #[test]
+    fn body_limits() {
+        assert!(!super::too_large("/api/settings", None));
+        assert!(!super::too_large("/api/settings", Some(super::MAX_BODY as usize)));
+        assert!(super::too_large("/api/settings", Some(super::MAX_BODY as usize + 1)));
+        // Without a token too, and on any path: the check comes first.
+        assert!(super::too_large("/", Some(usize::MAX)));
+        assert!(!super::too_large("/api/chambers/upload", Some(super::MAX_UPLOAD as usize)));
+        assert!(super::too_large("/api/chambers/upload", Some(super::MAX_UPLOAD as usize + 1)));
     }
 
     #[test]

@@ -225,10 +225,25 @@ fn main() {
     let mut exec_into: Option<PathBuf> = None;
     for mut req in server.incoming_requests() {
         let (resp, after) = server::handle(&ctx, &mut req);
-        let _ = req.respond(resp);
-        if let server::After::Exec(exe) = after {
-            exec_into = Some(exe);
-            break;
+        match after {
+            server::After::Continue => {
+                let _ = req.respond(resp);
+            }
+            server::After::Exec(exe) => {
+                let _ = req.respond(resp);
+                exec_into = Some(exe);
+                break;
+            }
+            // Its body was not read: answering (and dropping) it waits for
+            // that body, which must not hold up everyone else's requests.
+            server::After::Unread => {
+                std::thread::spawn(move || {
+                    let _ = req.respond(resp);
+                });
+            }
+            // Dropping it would allocate what it declares (server::too_large):
+            // it is left unanswered, and its connection open, for good.
+            server::After::Abandon => std::mem::forget(req),
         }
     }
     drop(server);

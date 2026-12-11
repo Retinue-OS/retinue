@@ -1070,6 +1070,8 @@ const VIEWS = {
       if (kind.value === "zip") {
         const f = zipFile.files[0];
         if (!f) { toast("Pick the .zip first.", true); return; }
+        // Checked here: the server leaves a larger request unanswered.
+        if (f.size > 256 * 1024 * 1024) { toast("The .zip is larger than 256 MiB.", true); return; }
         const label = btn.textContent;
         btn.disabled = true;
         try {
