@@ -993,6 +993,7 @@ def test_reply_is_queued_and_not_approved(base, wg):
         doc_before.get("attention") or {}).get("state", "open")
     _settle(wg)
     assert len(_posts(GW, "/chats/read")) == 1
+    assert _posts(GW, "/chats/archive") == [], "a queued reply archives nothing"
     # It shows in the chat, and is no message.
     body = _messages(base, CHAT_A)
     assert body["pending"] == [p] and body["chat"]["pending"] == 1

@@ -233,6 +233,35 @@ def test_remote_signin_has_own_copy_and_is_never_critical():
     assert "remote" in n2.appended[-1][1] and "healthy again" in n2.appended[-1][1]
 
 
+def test_deleted_notice_stays_dismissed_for_each_signin():
+    """Each sign-in's engine keeps its own deleted notice: the remote one
+    stops reminding into its gone thread, the main one's reminders go on,
+    and a change of severity opens the remote sign-in a thread in its own
+    words."""
+    n = FakeNotifier()
+    state = {}
+    engines = cam.build_engines(n, state, ["main", "remote"], fail_threshold=2,
+                                remind_broken=6 * 3600, remind_warn=6 * 3600)
+    main, remote = engines["main"], engines["remote"]
+    for engine in (main, remote):
+        engine.step(EXPIRING, now=0)
+        engine.step(EXPIRING, now=300)
+    assert [t for t, _m in n.opened] == ["Claude sign-in expires soon",
+                                         "Remote sessions: Claude sign-in expires soon"]
+    n.deleted.add("thread-2")
+    for k in (1, 2, 3):
+        main.step(EXPIRING, now=300 + k * 7 * 3600)
+        remote.step(EXPIRING, now=300 + k * 7 * 3600)
+    assert n.attempts.count("thread-2") == 1, n.attempts
+    assert n.attempts.count("thread-1") == 3, n.attempts
+    assert state["signins"]["remote"]["deleted"] is True
+    assert not state["signins"]["main"].get("deleted")
+    remote.step(BROKEN, now=300 + 25 * 3600)
+    assert n.opened[-1][0] == "Remote sessions: Claude sign-in broken"
+    assert n.attentions[-1][1] == cam.REMOTE_BROKEN_ATTENTION
+    assert not state["signins"]["remote"].get("deleted")
+
+
 def test_remote_attention_stays_below_the_ring_guard():
     # Only the frontier tier may make anything ring (importance 3.5+ or
     # critical); the remote sign-in's notices never claim that.
