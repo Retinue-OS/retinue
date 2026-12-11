@@ -34,6 +34,11 @@ name: retinue
 
 services:
   retinue:
+    # A fixed hostname instead of Docker's container id: the Claude app lists
+    # the remote gateway's server under it ("remote computer"), and a rebuild
+    # would otherwise rename it. Deployments with several instances put the
+    # instance in it (RETINUE_HOSTNAME=retinue-admin; letters, digits, hyphens).
+    hostname: ${RETINUE_HOSTNAME:-retinue}
     build:
       context: .
       args:
@@ -125,6 +130,20 @@ services:
       - CLAUDE_OAUTH_CLIENT_ID
       - CLAUDE_OAUTH_SCOPES
       - CLAUDE_OAUTH_USER_AGENT
+      - CLAUDE_OAUTH_PROFILE_URL
+      # Claude Code remote gateway (scripts/claude-remote-gateway.py,
+      # docs/claude-auth.md "The second sign-in"): Remote Control sessions for
+      # the Claude app, run inside this container on a second sign-in of their
+      # own. Off unless CLAUDE_REMOTE_GATEWAY_ENABLED is true; the rest is
+      # optional. The control API listens on loopback only; its token is
+      # minted at start when unset and never reaches a session.
+      - CLAUDE_REMOTE_GATEWAY_ENABLED
+      - CLAUDE_REMOTE_GATEWAY_NAME
+      - CLAUDE_REMOTE_GATEWAY_CAPACITY
+      - CLAUDE_REMOTE_GATEWAY_PERMISSION_MODE
+      - CLAUDE_REMOTE_GATEWAY_PORT
+      - CLAUDE_REMOTE_GATEWAY_TOKEN
+      - CLAUDE_REMOTE_CONFIG_DIR
       - GITHUB_TOKEN
       # SPARQL endpoint advertisement: every SPARQL_ENDPOINT_<NAME> variable
       # advertises one read-only endpoint to agents; an optional companion
@@ -350,6 +369,13 @@ services:
       # Overrides the router tier for unpinned dashboard threads only, so the
       # door in front of the user can be strong while dispatch stays cheap.
       - RETINUE_DASHBOARD_MODEL
+      # How a dashboard thread's turn the user started is run: "print"
+      # (claude -p, the default) or "acp" — the same session driven over the
+      # Agent Client Protocol, so a tool call that needs permission becomes a
+      # question in the thread (docs/dashboard.md, "Turns over ACP").
+      - RETINUE_THREAD_BACKEND
+      - RETINUE_ACP_AGENT_COMMAND
+      - RETINUE_ACP_PERMISSION_WAIT_SECONDS
       # Per-subagent model overrides (scripts/agent_models.py): the deployment
       # default; the dashboard's Settings › Agent models card writes the file
       # (RETINUE_AGENT_MODELS_FILE, default on the persistent /root volume).

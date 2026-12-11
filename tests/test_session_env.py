@@ -41,6 +41,10 @@ SECRETS = {
     "DATABASE_URL": "postgresql://litellm:db-pw@litellm-db:5432/litellm",
     "OPENROUTER_API_KEY": "sk-or-v1-x",
     "RETINUE_LITELLM_KEY": "sk-picker",
+    # The remote gateway's control token: /restart ends every remote session.
+    # It matches both CLAUDE_ and _GATEWAY_TOKEN, so only the exclusion holds
+    # it back.
+    "CLAUDE_REMOTE_GATEWAY_TOKEN": "rc-control",
     "TRAEFIK_BASIC_AUTH_USERS": "user:$apr1$hash",
     "GITHUB_TOKEN": "ghp_x",
     "TELEGRAM_API_HASH": "tg-hash",
@@ -223,6 +227,20 @@ def test_excluded_names_are_prefix_matches():
         assert name.startswith(se.SESSION_ENV_PREFIXES), name
         assert name not in se.SESSION_ENV_NAMES, name
     print("ok: every exclusion shadows a prefix match, none is dead")
+
+
+def test_remote_gateway_token_is_dropped():
+    """The remote gateway's control token is the one *_GATEWAY_TOKEN a session
+    never gets: it guards /restart (every open remote session ends) and
+    authorises nothing a session needs. Its harmless siblings still pass."""
+    src = _source(CLAUDE_REMOTE_GATEWAY_ENABLED="true",
+                  CLAUDE_REMOTE_CONFIG_DIR="/root/.retinue/claude-remote/config")
+    env = se.build(src)
+    assert "CLAUDE_REMOTE_GATEWAY_TOKEN" in src
+    assert "CLAUDE_REMOTE_GATEWAY_TOKEN" not in env
+    assert not se.allowed("CLAUDE_REMOTE_GATEWAY_TOKEN", src)
+    assert env["CLAUDE_REMOTE_GATEWAY_ENABLED"] == "true"
+    print("ok: the remote gateway's control token never reaches a session")
 
 
 def test_gateway_client_suffixes_cover_deployment_added_gateways():
@@ -438,6 +456,7 @@ def main():
     test_daemon_only_configuration_is_dropped()
     test_prefixes_admit_the_framework_namespaces()
     test_excluded_names_are_prefix_matches()
+    test_remote_gateway_token_is_dropped()
     test_gateway_client_suffixes_cover_deployment_added_gateways()
     test_per_spawn_stamps_are_never_inherited()
     test_the_arrival_turn_token_is_set_per_spawn_only()

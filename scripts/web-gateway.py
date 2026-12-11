@@ -49,6 +49,8 @@ Projects (dashboard project pages):
                                          content on a concurrent change.
   POST /conversations/<id>/messages   -> user reply (body {message}); async reply.
   POST /conversations/<id>/read       -> clear the thread's unread flag.
+  POST /conversations/<id>/permission -> answer the question a running turn
+                                         asked (body {id, decision}); edge only.
   POST /conversations/<id>/archive    -> the thread bar's Archive (`muted`
                                          untouched: news brings it back).
   POST /conversations/<id>/unarchive  -> back in the list, `muted` cleared.
@@ -543,6 +545,7 @@ import attention_store
 import build_stamp
 import calendar_trigger
 import chamber_apps
+import acp_turn
 import claude_auth
 import agent_models
 import content_policy
@@ -588,6 +591,9 @@ CLAUDE_SPAWN_ENOENT_DEADLINE_SECONDS = float(
     os.environ.get("CLAUDE_SPAWN_ENOENT_DEADLINE_SECONDS", "60"))
 CLAUDE_SPAWN_BACKOFF_SECONDS = 0.5
 CLAUDE_BIN = "/usr/bin/claude"
+# Where a session works: the image's framework root. A name so the ACP
+# backend's tests can point it at a directory that exists outside the image.
+SESSION_CWD = "/workspace"
 
 
 def _log_claude_auth(msg: str) -> None:
@@ -629,6 +635,29 @@ def _run_claude(cmd, **kwargs):
 STATE_FILE = os.environ.get("WEB_GATEWAY_STATE", "/tmp/web-session-state.json")
 PORT = int(os.environ.get("WEB_GATEWAY_PORT", "8080"))
 CLAUDE_PERMISSION_MODE = os.environ.get("CLAUDE_PERMISSION_MODE", "acceptEdits")
+# How a dashboard thread's turn the user started reaches its agent
+# (docs/dashboard.md, "Turns over ACP"). "print" (the default) is `claude -p`:
+# a tool call outside the allowlist is denied, nobody can be asked. "acp"
+# drives the same Claude Code session over the Agent Client Protocol
+# (scripts/acp_turn.py), so such a call becomes a question in the thread and
+# the reply shows while it is written. One switch for the deployment, not a
+# per-thread choice: the session is the same either way (each backend resumes
+# what the other wrote), so turning it off loses nothing. Turns nobody attends
+# — a chat arrival, a message posted from inside the container, POST /message —
+# stay on `claude -p` whatever this says: there is no one to answer.
+THREAD_BACKEND = os.environ.get("RETINUE_THREAD_BACKEND", "print").strip().lower() or "print"
+# The command that starts the ACP agent (the image ships Claude Code's
+# adapter). Another ACP agent can be named here; split like a shell would.
+ACP_AGENT_COMMAND = shlex.split(
+    os.environ.get("RETINUE_ACP_AGENT_COMMAND", "").strip() or "claude-agent-acp")
+# How long a permission question waits for the user before it counts as "no".
+# The turn holds its session (not a worker slot) meanwhile, so this is also
+# how long a later message in the same thread can wait behind an unanswered
+# question — which is why a message the user writes instead answers it (no).
+ACP_PERMISSION_WAIT_SECONDS = float(os.environ.get("RETINUE_ACP_PERMISSION_WAIT_SECONDS", "600"))
+# `claude -p` modes map onto ACP's: "dontAsk" (deny what is not allowed) has
+# no meaning where asking is possible and becomes "default".
+ACP_PERMISSION_MODE = {"dontAsk": "default"}.get(CLAUDE_PERMISSION_MODE, CLAUDE_PERMISSION_MODE)
 CLAUDE_MODEL = os.environ.get("RETINUE_CLAUDE_MODEL", "").strip()
 # Model tiers (docs/model-routing.md): a turn with no pinned model starts on
 # the router tier — Ara junior answers the door — and a turn junior escalates
@@ -1685,6 +1714,7 @@ _CONV_UNARCHIVE_RE = re.compile(r"^/conversations/([0-9a-f]{32})/unarchive/?$")
 _CONV_FLAGS_RE = re.compile(r"^/conversations/([0-9a-f]{32})/flags/?$")
 _CONV_DELETE_RE = re.compile(r"^/conversations/([0-9a-f]{32})/delete/?$")
 _CONV_MODEL_RE = re.compile(r"^/conversations/([0-9a-f]{32})/model/?$")
+_CONV_PERMISSION_RE = re.compile(r"^/conversations/([0-9a-f]{32})/permission/?$")
 _CONV_SHELL_OUTCOME_RE = re.compile(
     r"^/conversations/([0-9a-f]{32})/shell-actions/([0-9a-f]{32})/outcome/?$")
 _INTERNAL_CONV_REDACT_RE = re.compile(r"^/internal/conversations/([0-9a-f]{32})/redact/?$")
@@ -6982,8 +7012,12 @@ _CLAUDE_LOGIN_LOCK = threading.Lock()
 _CLAUDE_LOGIN_TTL = 30 * 60
 
 
-def _claude_login_start() -> dict:
+def _claude_login_start(signin: str = claude_auth.MAIN_SIGNIN) -> dict:
+    """Open a sign-in attempt for a named sign-in. The name is kept with the
+    attempt, server-side, so the finish step installs the tokens into that
+    sign-in's credential file whatever the browser sends back."""
     attempt = claude_auth.new_login_attempt()
+    attempt["signin"] = signin
     with _CLAUDE_LOGIN_LOCK:
         cutoff = time.time() - _CLAUDE_LOGIN_TTL
         for key in [k for k, v in _CLAUDE_LOGIN_ATTEMPTS.items() if v["created"] < cutoff]:
@@ -7019,7 +7053,95 @@ def _claude_auth_status_payload() -> dict:
     status["mode"] = "oauth" if claude_auth.oauth_in_use() else "gateway"
     status["remote_control_running"] = _pid1_is_claude()
     status["remote_control_available"] = claude_auth.remote_control_available()
+    remote = _claude_remote_status_payload()
+    if remote is not None:
+        status["remote"] = remote
     return status
+
+
+# ── The Claude Code remote gateway's own sign-in (second card) ────────────────
+# An optional sibling service runs Claude Code Remote Control on a sign-in of
+# its own (claude_auth.REMOTE_SIGNIN, in its own CLAUDE_CONFIG_DIR), so its
+# token rotation can never sign the shared main sign-in out. The page shows it
+# as a second card, with its own login. Two differences from the main one: a
+# deployment behind a Claude-compatible gateway still has it (it talks to
+# api.anthropic.com directly), and completing it never restarts this
+# container — it asks the remote gateway to restart instead, over the
+# gateway's token-gated control API (scripts/claude-remote-gateway.py, a
+# daemon of this container listening on loopback).
+
+# Short: the page waits on it while rendering, and a stopped gateway is a
+# state to show, not a reason to hang the page.
+CLAUDE_REMOTE_GATEWAY_TIMEOUT = 3.0
+CLAUDE_REMOTE_GATEWAY_RESTART_PATH = "/restart"
+
+
+def _claude_remote_gateway_target() -> dict | None:
+    """The remote gateway's control API address and token
+    (claude_auth.remote_gateway_url(): loopback on CLAUDE_REMOTE_GATEWAY_PORT;
+    CLAUDE_REMOTE_GATEWAY_TOKEN, which the entrypoint mints for both)."""
+    base = claude_auth.remote_gateway_url()
+    if not base:
+        return None
+    return {"base_url": base,
+            "token": os.environ.get("CLAUDE_REMOTE_GATEWAY_TOKEN", "").strip()}
+
+
+def _claude_remote_gateway_call(path: str, method: str = "GET") -> dict:
+    """One request to the remote gateway; never raises. Returns
+    ``{"ok": bool, "status": int|None, "body": dict|None, "error": str|None}``."""
+    gw = _claude_remote_gateway_target()
+    if gw is None:
+        return {"ok": False, "status": None, "body": None,
+                "error": "no gateway address configured"}
+    headers = {"Accept": "application/json"}
+    if gw["token"]:
+        headers["Authorization"] = "Bearer " + gw["token"]
+    data = None
+    if method != "GET":
+        headers["Content-Type"] = "application/json"
+        data = b"{}"
+    req = urllib.request.Request(gw["base_url"] + path, data=data, headers=headers,
+                                 method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=CLAUDE_REMOTE_GATEWAY_TIMEOUT) as resp:
+            raw = resp.read()
+            status = resp.status
+    except urllib.error.HTTPError as exc:
+        return {"ok": False, "status": exc.code, "body": None, "error": f"HTTP {exc.code}"}
+    except Exception as exc:  # noqa: BLE001 - unreachable is a state, not a crash
+        return {"ok": False, "status": None, "body": None, "error": f"unreachable: {exc}"}
+    try:
+        body = json.loads(raw.decode("utf-8")) if raw.strip() else None
+    except (ValueError, UnicodeDecodeError):
+        body = None
+    return {"ok": 200 <= status < 300, "status": status,
+            "body": body if isinstance(body, dict) else None, "error": None}
+
+
+def _claude_remote_status_payload() -> dict | None:
+    """The remote sign-in's card data, or None when the gateway is not
+    configured: its credential state, and the gateway's /health (best effort)."""
+    if not claude_auth.remote_gateway_configured():
+        return None
+    status = claude_auth.credential_status(
+        cred_file=claude_auth.cred_file_for(claude_auth.REMOTE_SIGNIN))
+    status["signin"] = claude_auth.REMOTE_SIGNIN
+    status["mode"] = "oauth"
+    reply = _claude_remote_gateway_call("/health")
+    health = {"reachable": reply["status"] is not None, "ok": reply["ok"]}
+    if reply["body"] is not None:
+        health["body"] = reply["body"]
+    if reply["error"]:
+        health["error"] = reply["error"]
+    status["health"] = health
+    return status
+
+
+def _claude_remote_restart() -> dict:
+    """Ask the remote gateway to restart on its new sign-in."""
+    reply = _claude_remote_gateway_call(CLAUDE_REMOTE_GATEWAY_RESTART_PATH, method="POST")
+    return {"ok": reply["ok"], **({"error": reply["error"]} if reply["error"] else {})}
 
 
 def _schedule_container_restart(delay: float = 1.5) -> None:
@@ -7051,6 +7173,99 @@ _CLAUDE_AUTH_BADGES = {
     "stale": ("needs attention", "gw-warn"),
     "needs_login": ("signed out", "gw-down"),
 }
+
+
+def _claude_auth_flow_html(suffix: str, signin: str, restart_label: str | None,
+                           restart_note: str = "") -> str:
+    """The two-step sign-in flow of one card. ``suffix`` keeps the element ids
+    of each card apart ("" for the main card, whose ids predate the second);
+    ``signin`` is a name from claude_auth.SIGNIN_NAMES, which the script sends
+    back to /claude-auth/login/start — never a path. ``restart_label`` offers
+    the restart as a (ticked) choice; None means the restart is not optional,
+    and ``restart_note`` says so instead."""
+    sfx = html.escape(suffix, quote=True)
+    if restart_label is None:
+        restart = f'<span class="meta">{html.escape(restart_note)}</span>'
+    else:
+        restart = (f'<label><input type="checkbox" id="restart{sfx}" checked> '
+                   f"{html.escape(restart_label)}</label>")
+    return (
+        f'<div class="actions"><button class="btn btn-allow js-signin-start" id="start{sfx}" '
+        f'data-signin="{html.escape(signin, quote=True)}" data-suffix="{sfx}">'
+        "Sign in again</button></div>"
+        f'<div id="flow{sfx}" style="display:none">'
+        "<ol class=\"steps\">"
+        f'<li><a id="authlink{sfx}" target="_blank" rel="noopener">Open the Claude sign-in page</a> '
+        "(any device, any browser) and approve access. A code is displayed at the end.</li>"
+        '<li>Paste that code here:<br>'
+        f'<input id="code{sfx}" autocomplete="off" spellcheck="false" '
+        'data-dictate-exempt="a one-time OAuth code, pasted, never spoken" '
+        'placeholder="paste the code…"></li>'
+        f"<li>{restart}<br>"
+        f'<button class="btn btn-allow js-signin-finish" id="finish{sfx}" data-suffix="{sfx}">'
+        "Complete sign-in</button></li>"
+        "</ol></div>"
+        f'<p id="result{sfx}" class="meta" role="status"></p>'
+    )
+
+
+def _render_claude_remote_card(remote: dict, ts) -> str:
+    """The second card: the Claude Code remote gateway's own sign-in and the
+    gateway's health. Shown only when the gateway is configured."""
+    state = remote.get("state", "needs_login")
+    badge_text, badge_cls = _CLAUDE_AUTH_BADGES.get(state, ("unknown", "gw-off"))
+    rows = [f'<h2>Claude Code remote gateway <span class="gw-badge {badge_cls}">'
+            f"{html.escape(badge_text)}</span></h2>",
+            '<p class="meta">A sign-in of its own for the remote sessions you open in the '
+            "Claude app. It is separate from the account above, so neither can sign the "
+            "other out; signing in here never restarts the agents.</p>",
+            f'<p>{html.escape(str(remote.get("reason") or ""))}</p>']
+    detail = []
+    if remote.get("subscription"):
+        detail.append(("Subscription", str(remote["subscription"])))
+    detail.append(("Sign-in valid until", ts(remote.get("refresh_expires_at"))))
+    detail.append(("Access token expires", ts(remote.get("access_expires_at"))))
+    health = remote.get("health") if isinstance(remote.get("health"), dict) else {}
+    body = health.get("body") if isinstance(health.get("body"), dict) else {}
+    blocked = body.get("blocked")
+    blocked = blocked.strip() if isinstance(blocked, str) else ""
+    if health.get("ok") and blocked:
+        # The gateway answers, but its server waits for a (renewed) sign-in.
+        gateway_state = f"idle — waiting: {blocked}"
+    elif health.get("ok") and body.get("running") is False:
+        gateway_state = "starting"
+        last_exit = body.get("last_exit")
+        if isinstance(last_exit, dict) and last_exit.get("code") is not None:
+            gateway_state = f"restarting (the server exited with code {last_exit['code']})"
+    elif health.get("ok"):
+        gateway_state = "running"
+        sessions = body.get("sessions")
+        count = len(sessions) if isinstance(sessions, list) else sessions
+        if isinstance(count, int) and not isinstance(count, bool):
+            capacity = body.get("capacity")
+            gateway_state += (f", {count} of {capacity} sessions"
+                              if isinstance(capacity, int) and not isinstance(capacity, bool)
+                              else f", {count} sessions")
+    elif health.get("reachable"):
+        gateway_state = "answering, but unhealthy"
+        if health.get("error"):
+            gateway_state += f" ({health['error']})"
+    else:
+        gateway_state = "not reachable"
+        if health.get("error"):
+            gateway_state += f" ({health['error']})"
+    detail.append(("Gateway", gateway_state))
+    rows.append("<dl>" + "".join(
+        f"<dt>{html.escape(k)}</dt><dd>{html.escape(v)}</dd>" for k, v in detail
+    ) + "</dl>")
+    # No checkbox here: a server left running on the old token family would
+    # refresh with it and write that family back over the new sign-in, so
+    # the remote gateway always restarts on a new sign-in.
+    rows.append(_claude_auth_flow_html(
+        "-remote", claude_auth.REMOTE_SIGNIN, None,
+        "The remote gateway restarts on the new sign-in; open remote sessions end and "
+        "are started again from the Claude app."))
+    return '<section class="gw-card">' + "\n".join(rows) + "</section>"
 
 
 def _render_claude_auth_html(status: dict) -> str:
@@ -7096,23 +7311,13 @@ def _render_claude_auth_html(status: dict) -> str:
         rows.append("<dl>" + "".join(
             f"<dt>{html.escape(k)}</dt><dd>{html.escape(v)}</dd>" for k, v in detail
         ) + "</dl>")
-        rows.append(
-            '<div class="actions"><button class="btn btn-allow" id="start">Sign in again</button></div>'
-            '<div id="flow" style="display:none">'
-            "<ol class=\"steps\">"
-            '<li><a id="authlink" target="_blank" rel="noopener">Open the Claude sign-in page</a> '
-            "(any device, any browser) and approve access. A code is displayed at the end.</li>"
-            '<li>Paste that code here:<br>'
-            '<input id="code" autocomplete="off" spellcheck="false" '
-            'placeholder="paste the code…"></li>'
-            '<li><label><input type="checkbox" id="restart" checked> Restart the agent session '
-            "afterwards (recommended — running sessions keep using the old sign-in until "
-            "restarted)</label><br>"
-            '<button class="btn btn-allow" id="finish">Complete sign-in</button></li>'
-            "</ol></div>"
-            '<p id="result" class="meta" role="status"></p>'
-        )
+        rows.append(_claude_auth_flow_html(
+            "", claude_auth.MAIN_SIGNIN,
+            "Restart the agent session afterwards (recommended — running sessions keep "
+            "using the old sign-in until restarted)"))
     cards = ['<section class="gw-card">' + "\n".join(rows) + "</section>"]
+    if isinstance(status.get("remote"), dict):
+        cards.append(_render_claude_remote_card(status["remote"], ts))
     cards.append(
         "<section><h2>Why sign-ins end</h2>"
         '<p class="meta">The sign-in\'s refresh token has a fixed lifetime; when it runs out, a '
@@ -7121,7 +7326,10 @@ def _render_claude_auth_html(status: dict) -> str:
         "<code>claude</code> via <code>docker exec</code> while remote-control is active) rotates "
         "the tokens and can log the system out early. Without a browser, "
         "<code>python3 /workspace/scripts/claude_auth.py login</code> does what this page does, "
-        "from any shell in the container.</p></section>"
+        "from any shell in the container"
+        + (" (with <code>--signin remote</code> for the remote gateway's own)"
+           if isinstance(status.get("remote"), dict) else "")
+        + ".</p></section>"
     )
 
     # The sign-in flow's script (webapp/gateway/claude-auth.js): a file of the
@@ -7144,7 +7352,7 @@ def _render_claude_auth_html(status: dict) -> str:
           "font-size:.9rem}\n"
           "  dt{color:var(--muted)}\n  dd{margin:0}\n"
           "  ol.steps{padding-left:1.2rem}\n  ol.steps li{margin:.6rem 0;line-height:1.5}\n"
-          "  #code{width:100%;max-width:420px;padding:.55rem .7rem;margin-top:.35rem;"
+          "  #code,#code-remote{width:100%;max-width:420px;padding:.55rem .7rem;margin-top:.35rem;"
           "border-radius:8px;border:1px solid var(--line);background:var(--card-2);"
           "color:var(--fg);font-family:monospace}\n"
         "</style>\n"
@@ -7270,6 +7478,228 @@ def _turn_usage(data: dict, baseline: dict | None) -> dict:
     if isinstance(total, (int, float)) and isinstance(prev_total, (int, float)):
         total = max(0.0, total - prev_total)
     return {"total_cost_usd": total, "modelUsage": turn_models}
+
+
+# ── Turns over ACP: what a running turn shows, and its questions ─────────────
+# (docs/dashboard.md, "Turns over ACP".) Kept in memory, never in the thread
+# file: a turn does not survive this process, so neither does what it was
+# showing — and a command line or a path under review has no business in a
+# stored thread before the user has seen it.
+_conv_live_lock = threading.Lock()
+_conv_live: dict[str, dict] = {}
+_acp_missing_logged = False
+# What a question's answer may be. "allow_thread" allows the tool for the
+# rest of this thread (stored on the thread, `allowed_tools`) and is offered
+# only where the tool's name says enough — never for a shell command, whose
+# name says nothing about what the next one does.
+_PERMISSION_DECISIONS = ("allow", "allow_thread", "deny")
+_PERMISSION_NO_THREAD_RULE = ("Bash", "BashOutput", "KillShell")
+
+
+def _acp_backend_ready() -> bool:
+    """Whether a user's turn goes over ACP: the deployment asked for it and
+    the agent command exists. A missing command is said once, and the turn
+    runs on `claude -p` — the switch must never take the dashboard down."""
+    global _acp_missing_logged
+    if THREAD_BACKEND != "acp":
+        return False
+    if shutil.which(ACP_AGENT_COMMAND[0]):
+        return True
+    if not _acp_missing_logged:
+        _acp_missing_logged = True
+        print(f"[web-gateway] RETINUE_THREAD_BACKEND=acp but {ACP_AGENT_COMMAND[0]!r} "
+              "is not installed — thread turns stay on `claude -p`", flush=True)
+    return False
+
+
+def _conv_live_update(cid: str, **fields) -> None:
+    with _conv_live_lock:
+        _conv_live.setdefault(cid, {}).update(fields)
+
+
+def _conv_live_clear(cid: str) -> None:
+    with _conv_live_lock:
+        entry = _conv_live.pop(cid, None)
+    question = (entry or {}).get("permission")
+    if question:
+        question["event"].set()   # nobody is left to hear the answer
+
+
+def _conv_with_live(conv: dict) -> dict:
+    """The thread as GET /conversations/<id> serves it: with what its running
+    turn has written so far (`live_text`), what it is doing (as
+    `pending_status`) and the question it is waiting on (`permission`)."""
+    with _conv_live_lock:
+        entry = dict(_conv_live.get(conv.get("id") or "") or {})
+    if not entry or not conv.get("pending"):
+        return conv
+    out = dict(conv)
+    if entry.get("text"):
+        out["live_text"] = entry["text"]
+    question = entry.get("permission")
+    if question:
+        out["permission"] = {k: question[k] for k in
+                             ("id", "tool", "title", "detail", "reason", "thread_rule")}
+        out["pending_status"] = "Ara is waiting for your permission"
+    elif entry.get("status"):
+        out["pending_status"] = entry["status"]
+    return out
+
+
+def _conv_answer_permission(cid: str, question_id: str, decision: str) -> bool:
+    """Record the user's answer to the question a thread's turn is waiting
+    on; False when that question is no longer open."""
+    with _conv_live_lock:
+        question = (_conv_live.get(cid) or {}).get("permission")
+        if not question or question["id"] != question_id or question["decision"]:
+            return False
+        if decision == "allow_thread" and not question["thread_rule"]:
+            decision = "allow"
+        question["decision"] = decision
+    question["event"].set()
+    return True
+
+
+def _conv_drop_permission(cid: str) -> None:
+    """The user wrote into the thread instead of answering its open question:
+    the question is withdrawn and the turn asking it cancelled (not merely
+    told no, which would let it carry on and ask again), so the turn their
+    message started can run."""
+    with _conv_live_lock:
+        question = (_conv_live.get(cid) or {}).get("permission")
+        if not question or question["decision"]:
+            return
+        question["decision"] = "cancel"
+    question["event"].set()
+
+
+def _acp_ask_permission(cid: str, asked: dict, escalate_file: str | None = None) -> str:
+    """A tool call the session may not make by itself: ask the user in the
+    thread and wait for the answer (acp_turn.ALLOW, DENY, or CANCEL when the
+    user wrote instead of answering).
+
+    A junior turn (one offered `escalate_file`) is never asked about: a tool
+    call that needs the user's yes lies outside junior's whitelist by
+    definition, and a yes given to junior would be thrown away with her
+    reply. The gateway escalates for her instead — it touches the flag and
+    cancels the turn, so the turn re-runs on the frontier tier, which asks.
+
+    Runs in the turn's own thread, which holds the thread's session lock and
+    a worker slot. The slot is given back while the question is open — an
+    unanswered question must not keep other threads from running — and the
+    wait ends after ACP_PERMISSION_WAIT_SECONDS as a no. The answer comes in
+    through POST /conversations/<id>/permission, which only the reverse proxy
+    reaches: another process in this container (a turn working a stranger's
+    mail, say) cannot say yes for the user."""
+    tool = str(asked.get("tool") or "tool")
+    conv = _load_conv(cid)
+    if conv is None:
+        return acp_turn.DENY
+    if tool in (conv.get("allowed_tools") or []):
+        return acp_turn.ALLOW
+    if escalate_file:
+        try:
+            Path(escalate_file).touch()
+        except OSError as exc:
+            print(f"[web-gateway] conversation {cid}: could not escalate junior's "
+                  f"question about {tool}: {exc!r} — denied", flush=True)
+            return acp_turn.DENY
+        print(f"[web-gateway] conversation {cid}: junior needs permission for {tool} — "
+              "escalating instead of asking", flush=True)
+        return acp_turn.CANCEL
+    question = {
+        "id": uuid.uuid4().hex, "tool": tool,
+        "title": str(asked.get("title") or "")[:300],
+        "detail": str(asked.get("detail") or "")[:4000],
+        "reason": str(asked.get("reason") or "")[:500],
+        "thread_rule": tool not in _PERMISSION_NO_THREAD_RULE,
+        "event": threading.Event(), "decision": None,
+    }
+    _conv_live_update(cid, permission=question)
+    # The user may have put the phone down while Ara worked: a question
+    # nobody sees is a turn that waits ten minutes and then gives up.
+    # Only the tool's name leaves the device's lock screen out of the detail.
+    _push_conv_notification(conv, f"Ara asks for permission to use {tool}")
+    _worker_pool.release()
+    try:
+        question["event"].wait(ACP_PERMISSION_WAIT_SECONDS)
+    finally:
+        _worker_pool.acquire()
+        with _conv_live_lock:
+            entry = _conv_live.get(cid)
+            if entry and entry.get("permission") is question:
+                entry.pop("permission", None)
+    decision = question["decision"]
+    if decision is None:
+        print(f"[web-gateway] conversation {cid}: permission for {tool} not answered "
+              f"within {ACP_PERMISSION_WAIT_SECONDS:g}s — denied", flush=True)
+        return acp_turn.DENY
+    if decision == "allow_thread":
+        with _conversations_lock:
+            current = _load_conv(cid)
+            if current is not None:
+                current["allowed_tools"] = sorted(set(current.get("allowed_tools") or []) | {tool})
+                _save_conv(current)
+    if decision == "cancel":
+        return acp_turn.CANCEL
+    return acp_turn.DENY if decision == "deny" else acp_turn.ALLOW
+
+
+# What a turn the user stopped by writing instead of answering its question
+# says in the thread (gateway copy, English like the other gateway-authored
+# replies): the turn's own words so far, then this.
+ACP_CANCELLED_NOTE = ("_Stopped here: you wrote instead of answering the permission "
+                      "question, so your message is taken up next._")
+
+
+def _acp_cancelled_reply(result, escalate_file: str | None):
+    """A turn cancelled because the user wrote instead of answering ends as a
+    reply that says so, not as "(no reply)". A junior turn cancelled to
+    escalate is left alone: its reply is discarded anyway."""
+    if escalate_file or result.returncode != 0:
+        return result
+    try:
+        data = json.loads(result.stdout)
+    except (TypeError, ValueError):
+        return result
+    if not (isinstance(data, dict) and data.get("cancelled")):
+        return result
+    text = str(data.get("result") or "").strip()
+    data["result"] = f"{text}\n\n{ACP_CANCELLED_NOTE}" if text else ACP_CANCELLED_NOTE
+    return acp_turn.Result(result.returncode, json.dumps(data), result.stderr)
+
+
+def _run_acp_turn(cid: str, resume_id: str | None, prompt: str, run_model: str,
+                  env: dict, baseline: dict | None):
+    """One thread turn over ACP, returned like a finished `claude -p`
+    (acp_turn.Result). The session sees what a `claude -p` turn sees: the
+    same environment, the same extra directories, the same agent overrides."""
+    claude_auth.ensure_fresh_credentials(log=_log_claude_auth)
+    MESSAGE_FILES_DIR.mkdir(parents=True, exist_ok=True)
+    env = dict(env)
+    env.setdefault("CLAUDE_CODE_EXECUTABLE", CLAUDE_BIN)
+    options: dict = {"additionalDirectories": [
+        "/root/.claude/uploads", str(CONVERSATION_ATTACHMENTS_DIR), str(MESSAGE_FILES_DIR)]}
+    agents = agent_models.cli_args()
+    if len(agents) == 2:
+        options["extraArgs"] = {agents[0].lstrip("-"): agents[1]}
+
+    def status(title: str) -> None:
+        _conv_live_update(cid, status=f"Ara is working: {title[:120]}")
+
+    # Offered only to junior (session_env.build): her questions escalate.
+    escalate_file = env.get("RETINUE_ESCALATE_FILE") or None
+    try:
+        result = acp_turn.run_turn(
+            command=ACP_AGENT_COMMAND, cwd=SESSION_CWD, env=env, prompt=prompt,
+            resume_id=resume_id, model=run_model, mode=ACP_PERMISSION_MODE,
+            baseline=baseline, options=options,
+            ask_permission=lambda asked: _acp_ask_permission(cid, asked, escalate_file),
+            on_status=status,
+            on_text=lambda text: _conv_live_update(cid, text=text))
+        return _acp_cancelled_reply(result, escalate_file)
+    finally:
+        _conv_live_clear(cid)
 
 
 def send_message(message: str, display_question: str | None = None,
@@ -7452,7 +7882,12 @@ def send_message(message: str, display_question: str | None = None,
             want_shell_actions = (reply_attachments if reply_shell_actions is None
                                   else reply_shell_actions)
 
-            def _spawn(cmd: list[str], run_model: str):
+            # A turn the user started in a dashboard thread (the proof is
+            # `user_turn`) can be asked things, so it may run over ACP; every
+            # other turn has nobody to answer and keeps `claude -p`.
+            live_turn = bool(thread_id and user_turn) and _acp_backend_ready()
+
+            def _spawn(resume_id: str | None, prompt: str, run_model: str):
                 # The session's environment is built from the allowlist in
                 # scripts/session_env.py, never copied from this daemon's —
                 # the gateway holds the mailbox credentials for its e-mail
@@ -7487,7 +7922,11 @@ def send_message(message: str, display_question: str | None = None,
                     shell_health_sync=shell_health_sync_id or None,
                     shell_health_sync_dir=(SHELL_HEALTH_SYNC_DIR
                                            if shell_health_sync_id else None))
-                return _run_claude(cmd, capture_output=True, text=True,
+                if live_turn:
+                    return _run_acp_turn(thread_id, resume_id, prompt, run_model, env,
+                                         state.get("usage") if resume_id else None)
+                return _run_claude(_build_cmd(resume_id, prompt, run_model),
+                                   capture_output=True, text=True,
                                    cwd="/workspace", env=env)
 
             # Known before the spawns, so the finally below can act on them
@@ -7502,8 +7941,7 @@ def send_message(message: str, display_question: str | None = None,
                 if resume and _session_is_fresh(state, session_key):
                     session_action = "resumed"
                     run_resume, run_prompt = state["session_id"], message
-                    result = _spawn(_build_cmd(run_resume, run_prompt, effective_model),
-                                    effective_model)
+                    result = _spawn(run_resume, run_prompt, effective_model)
                     if result.returncode != 0 and _resume_refused(result):
                         # The state file outlived the transcript. Start over rather
                         # than hand the user an error for a session they never chose.
@@ -7514,8 +7952,7 @@ def send_message(message: str, display_question: str | None = None,
                         )
                         session_action = "restarted"
                         run_resume, run_prompt = None, restart_message or message
-                        result = _spawn(_build_cmd(run_resume, run_prompt, effective_model),
-                                        effective_model)
+                        result = _spawn(run_resume, run_prompt, effective_model)
                 else:
                     # A new session — none stored, or the stored one went
                     # (expired, or reset by another turn while this one waited
@@ -7524,8 +7961,7 @@ def send_message(message: str, display_question: str | None = None,
                     # "what is new" fragment.
                     session_action = "new"
                     run_resume, run_prompt = None, restart_message or message
-                    result = _spawn(_build_cmd(run_resume, run_prompt, effective_model),
-                                    effective_model)
+                    result = _spawn(run_resume, run_prompt, effective_model)
 
                 escalated = False
                 if escalate_flag is not None and escalate_flag.exists():
@@ -7539,9 +7975,7 @@ def send_message(message: str, display_question: str | None = None,
                             orphaned.append(junior_session)
                         print(f"[web-gateway] {session_key}: junior escalated — "
                               f"re-running on {FRONTIER_MODEL}", flush=True)
-                        result = _spawn(
-                            _build_cmd(run_resume, run_prompt, FRONTIER_MODEL),
-                            FRONTIER_MODEL)
+                        result = _spawn(run_resume, run_prompt, FRONTIER_MODEL)
 
                 # Only the kept run's manifest is read for its contents; the
                 # discarded runs' ones are dropped. A failed run's files go
@@ -19571,6 +20005,10 @@ class Handler(BaseHTTPRequestHandler):
         if model_match:
             self._handle_conversation_model(model_match.group(1))
             return
+        permission_match = _CONV_PERMISSION_RE.match(self.path)
+        if permission_match:
+            self._handle_conversation_permission(permission_match.group(1))
+            return
         health_sync_match = _SHELL_HEALTH_SYNC_RE.match(self.path.split("?", 1)[0])
         if health_sync_match:
             self._handle_shell_health_sync(health_sync_match.group(1))
@@ -23314,8 +23752,41 @@ class Handler(BaseHTTPRequestHandler):
             self._send_conv_missing(cid)
             return
         _conv_note_health_sync(conv, sync_id)
+        if self._via_edge():
+            # Words instead of a tap on the question the running turn asked.
+            _conv_drop_permission(cid)
         _start_conv_turn(cid)
         self._send_json(200, _load_conv(cid) or conv)
+
+    def _handle_conversation_permission(self, cid: str) -> None:
+        """The user answers the question a running turn asked (a tool call
+        that needs their permission): body {"id": <question id>, "decision":
+        "allow" | "allow_thread" | "deny"}. 409 when that question is no
+        longer open (answered, timed out, or the turn ended). Behind the
+        dashboard's own auth and, like everything that acts with the user's
+        authority, only through the reverse proxy and from the dashboard's
+        own origin: the turn that asks runs in this container, and must not
+        be able to answer itself — nor may anything else in here."""
+        if not self._claude_auth_same_origin():
+            self._send_json(403, {"error": "cross-site request rejected"})
+            return
+        ok, reason = self._request_from_edge(f"permission answer for {cid}")
+        if not ok:
+            self._send_json(403, {"error": "forbidden", "reason": reason})
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            self._send_json(400, {"error": "invalid JSON"})
+            return
+        decision = payload.get("decision")
+        question_id = payload.get("id")
+        if decision not in _PERMISSION_DECISIONS or not isinstance(question_id, str):
+            self._send_json(400, {"error": "invalid answer"})
+            return
+        if not _conv_answer_permission(cid, question_id, decision):
+            self._send_json(409, {"error": "no such open question"})
+            return
+        self._send_json(200, {"status": "ok"})
 
     def _handle_conversation_read(self, cid: str) -> None:
         conv = _conv_set_flags(cid, unread=False, read_at=datetime.now(timezone.utc).isoformat())
@@ -23513,6 +23984,7 @@ class Handler(BaseHTTPRequestHandler):
             # goes when the chat is deleted, and not on its own.
             self._send_json(409, {"error": "a chat's companion thread is deleted with its chat"})
             return
+        _conv_live_clear(cid)   # a question its running turn asked dies with it
         _delete_conversation(cid, by_user=True)
         print(f"[web-gateway] deleted thread {cid} at the user's request", flush=True)
         self._send_json(200, {"deleted": True, "id": cid})
@@ -24083,7 +24555,7 @@ class Handler(BaseHTTPRequestHandler):
             if conv is None:
                 self._send_conv_missing(conv_match.group(1))
             else:
-                self._send_json(200, conv)
+                self._send_json(200, _conv_with_live(conv))
             return
         if conv_path.rstrip("/") == "/claude-auth":
             self._send_html(200, _render_claude_auth_html(_claude_auth_status_payload()))
@@ -24351,14 +24823,28 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def _handle_claude_login_start(self) -> None:
+        """Start a browser sign-in. The body may name the sign-in
+        (``{"signin": "remote"}``); the name must be one this deployment
+        holds (claude_auth.signins()) — it is looked up, never used as a path.
+        No body means the main sign-in, as before."""
         if not self._claude_auth_same_origin():
             self._send_json(403, {"error": "cross-site request rejected"})
             return
-        if not claude_auth.oauth_in_use():
+        payload = self._read_json_body()
+        if payload is None:
+            self._send_json(400, {"error": "invalid JSON"})
+            return
+        signin = payload.get("signin") or claude_auth.MAIN_SIGNIN
+        if not isinstance(signin, str) or signin not in claude_auth.signins():
+            self._send_json(404, {"error": "unknown sign-in"})
+            return
+        # Behind a Claude-compatible gateway the main sign-in is unused; the
+        # remote gateway's is not — it talks to api.anthropic.com directly.
+        if signin == claude_auth.MAIN_SIGNIN and not claude_auth.oauth_in_use():
             self._send_json(409, {"error": "this deployment authenticates through a "
                                            "Claude-compatible gateway, not an OAuth sign-in"})
             return
-        self._send_json(200, _claude_login_start())
+        self._send_json(200, _claude_login_start(signin))
 
     def _handle_claude_login_finish(self) -> None:
         if not self._claude_auth_same_origin():
@@ -24373,9 +24859,17 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "unknown or expired sign-in "
                                                         "attempt — start the sign-in again"})
             return
+        # The sign-in is the one the attempt was started for, kept server-side;
+        # a body that names another one is a confused page, not a choice.
+        signin = attempt.get("signin") or claude_auth.MAIN_SIGNIN
+        if payload.get("signin") not in (None, "", signin):
+            self._send_json(400, {"ok": False, "error": "the sign-in attempt belongs to "
+                                                        "another sign-in — start again"})
+            return
         try:
+            cred_file = claude_auth.cred_file_for(signin)
             reply = claude_auth.exchange_code(str(payload.get("code") or ""), attempt)
-            summary = claude_auth.install_tokens(reply)
+            summary = claude_auth.install_tokens(reply, cred_file)
         except claude_auth.ClaudeAuthError as exc:
             # The attempt stays valid: a mis-paste should not force the user
             # back through the authorize step. A consumed code fails again
@@ -24384,9 +24878,28 @@ class Handler(BaseHTTPRequestHandler):
             return
         _claude_login_drop(attempt["id"])
         until = summary.get("refresh_expires_at")
-        print("[web-gateway] Claude re-login completed via /claude-auth"
+        label = "Claude re-login" if signin == claude_auth.MAIN_SIGNIN \
+            else f"Claude re-login of the {signin!r} sign-in"
+        print(f"[web-gateway] {label} completed via /claude-auth"
               + (f" (sign-in valid until {time.strftime('%Y-%m-%d', time.gmtime(until / 1000))})"
                  if isinstance(until, (int, float)) else ""), flush=True)
+        if signin != claude_auth.MAIN_SIGNIN:
+            # Never this container: the remote gateway's sign-in concerns
+            # only the remote gateway. Its restart is not optional (a server
+            # still on the old token family would write that family back over
+            # the new sign-in), and does not hang on this request: the stamp
+            # makes the gateway restart by itself within seconds even when
+            # the request below does not get through.
+            claude_auth.note_signin(cred_file)
+            body = {"ok": True, "restarting": False, "signin": signin,
+                    "gateway_restart": _claude_remote_restart()}
+            if not body["gateway_restart"]["ok"]:
+                print("[web-gateway] remote gateway restart request after re-login "
+                      f"failed ({body['gateway_restart'].get('error')}); the gateway "
+                      "picks the new sign-in up by itself", flush=True)
+            body["status"] = _claude_auth_status_payload()
+            self._send_json(200, body)
+            return
         restarting = bool(payload.get("restart"))
         if restarting:
             _schedule_container_restart()

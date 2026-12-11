@@ -27,17 +27,28 @@ closes both gaps:
     an archived thread stays archived. The user who just re-logged in knows
     already; the message is for whoever reads the thread later.
 
+A deployment holds one or two sign-ins (claude_auth.signins()): ``main``,
+the shared one every framework process uses, and — when the Claude Code
+remote gateway is configured — ``remote``, that gateway's own second login.
+Each is watched on its own, with its own incident, thread and copy: a broken
+``main`` stops every agent and is critical; a broken ``remote`` only takes
+the remote sessions in the Claude app down (the dashboard and the agents keep
+working), so it is announced at a lower importance and never rings as
+critical.
+
 Deployments that authenticate through a Claude-compatible gateway instead of
 OAuth (ANTHROPIC_BASE_URL set, RETINUE_GATEWAY_USES_CLAUDE_OAUTH unset) have
-nothing to monitor here; the daemon detects that and exits, like the messenger
-gateway monitor does with no gateways. CLAUDE_AUTH_MONITOR=0 disables it
-explicitly.
+no ``main`` sign-in to monitor; without the remote gateway either, the daemon
+detects that and exits, like the messenger gateway monitor does with no
+gateways. CLAUDE_AUTH_MONITOR=0 disables it explicitly.
 
-State (current level, open thread id, notification timestamps) persists in
-CLAUDE_AUTH_MONITOR_STATE_DIR (default /root/.retinue/claude-auth-monitor, on
-the persistent /root volume) so a container restart — including the restart a
-re-login itself triggers — neither re-notifies a known incident nor forgets
-the thread that carries it.
+State (per sign-in: current level, open thread id, notification timestamps)
+persists in CLAUDE_AUTH_MONITOR_STATE_DIR (default
+/root/.retinue/claude-auth-monitor, on the persistent /root volume) so a
+container restart — including the restart a re-login itself triggers —
+neither re-notifies a known incident nor forgets the thread that carries it.
+The file is ``{"signins": {"main": {...}, "remote": {...}}}``; the flat
+single-sign-in file of earlier versions is read as the ``main`` entry.
 """
 from __future__ import annotations
 
@@ -61,6 +72,11 @@ LOG = "[claude-auth-monitor]"
 # sphere is admitted and otherwise waits for the next digest.
 BROKEN_ATTENTION = {"importance": 5, "sphere": "system", "kind": "system alert", "critical": True}
 WARN_ATTENTION = {"importance": 4, "sphere": "system", "kind": "system alert", "lead": "1d"}
+# The remote gateway's sign-in: only the remote sessions in the Claude app
+# depend on it, so even its outage is never critical, and it stays below the
+# ring threshold the dashboard reserves for what stops the whole system.
+REMOTE_BROKEN_ATTENTION = {"importance": 3, "sphere": "system", "kind": "system alert"}
+REMOTE_WARN_ATTENTION = {"importance": 2, "sphere": "system", "kind": "system alert", "lead": "1d"}
 
 
 INTERVAL = float(os.environ.get("CLAUDE_AUTH_MONITOR_INTERVAL", "") or "300")
@@ -102,53 +118,100 @@ def level_of(status: dict) -> str:
     return "ok"
 
 
-def broken_message(reason: str) -> str:
+# Per sign-in copy. ``subject`` names the sign-in inside a sentence,
+# ``impact`` says what a broken one stops, ``after`` what happens once it is
+# renewed.
+SIGNIN_COPY = {
+    claude_auth.MAIN_SIGNIN: {
+        "title_broken": "Claude sign-in broken",
+        "title_warn": "Claude sign-in expires soon",
+        "subject": "the Claude sign-in",
+        "of": "the Claude sign-in of the agent system",
+        "impact": ("scheduled jobs, dashboard conversations and every agent "
+                   "session cannot authenticate until it is renewed"),
+        "still_broken": "the agents cannot work",
+        "escalated": "the agents cannot authenticate",
+        "after": "The agent session restarts itself afterwards.",
+        "link": "the Claude sign-in page",
+        "broken_attention": BROKEN_ATTENTION,
+        "warn_attention": WARN_ATTENTION,
+    },
+    claude_auth.REMOTE_SIGNIN: {
+        "title_broken": "Remote sessions: Claude sign-in broken",
+        "title_warn": "Remote sessions: Claude sign-in expires soon",
+        "subject": "the remote sessions' Claude sign-in",
+        "of": "the Claude sign-in of the remote gateway",
+        "impact": ("remote sessions in the Claude app cannot connect until it "
+                   "is renewed. The dashboard and the agents are not affected"),
+        "still_broken": "remote sessions in the Claude app cannot connect",
+        "escalated": "remote sessions in the Claude app cannot connect",
+        "after": "Use the remote sessions card there, not the main sign-in.",
+        "link": "the Claude sign-in page",
+        "broken_attention": REMOTE_BROKEN_ATTENTION,
+        "warn_attention": REMOTE_WARN_ATTENTION,
+    },
+}
+
+
+def _copy(signin: str) -> dict:
+    return SIGNIN_COPY[signin]
+
+
+def broken_message(reason: str, signin: str = claude_auth.MAIN_SIGNIN) -> str:
+    c = _copy(signin)
     return (
-        "The Claude sign-in of the agent system is broken — scheduled jobs, "
-        "dashboard conversations and every agent session cannot "
-        "authenticate until it is renewed.\n\n"
+        f"{c['of'][0].upper() + c['of'][1:]} is broken — {c['impact']}.\n\n"
         f"{reason}\n\n"
-        f"Open {signin_link()} to sign in again from this browser (no console "
-        "needed). The agent session restarts itself afterwards."
+        f"Open {signin_link(c['link'])} to sign in again from this browser (no "
+        f"console needed). {c['after']}"
     )
 
 
-def warn_message(reason: str) -> str:
+def warn_message(reason: str, signin: str = claude_auth.MAIN_SIGNIN) -> str:
+    c = _copy(signin)
     return (
-        "Heads-up: the Claude sign-in of the agent system needs attention "
-        "soon. Everything still works right now.\n\n"
+        f"Heads-up: {c['of']} needs attention soon. Everything still works "
+        "right now.\n\n"
         f"{reason}\n\n"
-        f"Open {signin_link()} to renew the sign-in from this browser at a "
-        "convenient moment — that avoids the outage entirely."
+        f"Open {signin_link(c['link'])} to renew the sign-in from this browser "
+        "at a convenient moment — that avoids the outage entirely."
     )
 
 
-def reminder_message(level: str, reason: str, since: float, now: float) -> str:
+def reminder_message(level: str, reason: str, since: float, now: float,
+                     signin: str = claude_auth.MAIN_SIGNIN) -> str:
+    c = _copy(signin)
     hours = max(1, int((now - since) // 3600))
     if level == "broken":
-        return (f"Reminder: the Claude sign-in is still broken (for about "
-                f"{hours} hour(s)); the agents cannot work. {reason}\n\n"
-                f"Renew it on {signin_link()}.")
-    return (f"Reminder: the Claude sign-in still needs renewal. {reason}\n\n"
-            f"Renew it on {signin_link()}.")
+        return (f"Reminder: {c['subject']} is still broken (for about "
+                f"{hours} hour(s)); {c['still_broken']}. {reason}\n\n"
+                f"Renew it on {signin_link(c['link'])}.")
+    return (f"Reminder: {c['subject']} still needs renewal. {reason}\n\n"
+            f"Renew it on {signin_link(c['link'])}.")
 
 
-def change_message(level: str, reason: str) -> str:
+def change_message(level: str, reason: str, signin: str = claude_auth.MAIN_SIGNIN) -> str:
+    c = _copy(signin)
     if level == "broken":
-        return ("The situation escalated: the Claude sign-in is now broken and "
-                f"the agents cannot authenticate. {reason}\n\n"
-                f"Renew it on {signin_link()}.")
-    return f"Update on the Claude sign-in: {reason}\n\nRenew it on {signin_link()}."
+        return (f"The situation escalated: {c['subject']} is now broken and "
+                f"{c['escalated']}. {reason}\n\n"
+                f"Renew it on {signin_link(c['link'])}.")
+    return (f"Update on {c['subject']}: {reason}\n\n"
+            f"Renew it on {signin_link(c['link'])}.")
 
 
-def recovery_message() -> str:
-    return "The Claude sign-in is healthy again. No further action needed."
+def recovery_message(signin: str = claude_auth.MAIN_SIGNIN) -> str:
+    c = _copy(signin)
+    return f"{c['subject'][0].upper() + c['subject'][1:]} is healthy again. No further action needed."
 
 
 class AuthMonitorEngine:
     """Folds one credential_status() verdict per tick into persistent state
     and performs any due notification via the injected notifier. Kept free of
     I/O beyond the notifier, so tests drive it with synthetic statuses.
+
+    One engine watches one sign-in (``signin``, default ``main``), which picks
+    its titles, copy and attention; ``state`` is that sign-in's own entry.
 
     State:
       level       "ok" | "warn" | "broken"   (last *reported* level)
@@ -162,7 +225,10 @@ class AuthMonitorEngine:
     def __init__(self, notifier, state: dict | None = None,
                  fail_threshold: int = FAIL_THRESHOLD,
                  remind_broken: float = REMIND_BROKEN,
-                 remind_warn: float = REMIND_WARN):
+                 remind_warn: float = REMIND_WARN,
+                 signin: str = claude_auth.MAIN_SIGNIN):
+        self.signin = signin
+        self.copy = _copy(signin)  # KeyError for an unknown sign-in
         self.notifier = notifier
         self.state = state if state is not None else {}
         self.fail_threshold = fail_threshold
@@ -171,16 +237,18 @@ class AuthMonitorEngine:
 
     def _open(self, entry: dict, level: str, reason: str, now: float) -> None:
         """Open the incident's thread at `level`."""
-        title = ("Claude sign-in broken" if level == "broken"
-                 else "Claude sign-in expires soon")
-        message = broken_message(reason) if level == "broken" else warn_message(reason)
-        thread_id = self.notifier.open_thread(
-            title, message, attention=BROKEN_ATTENTION if level == "broken" else WARN_ATTENTION)
+        title = self.copy["title_broken" if level == "broken" else "title_warn"]
+        message = (broken_message(reason, self.signin) if level == "broken"
+                   else warn_message(reason, self.signin))
+        thread_id = self.notifier.open_thread(title, message, attention=self._attention(level))
         if thread_id:
             entry.update(thread_id=thread_id, notified=True,
                          last_notice=now, level=level)
             entry.pop("deleted", None)  # a thread of its own: reminders resume
         # else: backend unreachable — retry on the next tick
+
+    def _attention(self, level: str) -> dict:
+        return self.copy["broken_attention" if level == "broken" else "warn_attention"]
 
     def step(self, status: dict, now: float | None = None) -> None:
         now = time.time() if now is None else now
@@ -192,8 +260,9 @@ class AuthMonitorEngine:
             if entry.get("level") in ("warn", "broken"):
                 if entry.get("notified") and entry.get("thread_id") \
                         and not entry.get("deleted"):
-                    self.notifier.append(entry["thread_id"], recovery_message(), quiet=True)
-                print(f"{LOG} sign-in recovered", flush=True)
+                    self.notifier.append(entry["thread_id"], recovery_message(self.signin),
+                                         quiet=True)
+                print(f"{LOG} {self.signin} sign-in recovered", flush=True)
             entry.clear()
             entry["level"] = "ok"
             return
@@ -203,7 +272,7 @@ class AuthMonitorEngine:
         if entry.get("level") not in ("warn", "broken"):
             if entry["streak"] < self.fail_threshold:
                 return
-            print(f"{LOG} sign-in {level.upper()}: {reason}", flush=True)
+            print(f"{LOG} {self.signin} sign-in {level.upper()}: {reason}", flush=True)
 
         if not entry.get("notified"):
             self._open(entry, level, reason, now)
@@ -212,8 +281,9 @@ class AuthMonitorEngine:
         if level != entry.get("level"):
             # warn → broken (the predicted outage arrived) or broken → warn
             # (partial recovery): say so right away, in the same thread.
-            sent = self.notifier.append(entry["thread_id"], change_message(level, reason),
-                                        attention=BROKEN_ATTENTION if level == "broken" else WARN_ATTENTION)
+            sent = self.notifier.append(entry["thread_id"],
+                                        change_message(level, reason, self.signin),
+                                        attention=self._attention(level))
             if sent == conversation_notify.DELETED:
                 # The user deleted the earlier notice — their answer on that
                 # one. A change of severity is news it did not carry (a
@@ -232,21 +302,82 @@ class AuthMonitorEngine:
         remind_after = self.remind_broken if level == "broken" else self.remind_warn
         if now - float(entry.get("last_notice", 0)) >= remind_after:
             sent = self.notifier.append(entry["thread_id"],
-                                        reminder_message(level, reason, entry.get("since", now), now))
+                                        reminder_message(level, reason, entry.get("since", now), now,
+                                                         self.signin))
             if sent == conversation_notify.DELETED:
                 entry["deleted"] = True
-                print(f"{LOG} the user deleted the sign-in notice; no more reminders for it",
-                      flush=True)
+                print(f"{LOG} the user deleted the {self.signin} sign-in notice; "
+                      "no more reminders for it", flush=True)
             elif sent:
                 entry["last_notice"] = now
+
+
+def migrate_state(data) -> dict:
+    """Bring a loaded state file into the per-sign-in shape
+    ``{"signins": {name: entry}}``.
+
+    The flat file of the single-sign-in monitor (its keys were the entry's
+    own: level, streak, thread_id, …) becomes the ``main`` entry unchanged,
+    so an incident open across the upgrade keeps its thread and is neither
+    re-announced nor forgotten. It is never read as the ``remote`` entry: that
+    sign-in did not exist when the flat file was written.
+    """
+    if not isinstance(data, dict):
+        return {"signins": {}}
+    signins = data.get("signins")
+    if isinstance(signins, dict):
+        return {"signins": {k: v for k, v in signins.items() if isinstance(v, dict)}}
+    return {"signins": {claude_auth.MAIN_SIGNIN: data} if data else {}}
+
+
+def watched_signins() -> dict:
+    """The sign-ins to watch, name → credential file: every configured one
+    whose credential file is actually in use (``main`` only with OAuth;
+    ``remote`` whenever the remote gateway is configured)."""
+    return {name: path for name, path in claude_auth.signins().items()
+            if claude_auth.signin_uses_oauth(name)}
+
+
+def not_set_up(signin: str, status: dict) -> bool:
+    """Whether a sign-in was never made: the remote gateway's, before its
+    first login on /claude-auth — no credential file and no backup. That is
+    setup still to do, not an outage: the gateway idles and says "no sign-in"
+    on its card, and the monitor stays quiet about it. (The main sign-in is
+    exempt: without it nothing works, so its absence is always broken.)"""
+    return (signin == claude_auth.REMOTE_SIGNIN
+            and not status.get("credentials_present")
+            and not status.get("backup_present"))
+
+
+def tick(engines: dict, signins: dict, status_of=None, now: float | None = None) -> None:
+    """One monitor round over every watched sign-in. A sign-in that was never
+    made is skipped (see not_set_up), its state left as it was."""
+    status_of = status_of or (lambda path: claude_auth.credential_status(cred_file=path))
+    for name, engine in engines.items():
+        try:
+            status = status_of(signins[name])
+            if not_set_up(name, status):
+                continue
+            engine.step(status, now)
+        except Exception as exc:  # noqa: BLE001 - one bad tick must not kill the daemon
+            print(f"{LOG} {name} tick failed: {exc}\n{traceback.format_exc()}", flush=True)
+
+
+def build_engines(notifier, state: dict, signins, **kwargs) -> dict:
+    """One engine per sign-in, each on its own entry of ``state["signins"]``
+    (created when missing), so saving ``state`` saves them all."""
+    entries = state.setdefault("signins", {})
+    return {name: AuthMonitorEngine(notifier, state=entries.setdefault(name, {}),
+                                    signin=name, **kwargs)
+            for name in signins}
 
 
 def _load_state() -> dict:
     try:
         data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
-        return {}
+        data = {}
+    return migrate_state(data)
 
 
 def _save_state(state: dict) -> None:
@@ -263,23 +394,24 @@ def main() -> None:
     if os.environ.get("CLAUDE_AUTH_MONITOR", "").strip() == "0":
         print(f"{LOG} disabled via CLAUDE_AUTH_MONITOR=0, exiting", flush=True)
         return
-    if not claude_auth.oauth_in_use():
+    signins = watched_signins()
+    if not signins:
         print(f"{LOG} deployment authenticates via a Claude-compatible gateway, "
-              f"not OAuth — nothing to monitor, exiting", flush=True)
+              f"not OAuth, and runs no remote gateway — nothing to monitor, "
+              f"exiting", flush=True)
         return
     if not conversation_notify.DEFAULT_BACKEND_TOKEN:
         print(f"{LOG} CONVERSATION_BACKEND_TOKEN is not set — notifications "
               f"cannot be delivered; monitoring runs log-only", flush=True)
-    print(f"{LOG} watching {claude_auth.CRED_FILE} every {INTERVAL:.0f}s "
+    watching = ", ".join(f"{name} ({path})" for name, path in signins.items())
+    print(f"{LOG} watching {watching} every {INTERVAL:.0f}s "
           f"(warn {claude_auth.WARN_DAYS:g} day(s) before sign-in expiry)", flush=True)
 
-    engine = AuthMonitorEngine(ConversationNotifier(log_prefix=LOG), state=_load_state())
+    state = _load_state()
+    engines = build_engines(ConversationNotifier(log_prefix=LOG), state, signins)
     while True:
-        try:
-            engine.step(claude_auth.credential_status())
-            _save_state(engine.state)
-        except Exception as exc:  # noqa: BLE001 - one bad tick must not kill the daemon
-            print(f"{LOG} tick failed: {exc}\n{traceback.format_exc()}", flush=True)
+        tick(engines, signins)
+        _save_state(state)
         time.sleep(INTERVAL)
 
 

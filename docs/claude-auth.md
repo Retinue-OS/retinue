@@ -3,7 +3,9 @@
 Every Claude Code process in a Retinue deployment — the remote-control
 session, each scheduled `claude -p` job, every dashboard conversation turn —
 authenticates through one shared OAuth credential file,
-`/root/.claude/.credentials.json`. When that sign-in dies, the whole system
+`/root/.claude/.credentials.json`. (The one exception, the optional Claude
+Code remote gateway, holds a second sign-in of its own; see "The second
+sign-in" below.) When that sign-in dies, the whole system
 goes quiet at once, and historically the only fix was an SSH session to the
 host: stop the stack, run an interactive container, run `claude`, log in,
 restart. This document covers what actually kills the sign-in, the monitoring
@@ -100,7 +102,7 @@ presentation lint), the base-job scripts (`agent-self-review.py`,
 the chamber plugin sync when it has an install to do
 (`scripts/sync-plugins.py`), the remote-control session itself (the
 entrypoint, right before `exec`) and sub-sessions from the `spawn-session`
-skill — first calls
+skill (which starts none where the remote gateway runs, below) — first calls
 `claude_auth.ensure_fresh_credentials()`. It reads the credential file and,
 only when the access token expires within `CLAUDE_AUTH_REFRESH_AHEAD_SECONDS`
 (default 900):
@@ -158,6 +160,154 @@ the file is re-read and a newer pair adopted; a refresh rejected with
 refresh removes the framework's processes from that contention altogether;
 it cannot cover a `claude` started by hand — hence the rule above.
 
+## The second sign-in: the Claude Code remote gateway
+
+The optional Claude Code remote gateway (`scripts/claude-remote-gateway.py`,
+switched on by `CLAUDE_REMOTE_GATEWAY_ENABLED=true`) runs Claude Code Remote
+Control as a server, so sessions with the full Retinue context — the same
+`/workspace`, `CLAUDE.md`, plugins and chambers — can be opened from the
+Claude app or claude.ai/code. The entrypoint starts it beside the web gateway
+in the `retinue` container, in every remote-control-mode boot (also where no
+main session runs because sessions go through a Claude-compatible gateway).
+It supervises one process, `claude remote-control --name <name>
+--remote-control-session-name-prefix <name> --spawn same-dir --capacity <N>
+--permission-mode <mode>`, run from `/workspace` under a pty (`script`); each
+session the app starts on that server is a child of it, up to the capacity.
+
+It runs in this container rather than as a compose service of its own
+because what a session needs is bound to it: the backend tokens the
+dashboard scripts present are minted by the entrypoint at start, those
+scripts address the web gateway on `localhost`, the git-serialize locks are
+per container, and the web gateway tells an in-container caller from the
+reverse proxy by its loopback peer address — a session calling from another
+container would be taken for the user's browser.
+
+It has a **sign-in of its own** — the `remote` sign-in, beside the shared
+`main` one — in its own config dir (`CLAUDE_REMOTE_CONFIG_DIR`, default
+`/root/.retinue/claude-remote/config`; credentials in
+`<dir>/.credentials.json`). The reason is mechanisms 2 and 3 above: a
+remote-control server is the very long-lived process that rotates a token
+family under everybody else, and sharing `/root/.claude` with it would sooner
+or later sign the whole deployment out. With a family of its own, the worst
+it can do is sign *itself* out. Usually it is the same Claude account signed
+in a second time, so its sessions show up in the owner's app; each sign-in
+holds its own token pair, and neither can rotate the other away. Locks,
+backup and the pre-spawn refresh (`claude_auth.py refresh --signin remote`,
+which the gateway runs before every start) work on that file exactly as on
+the main one; they are siblings of it, so the two sign-ins never wait on each
+other.
+
+What the gateway does differently from every other Claude process here:
+
+- **Straight to Anthropic.** Remote control is served by `api.anthropic.com`
+  only, so the server's environment — the session allowlist
+  (`scripts/session_env.py`), like every spawned session's — loses every
+  `ANTHROPIC_*` variable (base URL, key, auth token, custom headers, model
+  and family pins all describe the Claude-compatible gateway) and the
+  per-session ones a parent Claude process may have left (`CLAUDECODE`,
+  `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_MESSAGING_SOCKET`/`_TOKEN`,
+  `CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_EFFORT`, `RETINUE_THREAD_ID`,
+  `CLAUDE_CRED_FILE`), and gets `CLAUDE_CONFIG_DIR` set to the remote config
+  dir. Its usage is billed to that account's subscription and bypasses the
+  model gateway's logging, fallback and tier pins.
+- **Around the egress audit.** The audit proxy buffers the event stream
+  remote control receives, so the gateway adds `api.anthropic.com`,
+  `claude.ai`, `.anthropic.com` and `.claude.ai` to `NO_PROXY`/`no_proxy`
+  for its process tree; those calls are not in the egress log
+  (`SECURITY.md`). Everything else its sessions fetch still goes through the
+  proxy.
+- **Enabled once, by seed.** On a fresh config dir Claude Code asks "Enable
+  Remote Control? (y/n)" and exits when nobody answers. The answer is stored
+  as `remoteDialogSeen` in `<config dir>/.claude.json`; the gateway seeds
+  that key before every start, with the folder trust for `/workspace` and the
+  finished onboarding, so nothing waits on a terminal. It also merges the
+  main `settings.json` (enabled plugins, the marketplace) into the remote one
+  and links the main `plugins/` and `skills/`.
+- **Its own credential guard.** The entrypoint's watcher protocol, ported to
+  the remote file: every valid write is backed up to `.credentials.json.bak`,
+  a file cleared for ~15 s is restored from that backup (marker
+  `.restored-expiry`) and the server restarted, and a backup already tried
+  and rejected is not restored again. So `credential_status()` reads the
+  remote file exactly as it reads the main one, `stale` included.
+- **Supervised.** A server that exits is started again after 5 s, doubling
+  to 5 min while it keeps failing. Without a usable sign-in it is stopped and
+  the gateway idles, saying "no sign-in" (or "sign-in needs renewal") on its
+  `/health`. `/health`'s `last_exit.code` is the server's own exit code
+  (`script -e`), not the pty wrapper's.
+- **Account profile.** `claude remote-control` refuses to start without the
+  account's organization in `.claude.json` (`oauthAccount`): "Unable to
+  determine your organization for Remote Control eligibility". Claude Code
+  fetches it only in its own login flow or on a first model turn, and the
+  browser sign-in on `/claude-auth` installs the tokens alone — so before
+  each start the gateway fetches `/api/oauth/profile` with the remote token
+  and records the block when it is missing. A new sign-in may be another
+  account or organization, so the block is fetched again whenever the
+  sign-in's stamp differs from the one it was recorded for
+  (`.retinue-profile-signin` in the remote config dir); a failed fetch keeps
+  the block already there and is retried at the next start, while an answer
+  naming no organization removes it. The fetch has
+  10 s (less when `CLAUDE_OAUTH_HTTP_TIMEOUT` is lower), since `/health`
+  waits while a start is under way.
+
+Settings, all optional: `CLAUDE_REMOTE_GATEWAY_NAME` (the server's name in
+the app and the prefix of its sessions' names, default the instance's
+display name — `Retinue`, or `Retinue (Hedgehog)` once the dashboard's
+Settings › Instance or `RETINUE_INSTANCE_NAME` names the instance),
+`CLAUDE_REMOTE_GATEWAY_CAPACITY` (concurrent sessions, default 8),
+`CLAUDE_REMOTE_GATEWAY_PERMISSION_MODE` (default `acceptEdits`),
+`CLAUDE_REMOTE_GATEWAY_PORT` (its control API on loopback, default 8790) and
+`CLAUDE_REMOTE_CONFIG_DIR`. The one that matters is the sign-in, made on
+`/claude-auth` (below). The Claude app also lists the server as a "remote
+computer" under the container's hostname: compose fixes it to `retinue`
+(`RETINUE_HOSTNAME`), and a deployment with several instances on one Claude
+account puts the instance in it (`RETINUE_HOSTNAME=retinue-admin`), set in
+`.env` because Docker picks the hostname before the dashboard's setting can be
+read.
+
+**Control API.** `GET /health` and `POST /restart` on `127.0.0.1:<port>`,
+both behind `CLAUDE_REMOTE_GATEWAY_TOKEN` (401 otherwise). The entrypoint
+mints the token at start when the deployment sets none; the web gateway and
+the gateway hold it, and `session_env.py` keeps it out of every session —
+a restart ends every open remote session, so no agent may trigger one. The
+gateway refuses to start with an empty token.
+
+**Re-login without a container restart.** The monitor watches the `remote`
+sign-in beside `main` (next section), and its notices point at the remote
+card on `/claude-auth`. A completed remote sign-in restarts the gateway's
+server and nothing else: the `retinue` container, the dashboard and every
+agent keep running. That restart is not optional — a server left on the old
+token family would refresh with it and write that family back over the new
+sign-in — and does not depend on the web gateway's request arriving: the
+sign-in also writes a stamp (`.credentials.json.signed-in`), and the gateway
+restarts its server on a stamp newer than the server. Sessions open in the
+app end with the restart and are started again from the app. Conversely, a
+restart of the `retinue` container (a main sign-in renewal, an update) ends
+the remote sessions too.
+
+The `spawn-session` skill no longer starts remote-control sessions on the
+main sign-in where the gateway is configured: a session for the app is
+started in the app, on the gateway's server. A `claude -p` a tool starts
+inside a remote session inherits the server's `CLAUDE_CONFIG_DIR` and so runs
+on the remote sign-in.
+
+**MCP connectors.** The connectors configured on the claude.ai account
+(mail, messengers, smart home, custom remote MCP servers) are **on** in remote
+sessions and **off** everywhere else. The switch, `disableClaudeAiConnectors`,
+lives in the main config dir's user settings (`/root/.claude/settings.json`,
+set by the entrypoint), not in the project's `.claude/settings.json`: project
+settings also apply to remote sessions (they run in `/workspace`) and cannot
+be overridden there, not even with the server's `--settings`. The gateway
+seeds `false` into its own config dir. Remote sessions are interactive: each
+connector tool call is approved in the app, which is also why a connector's
+mail or messenger tools there are not bound by Retinue's send policies. A
+connector that needs its own sign-in on claude.ai shows as failed until that
+is done there. What Claude Code does not offer in a Remote Control session at
+all: adding or toggling MCP servers from the app (the "+ → Connectors"
+switches answer "MCP servers are loaded only from the verified startup config
+on this machine"), and the app's device tools, such as the browser or
+control of the computer the app runs on. Those stay with sessions the app
+runs itself.
+
 ## The monitor (`scripts/claude-auth-monitor.py`)
 
 Forked by the entrypoint alongside the messenger gateway monitor; it costs no
@@ -191,10 +341,24 @@ mid-rotation window and the watcher's restore-restart cycle from paging
 anybody. Incident state persists in `/root/.retinue/claude-auth-monitor/` so
 the restart a re-login triggers does not re-notify.
 
+**Two sign-ins.** The monitor watches every sign-in in
+`claude_auth.signins()`: `main`, and `remote` when the Claude Code remote
+gateway is configured. Each has its own incident, thread and copy. A broken
+`main` stops every agent, so its thread is critical. A broken `remote` only
+stops the remote sessions in the Claude app; the dashboard and the agents keep
+working. Its threads are titled "Remote sessions: …", carry a lower importance
+(3 broken, 2 expiring) and are never critical. The state file keys each
+sign-in under `signins`. The flat file of the single-sign-in monitor is read
+as the `main` entry, so an incident open across the upgrade keeps its thread.
+A `remote` sign-in that was never made (no credential file, no backup) is
+skipped rather than reported broken: enabling the gateway leaves its first
+login to do, and that is shown on its card, not raised as an incident.
+
 Deployments that authenticate through a Claude-compatible gateway
 (`ANTHROPIC_BASE_URL` set, `RETINUE_GATEWAY_USES_CLAUDE_OAUTH` unset) have no
-OAuth sign-in; the monitor detects that and exits. `CLAUDE_AUTH_MONITOR=0`
-disables it explicitly.
+OAuth `main` sign-in. The monitor skips it there, and exits only when no
+remote gateway is configured either. `CLAUDE_AUTH_MONITOR=0` disables it
+explicitly.
 
 ## Browser re-login (`/claude-auth`)
 
@@ -223,6 +387,28 @@ keeps its old tokens in memory, and its next refresh would rotate the *old*
 family and overwrite the new file. Restarting immediately is the same
 recovery path the entrypoint's own watcher uses.
 
+**The remote gateway's card.** When the Claude Code remote gateway is
+configured (`CLAUDE_REMOTE_GATEWAY_ENABLED`), the page shows a second card,
+"Claude Code remote gateway": the state of the `remote` sign-in (its own
+`.credentials.json` in `CLAUDE_REMOTE_CONFIG_DIR`) and the gateway's
+`/health` (on loopback at `CLAUDE_REMOTE_GATEWAY_PORT`, fetched with
+`CLAUDE_REMOTE_GATEWAY_TOKEN`, 3 s timeout: running with its session count,
+idle waiting for a sign-in, restarting, or "not reachable"), with a sign-in
+flow of its own. `/claude-auth/login/start` takes `{"signin": "main"|"remote"}` (no
+body means `main`); the name must be one `claude_auth.signins()` lists, is
+kept with the attempt server-side, and is never turned into a path any other
+way — `finish` installs into the attempt's sign-in and refuses a body naming
+another. Unlike the main card, the remote sign-in works behind a
+Claude-compatible gateway (no 409: remote control always talks to
+api.anthropic.com directly), and completing it **never restarts this
+container**: it writes the sign-in stamp and POSTs the remote gateway's
+`/restart` with the token instead — always, the card has no opt-out — and
+reports a failed request without failing the sign-in (the stamp restarts the
+server anyway). `/claude-auth/status` carries the same data under `remote`.
+The first sign-in for the gateway is made the same way, on the same card; no
+console session is needed for it, and until it exists the monitor stays
+quiet about the remote sign-in — setup still to do is not an outage.
+
 Console equivalents, for completeness (both write the same file):
 
 ```bash
@@ -230,6 +416,7 @@ Console equivalents, for completeness (both write the same file):
 python3 /workspace/scripts/claude_auth.py login    # prints URL, prompts for code
 python3 /workspace/scripts/claude_auth.py status   # diagnosis
 python3 /workspace/scripts/claude_auth.py refresh  # the pre-spawn refresh, by hand
+# each also takes --signin remote, for the remote gateway's own sign-in
 
 # the original procedure still works:
 docker compose stop retinue && docker compose run --rm retinue interactive  # then: claude
@@ -263,7 +450,11 @@ them, override without a code change:
 CLAUDE_OAUTH_AUTHORIZE_URL=…   CLAUDE_OAUTH_TOKEN_URL=…
 CLAUDE_OAUTH_REDIRECT_URI=…    CLAUDE_OAUTH_CLIENT_ID=…
 CLAUDE_OAUTH_SCOPES=…          CLAUDE_OAUTH_USER_AGENT=…
+CLAUDE_OAUTH_PROFILE_URL=…
 ```
+
+`CLAUDE_OAUTH_PROFILE_URL` is the account profile the remote gateway reads
+(default `https://api.anthropic.com/api/oauth/profile`).
 
 The failure mode is graceful either way: the exchange surfaces the server's
 error on the page, and the console paths keep working.

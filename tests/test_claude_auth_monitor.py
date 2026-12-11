@@ -27,12 +27,14 @@ class FakeNotifier:
         self.opened = []    # (title, message)
         self.appended = []  # (thread_id, message)
         self.quiet_flags = []  # one per append, in order
+        self.attentions = []  # (title or thread_id, attention) per open/append
         self.attempts = []  # every append asked for, delivered or not
 
     def open_thread(self, title, message, attention=None):
         if self.fail:
             return None
         self.opened.append((title, message))
+        self.attentions.append((title, attention))
         return f"thread-{len(self.opened)}"
 
     def append(self, thread_id, message, attention=None, quiet=False):
@@ -43,6 +45,7 @@ class FakeNotifier:
             return cam.conversation_notify.DELETED
         self.appended.append((thread_id, message))
         self.quiet_flags.append(quiet)
+        self.attentions.append((thread_id, attention))
         return True
 
 
@@ -187,6 +190,180 @@ def test_recovery_without_notification_is_silent():
     n.fail = False
     e.step(OK, now=600)       # nothing was ever posted — no recovery message
     assert n.opened == [] and n.appended == []
+
+
+# ── Two sign-ins: main and the remote gateway's ──────────────────────────────
+
+def test_main_copy_is_unchanged_by_default():
+    # The engine without a sign-in name is the main one: same titles and
+    # critical attention as the single-sign-in monitor had.
+    n = FakeNotifier()
+    e = _engine(n)
+    e.step(BROKEN, now=0)
+    e.step(BROKEN, now=300)
+    assert n.opened[0][0] == "Claude sign-in broken"
+    assert n.attentions[0][1] == cam.BROKEN_ATTENTION
+    assert cam.BROKEN_ATTENTION.get("critical") is True
+
+
+def test_remote_signin_has_own_copy_and_is_never_critical():
+    n = FakeNotifier()
+    e = _engine(n, signin="remote")
+    e.step(BROKEN, now=0)
+    e.step(BROKEN, now=300)
+    title, message = n.opened[0]
+    assert title != "Claude sign-in broken" and "Remote sessions" in title
+    assert "Claude app" in message
+    assert "dashboard and the agents are not affected" in message
+    assert "/claude-auth" in message and "](" in message
+    attention = n.attentions[0][1]
+    assert not attention.get("critical")
+    assert attention["importance"] < cam.BROKEN_ATTENTION["importance"]
+    # Escalation from a warning keeps the remote attention too.
+    n2 = FakeNotifier()
+    e2 = _engine(n2, signin="remote")
+    e2.step(EXPIRING, now=0)
+    e2.step(EXPIRING, now=300)
+    assert "Remote sessions" in n2.opened[0][0]
+    assert n2.attentions[0][1]["importance"] < cam.WARN_ATTENTION["importance"]
+    e2.step(BROKEN, now=600)
+    assert n2.attentions[-1][1] == cam.REMOTE_BROKEN_ATTENTION
+    assert "Claude app" in n2.appended[-1][1]
+    e2.step(OK, now=900)
+    assert "remote" in n2.appended[-1][1] and "healthy again" in n2.appended[-1][1]
+
+
+def test_remote_attention_stays_below_the_ring_guard():
+    # Only the frontier tier may make anything ring (importance 3.5+ or
+    # critical); the remote sign-in's notices never claim that.
+    for attention in (cam.REMOTE_BROKEN_ATTENTION, cam.REMOTE_WARN_ATTENTION):
+        assert attention["importance"] < 3.5 and not attention.get("critical")
+
+
+def test_unknown_signin_is_refused():
+    try:
+        _engine(signin="other")
+    except KeyError:
+        return
+    raise AssertionError("an unknown sign-in must not get an engine")
+
+
+def test_flat_state_migrates_to_main_with_open_incident():
+    # A broken-sign-in incident open across the upgrade: the flat file of the
+    # single-sign-in monitor becomes the main entry, and the next tick neither
+    # opens a second thread nor re-announces it.
+    flat = {"level": "broken", "streak": 3, "since": 0, "thread_id": "thread-7",
+            "notified": True, "last_notice": 300}
+    state = cam.migrate_state(dict(flat))
+    assert state == {"signins": {"main": flat}}
+    assert "remote" not in state["signins"]
+    n = FakeNotifier()
+    engines = cam.build_engines(n, state, ["main", "remote"], fail_threshold=2,
+                                remind_broken=6 * 3600, remind_warn=24 * 3600)
+    engines["main"].step(BROKEN, now=600)
+    engines["remote"].step(OK, now=600)
+    assert n.opened == [] and n.appended == []
+    # …and recovery still lands in the old thread, quietly.
+    engines["main"].step(OK, now=900)
+    assert n.appended == [("thread-7", cam.recovery_message("main"))]
+    assert n.quiet_flags == [True]
+    # The engines write through to the state that is saved.
+    assert state["signins"]["main"] == {"level": "ok"}
+    assert state["signins"]["remote"] == {"level": "ok"}
+
+
+def test_migrate_state_shapes():
+    assert cam.migrate_state({}) == {"signins": {}}
+    assert cam.migrate_state(None) == {"signins": {}}
+    assert cam.migrate_state([1, 2]) == {"signins": {}}
+    current = {"signins": {"main": {"level": "ok"}, "remote": {"level": "warn"}}}
+    assert cam.migrate_state(current) == current
+    # A corrupt entry is dropped, not passed to an engine.
+    assert cam.migrate_state({"signins": {"main": "x"}}) == {"signins": {}}
+
+
+def test_signins_are_watched_independently():
+    n = FakeNotifier()
+    state = cam.migrate_state({})
+    engines = cam.build_engines(n, state, ["main", "remote"], fail_threshold=2,
+                                remind_broken=6 * 3600, remind_warn=24 * 3600)
+    for now in (0, 300):
+        engines["main"].step(OK, now=now)
+        engines["remote"].step(BROKEN, now=now)
+    assert len(n.opened) == 1 and "Remote sessions" in n.opened[0][0]
+    assert state["signins"]["main"] == {"level": "ok"}
+    assert state["signins"]["remote"]["thread_id"] == "thread-1"
+    # Main breaking later gets a thread of its own.
+    for now in (600, 900):
+        engines["main"].step(BROKEN, now=now)
+        engines["remote"].step(BROKEN, now=now)
+    assert [t for t, _ in n.opened] == [n.opened[0][0], "Claude sign-in broken"]
+    assert state["signins"]["main"]["thread_id"] == "thread-2"
+
+
+def test_never_signed_in_remote_is_setup_not_an_outage():
+    """Enabling the remote gateway before its first login is setup still to
+    do: no incident, no reminders — until a sign-in exists and then breaks."""
+    n = FakeNotifier()
+    state = cam.migrate_state({})
+    engines = cam.build_engines(n, state, ["main", "remote"], fail_threshold=2,
+                                remind_broken=6 * 3600, remind_warn=24 * 3600)
+    never = dict(BROKEN, credentials_present=False, backup_present=False,
+                 backup_rejected=False)
+    signed_in_main = dict(OK, credentials_present=True, backup_present=True)
+    statuses = {"main": signed_in_main, "remote": never}
+    paths = {"main": "main", "remote": "remote"}
+    for now in range(0, 7 * 24 * 3600, 3600):
+        cam.tick(engines, paths, status_of=lambda p: statuses[p], now=now)
+    assert n.opened == [] and n.appended == [], (n.opened, n.appended)
+    # Main missing entirely is still broken — nothing works without it.
+    statuses["main"] = dict(never)
+    for now in (0, 300):
+        cam.tick(engines, paths, status_of=lambda p: statuses[p], now=now)
+    assert [t for t, _ in n.opened] == ["Claude sign-in broken"]
+    # Once the remote sign-in existed (a backup is left), losing it is broken.
+    statuses["remote"] = dict(BROKEN, credentials_present=False, backup_present=True,
+                              backup_rejected=True)
+    for now in (600, 900):
+        cam.tick(engines, paths, status_of=lambda p: statuses[p], now=now)
+    assert [t for t, _ in n.opened] == ["Claude sign-in broken",
+                                        "Remote sessions: Claude sign-in broken"]
+    assert not cam.not_set_up("main", never)
+
+
+def _with_env(env: dict, fn):
+    import os
+    keys = ("ANTHROPIC_BASE_URL", "RETINUE_GATEWAY_USES_CLAUDE_OAUTH",
+            "CLAUDE_REMOTE_GATEWAY_URL", "CLAUDE_REMOTE_GATEWAY_ENABLED")
+    saved = {k: os.environ.get(k) for k in keys}
+    try:
+        for k in keys:
+            os.environ.pop(k, None)
+        os.environ.update(env)
+        return fn()
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def test_watched_signins_follow_the_deployment():
+    # OAuth deployment without the remote gateway: main only.
+    assert list(_with_env({}, cam.watched_signins)) == ["main"]
+    # Gateway deployment (no OAuth for main) without the remote gateway:
+    # nothing — the daemon exits.
+    gw = {"ANTHROPIC_BASE_URL": "http://litellm:4000"}
+    assert _with_env(gw, cam.watched_signins) == {}
+    # Gateway deployment with the remote gateway: the remote sign-in is
+    # watched even though main is not — the early exit must not fire.
+    both = dict(gw, CLAUDE_REMOTE_GATEWAY_ENABLED="true")
+    watched = _with_env(both, cam.watched_signins)
+    assert list(watched) == ["remote"]
+    assert watched["remote"].name == ".credentials.json"
+    assert list(_with_env({"CLAUDE_REMOTE_GATEWAY_ENABLED": "true"},
+                          cam.watched_signins)) == ["main", "remote"]
 
 
 def main() -> int:

@@ -1,6 +1,6 @@
 ---
 name: spawn-session
-description: Start (or reattach to) a remote-control Claude session with a given name, visible in the mobile/web Claude app. Use when the user asks to "kreiere eine neue Sub-Session <Name>", "starte Subsession <Name>", "neue Claude-Instanz <Name>", or similar. Takes a name as argument.
+description: Start (or reattach to) a remote-control Claude session with a given name, visible in the mobile/web Claude app — or, where the Claude Code remote gateway runs, explain that such sessions are started in the Claude app on the gateway's server instead. Use when the user asks to "kreiere eine neue Sub-Session <Name>", "starte Subsession <Name>", "neue Claude-Instanz <Name>", or similar. Takes a name as argument.
 ---
 
 # spawn-session
@@ -15,6 +15,45 @@ The user typically says something like:
 - "Spawn a new claude instance called Foo"
 
 Extract the name. If they did not give one, ask.
+
+## Step 0 — Is the remote gateway configured? Then spawn nothing
+
+```bash
+python3 - <<'PY'
+import sys
+sys.path.insert(0, "/workspace/scripts")
+import claude_auth
+if claude_auth.remote_gateway_configured():
+    print("gateway")
+elif not claude_auth.remote_control_available():
+    print("unavailable")
+else:
+    print("spawn")
+PY
+```
+
+- **`gateway`** — the deployment runs the Claude Code remote gateway
+  (`scripts/claude-remote-gateway.py`, `CLAUDE_REMOTE_GATEWAY_ENABLED`). **Do
+  not spawn a session here.** A session
+  started by this skill runs on the main, shared sign-in, and a long-lived
+  remote-control process on that sign-in is what rotates the token family
+  out from under every agent (`docs/claude-auth.md`, mechanisms 2 and 3) —
+  the hazard the gateway exists to remove. Tell the user instead: new
+  sessions are started in the Claude app (or claude.ai/code) on the
+  gateway's server — the server listed there under
+  `CLAUDE_REMOTE_GATEWAY_NAME` (default `Retinue`) — and they get the same `/workspace`,
+  `CLAUDE.md`, plugins and chambers. They name the session in the app. If
+  the server is not listed, its sign-in is likely missing or expired: point
+  them at the "Claude Code remote gateway" card on `/claude-auth`
+  (`python3 /workspace/scripts/claude_auth.py status --signin remote` shows
+  its state). Stop here.
+- **`unavailable`** — sessions go through a Claude-compatible gateway
+  (`ANTHROPIC_BASE_URL` points elsewhere than `api.anthropic.com`), where
+  Claude Code serves no remote control: a spawned process would connect to
+  nothing and only sit on the shared tokens. Tell the user remote sessions
+  need the Claude Code remote gateway (README, "The Claude Code remote
+  gateway"), and stop.
+- **`spawn`** — continue with step 1.
 
 ## Step 1 — Check whether a session with that name is already running
 
@@ -75,6 +114,9 @@ There is no server-side name uniqueness. Across restarts there is no native way 
 If the user explicitly wants conversation-level history continuity that survives restarts, that is not currently supported by the CLI and should be flagged.
 
 ## Killing a named session
+
+(Only for sessions this skill started. Sessions on the remote gateway's
+server are ended in the Claude app.)
 
 ```bash
 pkill -f "\-\-remote-control.*${NAME}"

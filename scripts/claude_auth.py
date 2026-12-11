@@ -45,6 +45,7 @@ Also usable standalone (e.g. over SSH, without stopping the stack):
     python3 scripts/claude_auth.py status
     python3 scripts/claude_auth.py login
     python3 scripts/claude_auth.py refresh   # what the spawners do, by hand
+    python3 scripts/claude_auth.py status --signin remote   # the remote gateway's own
 """
 from __future__ import annotations
 
@@ -177,6 +178,140 @@ def remote_control_available() -> bool:
     return urllib.parse.urlsplit(base).hostname == "api.anthropic.com"
 
 
+# ── Named sign-ins ────────────────────────────────────────────────────────────
+#
+# A deployment holds one or two Claude sign-ins, each its own OAuth token
+# family in its own credential file:
+#
+#   main    the shared sign-in every framework process uses (CRED_FILE): the
+#           scheduler's jobs, dashboard turns, the Ask-Ara server.
+#   remote  the optional Claude Code remote gateway's own sign-in, in its own
+#           CLAUDE_CONFIG_DIR. Separate on purpose: the token pair rotates on
+#           every refresh, and a long-lived remote-control process sharing the
+#           main file would sooner or later rotate the other processes out of
+#           it (docs/claude-auth.md). A second login keeps the two families
+#           apart, so neither side can sign the other out.
+#
+# Every helper below that takes a ``cred_file`` works on either; these only
+# name them. ``cred_file_for()`` resolves a name whether or not the gateway is
+# configured (the console's `--signin remote` works on a deployment that has
+# switched the gateway off again); ``signins()`` lists what this deployment
+# actually runs.
+
+MAIN_SIGNIN = "main"
+REMOTE_SIGNIN = "remote"
+SIGNIN_NAMES = (MAIN_SIGNIN, REMOTE_SIGNIN)
+
+# Outside /root/.claude on purpose: Claude Code keeps per-config-dir state
+# (sessions, projects, its refresh lock) next to the credentials, and nothing
+# of the main sign-in's directory may be shared with the remote one.
+REMOTE_CONFIG_DIR_DEFAULT = "/root/.retinue/claude-remote/config"
+
+
+def remote_config_dir() -> Path:
+    """The remote gateway's CLAUDE_CONFIG_DIR (CLAUDE_REMOTE_CONFIG_DIR)."""
+    return Path(os.environ.get("CLAUDE_REMOTE_CONFIG_DIR", "").strip()
+                or REMOTE_CONFIG_DIR_DEFAULT)
+
+
+def remote_gateway_configured() -> bool:
+    """Whether this deployment runs the Claude Code remote gateway, and so
+    holds the second (``remote``) sign-in.
+
+    Switched on by CLAUDE_REMOTE_GATEWAY_ENABLED=true on the retinue service;
+    the entrypoint then starts the gateway (scripts/claude-remote-gateway.py)
+    beside the web gateway. Deliberately independent of ``oauth_in_use()``
+    and ``remote_control_available()``: the gateway talks to
+    api.anthropic.com directly with its own OAuth sign-in even where every
+    other session goes through a Claude-compatible gateway
+    (ANTHROPIC_BASE_URL) — the very case those two report as False.
+    """
+    flag = os.environ.get("CLAUDE_REMOTE_GATEWAY_ENABLED", "").strip().lower()
+    return flag in ("1", "true", "yes", "on")
+
+
+# The gateway's control API (/health, /restart) listens in the retinue
+# container, on loopback only; the web gateway reaches it there.
+REMOTE_GATEWAY_PORT_DEFAULT = 8790
+
+
+def remote_gateway_port() -> int:
+    """The control API's port (CLAUDE_REMOTE_GATEWAY_PORT, default 8790)."""
+    raw = os.environ.get("CLAUDE_REMOTE_GATEWAY_PORT", "").strip()
+    try:
+        port = int(raw) if raw else REMOTE_GATEWAY_PORT_DEFAULT
+    except ValueError:
+        return REMOTE_GATEWAY_PORT_DEFAULT
+    return port if 0 < port < 65536 else REMOTE_GATEWAY_PORT_DEFAULT
+
+
+def remote_gateway_url() -> str:
+    """Where the control API is reached: CLAUDE_REMOTE_GATEWAY_URL when set
+    (an override, for tests and unusual layouts), else loopback on the port
+    above."""
+    url = os.environ.get("CLAUDE_REMOTE_GATEWAY_URL", "").strip().rstrip("/")
+    return url or f"http://127.0.0.1:{remote_gateway_port()}"
+
+
+# Written beside a credential file whenever a sign-in is *installed* (the
+# browser or console login, never a refresh). The remote gateway restarts its
+# server when this is newer than the server: a process still running on the
+# old token family would otherwise refresh with it and write the old family
+# back over the new sign-in — so the restart does not hang on the web
+# gateway's request reaching it.
+SIGNIN_STAMP_SUFFIX = ".signed-in"
+
+
+def signin_stamp(cred_file: Path) -> Path:
+    cred_file = Path(cred_file)
+    return cred_file.with_name(cred_file.name + SIGNIN_STAMP_SUFFIX)
+
+
+def note_signin(cred_file: Path) -> None:
+    """Record that a fresh sign-in was just installed into ``cred_file``.
+    Best effort: a failure only loses the automatic restart."""
+    stamp = signin_stamp(cred_file)
+    try:
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(f"{time.time():.3f}\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def cred_file_for(signin: str | None = None) -> Path:
+    """The credential file of a named sign-in (default ``main``). Raises
+    ValueError for an unknown name — a name from a request is never turned
+    into a path any other way."""
+    signin = MAIN_SIGNIN if signin is None else signin
+    if signin == MAIN_SIGNIN:
+        return CRED_FILE
+    if signin == REMOTE_SIGNIN:
+        return remote_config_dir() / ".credentials.json"
+    raise ValueError(f"unknown sign-in {signin!r} (expected one of: {', '.join(SIGNIN_NAMES)})")
+
+
+def signins() -> dict[str, Path]:
+    """The sign-ins this deployment holds, name → credential file, ``main``
+    first. ``remote`` is present only when the remote gateway is configured;
+    ``main`` always is, whether or not OAuth is in use for it (callers that
+    care ask ``signin_uses_oauth()``)."""
+    result = {MAIN_SIGNIN: cred_file_for(MAIN_SIGNIN)}
+    if remote_gateway_configured():
+        result[REMOTE_SIGNIN] = cred_file_for(REMOTE_SIGNIN)
+    return result
+
+
+def signin_uses_oauth(signin: str | None = None) -> bool:
+    """Whether a sign-in's credential file is actually in use. ``main``
+    follows ``oauth_in_use()``; ``remote`` always is — remote control only
+    works with an OAuth sign-in straight to api.anthropic.com."""
+    signin = MAIN_SIGNIN if signin is None else signin
+    if signin == REMOTE_SIGNIN:
+        return True
+    cred_file_for(signin)  # validates the name
+    return oauth_in_use()
+
+
 # ── Reading and classifying stored credentials ────────────────────────────────
 
 def _read_json(path: Path) -> dict | None:
@@ -276,7 +411,9 @@ def credential_status(now: int | None = None,
                             f"(on {_fmt_ts(refresh_exp)}) — re-login now to avoid an outage.")
     elif cred is None:
         # Live file cleared, valid backup present: the entrypoint watcher
-        # restores this on its own; flag it only as worth watching.
+        # (main) or the remote gateway's credential guard (remote,
+        # scripts/claude-remote-gateway.py) restores this on its own, with the
+        # same marker protocol; flag it only as worth watching.
         status["state"] = "stale"
         status["reason"] = ("The live credentials file is cleared; a valid backup exists "
                             "and should be restored automatically. If this persists, sign in again.")
@@ -753,11 +890,17 @@ def _outcome(action: str, block: dict | None = None, **extra) -> dict:
 def ensure_fresh_credentials(cred_file: Path | None = None, now: int | None = None,
                              ahead_seconds: float | None = None,
                              wait_seconds: float | None = None,
-                             http_post=None, log=None) -> dict:
+                             http_post=None, log=None,
+                             signin: str | None = None) -> dict:
     """Refresh the access token before a ``claude`` process is started, if it
     is about to expire — once, under the shared lock. Never raises and never
     clears anything: on any failure the spawn goes ahead and the session
     refreshes on its own.
+
+    ``signin`` names the sign-in (default ``main``); it picks the credential
+    file when ``cred_file`` is not given, and decides the OAuth gate — the
+    ``remote`` sign-in is OAuth even where ``main`` runs through a gateway.
+    The locks are siblings of the file, so each sign-in has its own.
 
     Returns ``{"action": ..., "access_expires_at": ..., ["reason": ...]}``:
       gateway         no OAuth sign-in in this deployment — nothing to do
@@ -774,11 +917,11 @@ def ensure_fresh_credentials(cred_file: Path | None = None, now: int | None = No
       failed          the token endpoint rejected the refresh or was unreachable
     """
     log = log or _default_log
-    cred_file = CRED_FILE if cred_file is None else Path(cred_file)
     ahead = REFRESH_AHEAD_SECONDS if ahead_seconds is None else ahead_seconds
     wait = LOCK_WAIT_SECONDS if wait_seconds is None else wait_seconds
     try:
-        if not oauth_in_use():
+        cred_file = cred_file_for(signin) if cred_file is None else Path(cred_file)
+        if not signin_uses_oauth(signin):
             return _outcome("gateway")
         if ahead <= 0:
             return _outcome("disabled")
@@ -842,10 +985,18 @@ def ensure_fresh_credentials(cred_file: Path | None = None, now: int | None = No
 
 # ── Console entry point (SSH fallback / debugging) ────────────────────────────
 
-def _cli_status() -> int:
-    status = credential_status()
-    mode = "oauth" if oauth_in_use() else "gateway"
+def _cli_status(signin: str = MAIN_SIGNIN) -> int:
+    cred_file = cred_file_for(signin)
+    status = credential_status(cred_file=cred_file)
+    if signin == MAIN_SIGNIN:
+        mode = "oauth" if oauth_in_use() else "gateway"
+    else:
+        mode = "oauth (direct to api.anthropic.com)"
+    print(f"sign-in:         {signin}")
     print(f"mode:            {mode}")
+    if signin == REMOTE_SIGNIN and not remote_gateway_configured():
+        print("configured:      no (CLAUDE_REMOTE_GATEWAY_ENABLED is not set here)")
+    print(f"credentials:     {cred_file}")
     for key in ("state", "reason", "subscription", "rate_limit_tier"):
         print(f"{key + ':':17}{status.get(key)}")
     print(f"access expires:  {_fmt_ts(status.get('access_expires_at'))}")
@@ -855,30 +1006,39 @@ def _cli_status() -> int:
     return 0 if status.get("state") in ("ok", "expiring") else 1
 
 
-def _cli_login() -> int:
+def _cli_login(signin: str = MAIN_SIGNIN) -> int:
+    cred_file = cred_file_for(signin)
     attempt = new_login_attempt()
+    print(f"Signing in the {signin!r} sign-in.")
     print("Open this URL in any browser, sign in, and approve:\n")
     print(f"  {attempt['url']}\n")
     pasted = input("Paste the displayed code here: ")
     try:
         reply = exchange_code(pasted, attempt)
-        summary = install_tokens(reply)
+        summary = install_tokens(reply, cred_file)
     except ClaudeAuthError as exc:
         print(f"Sign-in failed: {exc}")
         return 1
-    print("Signed in. Credentials written to", CRED_FILE)
+    note_signin(cred_file)
+    print("Signed in. Credentials written to", cred_file)
     print("Sign-in valid until:", _fmt_ts(summary.get("refresh_expires_at")))
-    print("Restart the retinue container (or wait for the next scheduled job) "
-          "to pick the new credentials up everywhere.")
+    if signin == REMOTE_SIGNIN:
+        print("The remote gateway restarts its server on the new sign-in by itself "
+              "(open remote sessions end and are started again from the app).")
+    else:
+        print("Restart the retinue container (or wait for the next scheduled job) "
+              "to pick the new credentials up everywhere.")
     return 0
 
 
-def _cli_refresh() -> int:
+def _cli_refresh(signin: str = MAIN_SIGNIN) -> int:
     """Refresh a near-expiry access token under the shared lock — the same
     step the scheduler and the gateway take before every spawn. Run it before
     starting a ``claude`` process by hand beside the live system."""
-    result = ensure_fresh_credentials(log=lambda msg: print(f"[claude-auth] {msg}"))
+    result = ensure_fresh_credentials(log=lambda msg: print(f"[claude-auth] {msg}"),
+                                      signin=signin)
     action = result["action"]
+    print(f"sign-in:         {signin}")
     print(f"action:          {action}")
     if result.get("reason"):
         print(f"reason:          {result['reason']}")
@@ -887,13 +1047,21 @@ def _cli_refresh() -> int:
     return 0 if action in ("fresh", "adopted", "refreshed", "gateway", "disabled") else 1
 
 
+_CLI_COMMANDS = {"status": _cli_status, "login": _cli_login, "refresh": _cli_refresh}
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    parser = argparse.ArgumentParser(
+        prog="claude_auth.py",
+        description="Claude sign-in status, browser re-login and pre-spawn refresh.")
+    parser.add_argument("command", nargs="?", default="status", choices=sorted(_CLI_COMMANDS))
+    parser.add_argument("--signin", default=MAIN_SIGNIN, choices=SIGNIN_NAMES,
+                        help="which sign-in: the shared main one (default) or the "
+                             "remote gateway's own")
+    args = parser.parse_args(argv)
+    return _CLI_COMMANDS[args.command](args.signin)
+
+
 if __name__ == "__main__":
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
-    if cmd == "status":
-        raise SystemExit(_cli_status())
-    if cmd == "login":
-        raise SystemExit(_cli_login())
-    if cmd == "refresh":
-        raise SystemExit(_cli_refresh())
-    print(f"usage: {sys.argv[0]} [status|login|refresh]")
-    raise SystemExit(2)
+    raise SystemExit(main())

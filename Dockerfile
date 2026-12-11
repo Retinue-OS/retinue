@@ -60,6 +60,16 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
 ARG CLAUDE_CODE_VERSION=2.1.337
 RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}
 
+# ── ACP adapter for Claude Code ─────────────────────────────────────
+# `claude-agent-acp` lets the web gateway drive a Claude Code session over the
+# Agent Client Protocol (scripts/acp_turn.py; docs/dashboard.md, "Turns over
+# ACP") — used only where a deployment sets RETINUE_THREAD_BACKEND=acp. It
+# starts the `claude` installed above (CLAUDE_CODE_EXECUTABLE, set by the
+# gateway), which must not be older than the adapter requires. Pinned for the
+# reason the CLI is: an unnamed version freezes at the first build.
+ARG CLAUDE_AGENT_ACP_VERSION=0.116.0
+RUN npm install -g @agentclientprotocol/claude-agent-acp@${CLAUDE_AGENT_ACP_VERSION}
+
 # ── Core Python dependencies ────────────────────────────────────────
 # pywebpush (with cryptography, http-ece, py-vapid) powers the dashboard's Web
 # Push notifications; see scripts/push_notify.py.
