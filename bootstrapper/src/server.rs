@@ -1045,6 +1045,49 @@ fn save_chamber(ctx: &Ctx, body: &Value) -> ApiResult {
     }
 }
 
+/// The job that makes a chamber's directory in a one-off retinue container
+/// (see `create_chamber`) and then restarts Retinue.
+///
+/// chambers.json names the chamber before this job runs. If the directory
+/// cannot be made (a .zip that is refused, an image that is not built yet),
+/// the job writes `before`, the manifest's text from before the change, back
+/// to `manifest`: an entry without a source and without contents stops
+/// Retinue's next start (scripts/entrypoint.sh, "No URL for chamber"). A
+/// directory made halfway is removed, so the same name can be tried again.
+#[allow(clippy::too_many_arguments)]
+fn create_script(
+    c: &str,
+    name: &str,
+    fill: &str,
+    extra: &[&str],
+    stdin: Option<&std::path::Path>,
+    forge: bool,
+    manifest: &std::path::Path,
+    before: &str,
+) -> String {
+    let inner = format!(
+        "set -e\nd=\"/workspace/chambers/$1\"\nif [ -e \"$d\" ]; then echo \"$d exists already\"; exit 1; fi\n\
+         mkdir -p \"$d\" && cd \"$d\"\n\
+         trap 'if [ $? -ne 0 ]; then cd /; rm -rf -- \"$d\"; fi' EXIT\n{fill}{forgejo}",
+        forgejo = if forge { "python3 /workspace/scripts/forgejo-chambers.py --once || true\n" } else { "" },
+    );
+    let mut args = vec![name];
+    args.extend_from_slice(extra);
+    let mut run = in_chambers_volume(c, &inner, &args).trim_end().to_string();
+    let mut head = String::new();
+    if let Some(f) = stdin {
+        let f = sh_quote(&f.to_string_lossy());
+        head = format!("trap 'rm -f {f}' EXIT\n");
+        run = format!("{run} < {f}");
+    }
+    let undo = format!(
+        "printf '%s' {} > {}\necho 'Not created: chambers.json is as it was before.'\nexit 1\n",
+        sh_quote(before),
+        sh_quote(&manifest.to_string_lossy()),
+    );
+    format!("{head}{run} || {{\n{undo}}}\n{}", recreate_retinue_if_running(c))
+}
+
 /// The shared end of making a chamber in the chambers volume: write
 /// chambers.json and the override, then a job makes the directory, runs
 /// `fill` in it (`$1` the name, `$d` the directory, then `extra` args),
@@ -1064,19 +1107,9 @@ fn create_chamber(
     let c = ctx.inst.compose_cmd();
     let env = ctx.inst.env()?;
     let forge = ctx.inst.profiles(&env).iter().any(|p| p == "forge");
-    let inner = format!(
-        "set -e\nd=\"/workspace/chambers/$1\"\nif [ -e \"$d\" ]; then echo \"$d exists already\"; exit 1; fi\n\
-         mkdir -p \"$d\" && cd \"$d\"\n{fill}{forgejo}",
-        forgejo = if forge { "python3 /workspace/scripts/forgejo-chambers.py --once || true\n" } else { "" },
-    );
-    let mut args = vec![name];
-    args.extend_from_slice(extra);
-    let mut run = in_chambers_volume(&c, &inner, &args);
-    if let Some(f) = stdin {
-        let f = sh_quote(&f.to_string_lossy());
-        run = format!("trap 'rm -f {f}' EXIT\n{} < {f}\n", run.trim_end(), f = f);
-    }
-    let script = format!("{run}{}", recreate_retinue_if_running(&c));
+    // What chambers.json holds before the change, for the job to put back.
+    let before = std::fs::read_to_string(&path).unwrap_or_else(|_| "{\n  \"chambers\": []\n}\n".to_string());
+    let script = create_script(&c, name, fill, extra, stdin, forge, &path, &before);
     let apply = || -> Result<(), ApiError> {
         chambers::save(&path, doc)?;
         ctx.inst.sync_override(url_envs)?;
@@ -1369,6 +1402,85 @@ mod tests {
             assert!(!ok && text.contains(why), "{why}: {text}");
             assert!(!d.exists(), "{why}: the directory stayed");
         }
+    }
+
+    /// Runs the job that makes a chamber, with a stand-in for `docker
+    /// compose` that runs the container's script here (the chambers tree
+    /// under the scratch directory `root`). Returns whether it succeeded and
+    /// its output.
+    #[cfg(unix)]
+    fn create(root: &std::path::Path, fill: &str, with_zip: bool) -> (bool, String) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(root.join("chambers")).unwrap();
+        let compose = root.join("fake-compose");
+        std::fs::write(
+            &compose,
+            "#!/bin/sh\ncase \"$1\" in\n  run) shift 8; s=$(printf '%s' \"$1\" | sed \"s#/workspace/chambers#$FAKE_ROOT/chambers#g\"); shift; exec sh -c \"$s\" \"$@\" ;;\n  *) exit 0 ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&compose, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manifest = root.join("chambers.json");
+        std::fs::write(&manifest, "AFTER\n").unwrap();
+        let zip = root.join("in.zip");
+        if with_zip {
+            std::fs::write(&zip, "PK").unwrap();
+        }
+        let script = super::create_script(
+            &compose.to_string_lossy(),
+            "demo",
+            fill,
+            &[],
+            with_zip.then_some(zip.as_path()),
+            false,
+            &manifest,
+            "{\"chambers\": [{\"name\": \"it's old\"}]}\n",
+        );
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("set -e\n{script}")])
+            .env("FAKE_ROOT", root)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!zip.exists(), "the upload is removed when the job ends");
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chamber_that_cannot_be_made_leaves_no_entry() {
+        let scratch = || std::env::temp_dir().join(format!("chamber-create-{}", crate::util::random_hex(4)));
+        let manifest = |root: &std::path::Path| std::fs::read_to_string(root.join("chambers.json")).unwrap();
+
+        // Made: the manifest keeps the new entry, Retinue is told.
+        let root = scratch();
+        let (ok, text) = create(&root, "echo hello > README.md\n", true);
+        assert!(ok, "{text}");
+        assert_eq!(manifest(&root), "AFTER\n");
+        assert!(root.join("chambers/demo/README.md").exists());
+        assert!(text.contains("Retinue is stopped"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Not made: the manifest is what it was before, and nothing of the
+        // directory is left, so the name can be tried again.
+        for with_zip in [true, false] {
+            let root = scratch();
+            let (ok, text) = create(&root, "echo half > README.md\nfalse\n", with_zip);
+            assert!(!ok && text.contains("Not created"), "{text}");
+            assert_eq!(manifest(&root), "{\"chambers\": [{\"name\": \"it's old\"}]}\n");
+            assert!(!root.join("chambers/demo").exists(), "a half-made directory stayed");
+            assert!(!text.contains("Retinue is stopped"), "{text}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        // A directory that was there already is not this job's to remove.
+        let root = scratch();
+        std::fs::create_dir_all(root.join("chambers/demo")).unwrap();
+        std::fs::write(root.join("chambers/demo/keep.md"), "x").unwrap();
+        let (ok, text) = create(&root, "echo hello > README.md\n", false);
+        assert!(!ok && text.contains("exists already"), "{text}");
+        assert_eq!(manifest(&root), "{\"chambers\": [{\"name\": \"it's old\"}]}\n");
+        assert!(root.join("chambers/demo/keep.md").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
