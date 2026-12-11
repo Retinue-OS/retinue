@@ -117,6 +117,17 @@ class WebSocket:
             first, second = self._read_exact(2)
             opcode, fin = first & 0x0F, bool(first & 0x80)
             masked, size = bool(second & 0x80), second & 0x7F
+            # RFC 6455 5.1-5.5: a client masks every frame and a server none;
+            # no extension is negotiated, so the RSV bits are 0; a control
+            # frame is final and at most 125 bytes; a continuation continues a
+            # message and only a continuation does. Checked before any payload
+            # is read, so a bad frame costs nothing.
+            control = opcode >= 0x8
+            if (masked == self._mask or first & 0x70
+                    or (control and (not fin or size > 125))
+                    or (not control and (opcode == OP_CONT) != bool(parts))):
+                self.close(1002)
+                raise Closed("protocol error")
             if size == 126:
                 size = struct.unpack(">H", self._read_exact(2))[0]
             elif size == 127:
@@ -171,11 +182,13 @@ def _xor(data: bytes, key: bytes) -> bytes:
 
 
 def is_upgrade(headers) -> bool:
-    """Whether request headers ask for a WebSocket."""
+    """Whether request headers ask for a WebSocket, of the one version there
+    is (13, RFC 6455 4.2.1); anything else is answered 426."""
     connection = (headers.get("Connection") or "").lower()
     return ("upgrade" in connection
             and (headers.get("Upgrade") or "").lower() == "websocket"
-            and bool(headers.get("Sec-WebSocket-Key")))
+            and bool(headers.get("Sec-WebSocket-Key"))
+            and (headers.get("Sec-WebSocket-Version") or "").strip() == "13")
 
 
 def accept(handler) -> WebSocket:

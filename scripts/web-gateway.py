@@ -23922,7 +23922,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not acp_ws.is_upgrade(self.headers):
             self._send_json(426, {"error": "this endpoint speaks WebSocket"},
-                            {"Upgrade": "websocket"})
+                            {"Upgrade": "websocket", "Sec-WebSocket-Version": "13"})
             return
         if not shutil.which(ACP_AGENT_COMMAND[0]):
             self._send_json(503, {"error": f"{ACP_AGENT_COMMAND[0]} is not installed"})

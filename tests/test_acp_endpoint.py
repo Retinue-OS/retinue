@@ -80,10 +80,52 @@ def check_wire():
     a.close()
     b.close()
     headers = {"Connection": "keep-alive, Upgrade", "Upgrade": "WebSocket",
-               "Sec-WebSocket-Key": "x"}
+               "Sec-WebSocket-Key": "x", "Sec-WebSocket-Version": "13"}
     assert acp_ws.is_upgrade(headers)
     assert not acp_ws.is_upgrade({"Connection": "keep-alive"})
+    assert not acp_ws.is_upgrade({**headers, "Sec-WebSocket-Version": "8"})
+    check_wire_refuses_what_rfc_6455_forbids()
     print("PASS the wire carries messages of every size, fragments, ping and close")
+
+
+def check_wire_refuses_what_rfc_6455_forbids():
+    # Each of these ends the connection with 1002 before its payload is read:
+    # an unmasked client frame, a reserved bit, a control frame that is
+    # fragmented or longer than 125 bytes (a ping the server would echo), a
+    # continuation with no message to continue, and a new message while one
+    # is still being put together.
+    key = b"\x00\x00\x00\x00"
+    bad = {
+        "unmasked": bytes([0x81, 0x02]) + b"{}",
+        "reserved bit": bytes([0xC1, 0x82]) + key + b"{}",
+        "fragmented ping": bytes([0x09, 0x80]) + key,
+        "long ping": bytes([0x89, 0xFE]) + (126).to_bytes(2, "big") + key,
+        "lone continuation": bytes([0x80, 0x82]) + key + b"{}",
+        "text inside a message": bytes([0x01, 0x81]) + key + b"{" + bytes([0x81, 0x81]) + key + b"}",
+    }
+    for what, frames in bad.items():
+        a, b = socket.socketpair()
+        server = acp_ws.WebSocket(b.makefile("rb"), b.makefile("wb"), mask=False)
+        a.sendall(frames)
+        try:
+            server.recv_text()
+            raise AssertionError(f"accepted: {what}")
+        except acp_ws.Closed:
+            pass
+        assert a.recv(4) == bytes([0x88, 0x02, 0x03, 0xEA]), f"closed with 1002: {what}"
+        a.close()
+        b.close()
+    # And a client end refuses a masked frame from the server.
+    a, b = socket.socketpair()
+    client = acp_ws.WebSocket(a.makefile("rb"), a.makefile("wb"), mask=True)
+    b.sendall(bytes([0x81, 0x82]) + key + b"{}")
+    try:
+        client.recv_text()
+        raise AssertionError("a client accepted a masked frame")
+    except acp_ws.Closed:
+        pass
+    a.close()
+    b.close()
 
 
 # ── the rules ────────────────────────────────────────────────────────────────
@@ -462,7 +504,8 @@ def check_endpoint_end_to_end(tmp: Path):
         name, port = host.split(":")
         silent = socket.create_connection((name, int(port)), timeout=10)
         silent.sendall(("GET /acp HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\n"
-                        "Upgrade: websocket\r\nSec-WebSocket-Key: eA==\r\n\r\n").encode())
+                        "Upgrade: websocket\r\nSec-WebSocket-Key: eA==\r\n"
+                        "Sec-WebSocket-Version: 13\r\n\r\n").encode())
         assert b" 101 " in silent.recv(200)
         _wait_for(lambda: gw._acp_endpoint_slots._value == 1, "the silent client's slot to be taken")
         _wait_for(lambda: gw._acp_endpoint_slots._value == 2, "the silent client to be dropped")
