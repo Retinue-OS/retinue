@@ -7,7 +7,7 @@
       "Read(//tmp/**)",
       "Read(//root/.claude/uploads/**)",
       "Edit(**)",
-      "Write(**)",
+      "Edit(//tmp/**)",
       "Bash(*)",
       "WebFetch"
     ],
