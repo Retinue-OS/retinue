@@ -304,6 +304,19 @@ def test_health_reports_the_login_check_and_never_a_qr():
             cg._probe_once()
             snap = cg._health_snapshot()
             assert snap["connected"] is True and "error" not in snap
+
+            # A failed check is repeated within a minute, so that one lost
+            # request heals before the monitor's five minutes are up; a server
+            # that stays away is asked less often, never less than configured.
+            cg._connect_principal = refused
+            assert cg._probe_once() is False
+            cg._connect_principal = lambda: object()
+            assert cg._probe_once() is True
+            every = cg.CALDAV_PROBE_SECONDS
+            assert every == 900.0, every
+            assert cg._probe_delay(0) == every
+            assert [cg._probe_delay(n) for n in (1, 2, 3, 4)] == [60.0, 120.0, 240.0, 480.0]
+            assert cg._probe_delay(5) == every and cg._probe_delay(10_000) == every
         finally:
             for key in ("CALDAV_SERVER_URL", "CALDAV_USERNAME", "CALDAV_PASSWORD"):
                 os.environ.pop(key, None)

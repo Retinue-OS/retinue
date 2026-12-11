@@ -278,9 +278,14 @@ _probe = {"ok": None, "error": None, "at": None}
 _probe_lock = threading.Lock()
 
 
-def _probe_once() -> None:
+# A check that failed is repeated after this many seconds, then after twice
+# as long, and so on up to CALDAV_PROBE_SECONDS (see _probe_delay).
+CALDAV_PROBE_RETRY_SECONDS = 60.0
+
+
+def _probe_once() -> bool:
     """Log in to the calendar server (finding the principal is one small
-    request) and note the outcome for /health."""
+    request) and note the outcome for /health. Returns whether it worked."""
     try:
         if _ics_mode():
             _ics_calendar(fresh=True)
@@ -294,12 +299,26 @@ def _probe_once() -> None:
         _probe.update(ok=ok, error=error, at=time.time())
     if ok is not was:
         print(f"[caldav-gateway] calendar server {'reachable' if ok else 'NOT reachable: ' + str(error)}", flush=True)
+    return ok
+
+
+def _probe_delay(failures: int) -> float:
+    """Seconds until the next login check, after ``failures`` failed ones in
+    a row. /health reports the last check until the next one, and
+    gateway-monitor.py tells the user of a gateway that stays "not connected"
+    for five of its minutes: one request the server did not answer must not
+    stand for a whole CALDAV_PROBE_SECONDS. So a failed check is repeated
+    soon, and a server that stays away is asked less and less often."""
+    if failures <= 0:
+        return CALDAV_PROBE_SECONDS
+    return min(CALDAV_PROBE_SECONDS, CALDAV_PROBE_RETRY_SECONDS * 2 ** min(failures - 1, 16))
 
 
 def _probe_loop() -> None:
+    failures = 0
     while True:
-        _probe_once()
-        time.sleep(CALDAV_PROBE_SECONDS)
+        failures = 0 if _probe_once() else failures + 1
+        time.sleep(_probe_delay(failures))
 
 
 def _health_snapshot() -> dict:
