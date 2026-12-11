@@ -81,7 +81,7 @@ class WebSocket:
             data += chunk
         return data
 
-    def _send_frame(self, opcode: int, payload: bytes) -> None:
+    def _send_frame(self, opcode: int, payload: bytes, *, wait: bool = True) -> None:
         head = bytes([0x80 | opcode])
         size = len(payload)
         flag = 0x80 if self._mask else 0
@@ -95,19 +95,24 @@ class WebSocket:
             key = os.urandom(4)
             head += key
             payload = _xor(payload, key)
-        with self._send_lock:
-            try:
-                self._writer.write(head + payload)
-                self._writer.flush()
-            except (OSError, ValueError) as exc:
-                self.closed = True
-                raise Closed(str(exc)) from exc
+        if not self._send_lock.acquire(blocking=wait):
+            return
+        try:
+            self._writer.write(head + payload)
+            self._writer.flush()
+        except (OSError, ValueError) as exc:
+            self.closed = True
+            raise Closed(str(exc)) from exc
+        finally:
+            self._send_lock.release()
 
     def send_text(self, text: str) -> None:
         self._send_frame(OP_TEXT, text.encode("utf-8"))
 
     def ping(self) -> None:
-        self._send_frame(OP_PING, b"")
+        """A ping, unless a send is under way: that one may be stuck on a
+        peer that stopped reading, and a pinger must never wait behind it."""
+        self._send_frame(OP_PING, b"", wait=False)
 
     def recv_text(self) -> str:
         """The next message; raises Closed when the peer is gone."""

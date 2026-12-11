@@ -510,6 +510,26 @@ def check_endpoint_end_to_end(tmp: Path):
         _wait_for(lambda: gw._acp_endpoint_slots._value == 1, "the silent client's slot to be taken")
         _wait_for(lambda: gw._acp_endpoint_slots._value == 2, "the silent client to be dropped")
         silent.close()
+        # The same while the agent is talking: a send to the vanished client
+        # sticks on a full socket buffer, and neither the pings nor the
+        # hang-up may wait behind it.
+        command = gw.ACP_AGENT_COMMAND
+        gw.ACP_AGENT_COMMAND = [sys.executable, "-c", (
+            "import os, sys, threading\n"
+            "threading.Thread(target=lambda: (sys.stdin.read(), os._exit(0)), daemon=True).start()\n"
+            "line = '{\"jsonrpc\": \"2.0\", \"method\": \"session/update\", \"params\": {\"x\": \"%s\"}}\\n'"
+            " % ('y' * 60000)\n"
+            "while True:\n    sys.stdout.write(line)\n    sys.stdout.flush()\n")]
+        silent = socket.create_connection((name, int(port)), timeout=10)
+        silent.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        silent.sendall(("GET /acp HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\n"
+                        "Upgrade: websocket\r\nSec-WebSocket-Key: eA==\r\n"
+                        "Sec-WebSocket-Version: 13\r\n\r\n").encode())
+        _wait_for(lambda: gw._acp_endpoint_slots._value == 1, "the talking agent's slot to be taken")
+        _wait_for(lambda: gw._acp_endpoint_slots._value == 2,
+                  "the vanished client to be dropped while its agent talks")
+        silent.close()
+        gw.ACP_AGENT_COMMAND = command
         gw.ACP_ENDPOINT_PING_SECONDS = 30.0
         third = _Client(host)
         reply = third.call(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})

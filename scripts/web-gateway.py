@@ -7764,14 +7764,20 @@ def _acp_endpoint_serve(ws: "acp_ws.WebSocket", sock=None) -> None:
         for line in acp_endpoint.dump(messages):
             ws.send_text(line)
 
-    def hang_up() -> None:
+    def hang_up(abrupt: bool = False) -> None:
         # Unblocks the read below when the other end will never say goodbye.
-        ws.close()
+        # For a client that stopped answering, the socket goes first: a send
+        # to it may be stuck on a full buffer holding the send lock, and the
+        # close frame would wait behind it for good; the shutdown fails that
+        # send instead.
+        if not abrupt:
+            ws.close()
         if sock is not None:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+        ws.close()
 
     def agent_pump() -> None:
         try:
@@ -7796,12 +7802,12 @@ def _acp_endpoint_serve(ws: "acp_ws.WebSocket", sock=None) -> None:
             time.sleep(ACP_ENDPOINT_PING_SECONDS)
             if time.monotonic() - ws.last_heard > 3 * ACP_ENDPOINT_PING_SECONDS:
                 print("[web-gateway] ACP endpoint: the client stopped answering", flush=True)
-                hang_up()
+                hang_up(abrupt=True)
                 return
             try:
                 ws.ping()
             except acp_ws.Closed:
-                hang_up()
+                hang_up(abrupt=True)
                 return
 
     threading.Thread(target=agent_pump, daemon=True).start()
