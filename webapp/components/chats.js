@@ -1518,15 +1518,16 @@ class RetinueChats extends RetinueCard {
       if (!items.length) return '';
       const closed = this._triClosed.has(sec.id);
       let bulk = '';
-      if (sec.id === 'delete' && this._triDeleting) {
+      if (closed) {
+        // A closed section offers nothing over rows that are not on screen
+        // (not even the progress of a Delete all under way); an armed Delete
+        // all is disarmed with them.
+        if (sec.id === 'delete') this._triArmed = '';
+      } else if (sec.id === 'delete' && this._triDeleting) {
         // Under way: no second "Delete all" until every request answered.
         const p = this._triDeleting;
         bulk = `<button type="button" class="tri-all delete busy" disabled aria-busy="true">${
           esc(`Deleting… ${Math.min(p.done, p.total)} of ${p.total}`)}</button>`;
-      } else if (closed) {
-        // A closed section offers nothing over rows that are not on screen;
-        // an armed Delete all is disarmed with them.
-        if (sec.id === 'delete') this._triArmed = '';
       } else if (this._selecting) {
         // While selecting, the bar is the one place that acts: the section
         // picks its rows instead ("Select all", or none once all are).

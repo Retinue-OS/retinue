@@ -246,6 +246,15 @@ await ok('while Delete all works, the section says so instead of offering it aga
   // A poll meanwhile re-renders: still under way, still no button.
   el._rerender();
   assert.ok(sectionOf(html(el), 'delete').includes('Deleting… 1 of 2'));
+  // Closing the section meanwhile is allowed: closed, it shows neither rows
+  // nor an action (the progress button included); opened again, the count.
+  el._toggleTriageSection('delete');
+  assert.ok(html(el).includes('tri-sec delete closed'), 'the section is closed');
+  const shut = html(el).slice(html(el).indexOf('tri-sec delete closed'));
+  assert.ok(!html(el).includes('Deleting…') && !shut.slice(0, shut.indexOf('</section>')).includes('class="tri-all'),
+    'closed: no progress button');
+  el._toggleTriageSection('delete');
+  assert.ok(sectionOf(html(el), 'delete').includes('Deleting… 1 of 2'));
   take((w) => w.method === 'POST' && /\/chats\/u[35]\/delete$/.test(w.url), 'the second').answer({ deleted: true });
   await run;
   await settle();
