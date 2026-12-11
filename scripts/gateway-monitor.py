@@ -467,11 +467,17 @@ class MonitorEngine:
         text = unread_message(label, unread, channel)
         if seen.get("thread_id"):
             sent = self.notifier.append(seen["thread_id"], text)
-            if sent == conversation_notify.DELETED:
+            if sent == conversation_notify.DELETED and seen["told"]:
                 seen["deleted"] = True
                 print(f"{LOG} {slug}: the user deleted the unread-mail notice; "
                       "no more reminders for it", flush=True)
                 return
+            if sent == conversation_notify.DELETED:
+                # The deleted thread told of a run that is over (none of the
+                # mails it counted stands): this run is news it did not
+                # carry, told in a thread of its own.
+                sent = seen["thread_id"] = self.notifier.open_thread(
+                    unread_title(label), text, attention=UNREAD_ATTENTION)
         else:
             sent = seen["thread_id"] = self.notifier.open_thread(
                 unread_title(label), text, attention=UNREAD_ATTENTION)
