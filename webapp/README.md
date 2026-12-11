@@ -183,9 +183,10 @@ dedicated page that lists every thread with an Active/Archived/Edits/Cowork
 filter (the same `retinue-conversations` element with the `full` attribute).
 Its tiles swipe with the chats page's rows' gesture — one implementation,
 `components/swipe-rows.js`, so the two lists cannot drift apart; the chats
-page's Unread and Read tabs opt into a full swipe left that commits beyond the
-one that reveals the tray (a row's `data-quick-left`), and into selection by
-long press, which threads do not:
+page opts into selection by long press, which threads do not (the module
+also supports a full swipe left that commits beyond the one that reveals the
+tray, a row's `data-quick-left`; no list uses it now — the chats page dropped
+it so a fast swipe cannot archive a chat by accident):
 
 | Tab | Swipe right | Swipe left (tray) |
 |---|---|---|
@@ -284,8 +285,8 @@ docstring). Pieces:
 
   | Tab | Swipe right | Swipe left |
   |---|---|---|
-  | Unread | mark read at once | uncover the tray; a full swipe (or a fling) archives at once |
-  | Read | nothing (the row does not move) | uncover the tray; a full swipe (or a fling) archives at once |
+  | Unread | mark read at once | uncover the tray |
+  | Read | nothing (the row does not move) | uncover the tray |
   | Archived | restore at once | uncover the tray |
 
   The tray offers the same actions on every tab and every channel — **Star**,

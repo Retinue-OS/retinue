@@ -1419,10 +1419,11 @@ on every chat so no client re-derives it (`group` stays what it was: the
 boolean that says a chat is a group chat).
 
 On the Chats page: three tabs, the *Unread* tab with the number of unread
-chats. **Swipe right marks as read, swipe left archives**; the tray (Star,
-Mute, and on Archived: Restore, Delete) opens by long press, right-click or
-the context-menu key. On the *Archived* tab swipe right restores and swipe
-left opens the tray, as before.
+chats. **Swipe right marks as read; swipe left only opens the tray**, and
+Archive needs a deliberate tap on it. The tray (Star, Archive, Mute, and on
+Archived: Restore, Delete) also opens by right-click or the context-menu
+key. On the *Archived* tab swipe right restores and swipe left opens the
+tray, as before.
 
 ## The gate (phase 3)
 

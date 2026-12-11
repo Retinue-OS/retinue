@@ -596,8 +596,9 @@ verdict's judgement and without a ring.
   The page sorts every chat into **Unread · Read · Archived** (see that
   section above; the *Unread* tab carries the number of unread chats, its
   rows the count of unread messages). A swipe right marks an unread chat
-  read, with an Undo; a swipe left archives it. The row's tray (long press,
-  right-click or the context-menu key) holds star, mark read (*Unread* only),
+  read, with an Undo; a swipe left uncovers the row's tray (no swipe archives
+  a chat by itself). The tray (right-click
+  or the context-menu key) holds star, mark read (*Unread* only),
   archive and mute — so a keyboard reaches what a swipe does — and on
   *Archived* star, restore, mute or unmute, and delete. Each chat has its own
   page/panel, where **Mark as read** sits under the latest inbound message.

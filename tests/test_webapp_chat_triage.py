@@ -129,7 +129,7 @@ await ok('opening it presses: the sections, the notes and the status while it so
   assert.ok(!ids(h).includes('a1'));
   assert.ok(h.includes('data-triage="again" disabled'), 'no second press while it sorts');
   // The list's own row: its swipes and tray, by the tab it is on.
-  assert.deepEqual(rowAttrs(h, 'u1'), { quick: 'read', left: 'archive' });
+  assert.deepEqual(rowAttrs(h, 'u1'), { quick: 'read', left: '' });
   assert.deepEqual(trayOf(h, 'u1'), ['star', 'read', 'archive', 'mute', 'delete']);
 });
 

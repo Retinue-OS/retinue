@@ -35,13 +35,14 @@
 // in front of the user — not a list only Ara can edit.
 //
 //   Unread tab    swipe right  mark read at once
-//                 swipe left   reveal the tray; a full swipe (or a fling)
-//                              archives at once
+//                 swipe left   reveal the tray
 //   Read tab      swipe right  nothing (there is nothing to mark)
-//                 swipe left   reveal the tray; a full swipe (or a fling)
-//                              archives at once
+//                 swipe left   reveal the tray
 //   Archived tab  swipe right  restore at once
 //                 swipe left   reveal the tray
+//
+// No swipe archives a chat at once: a full swipe (or a fling) left only
+// reveals the tray, so Archive is always a deliberate tap on it.
 //
 // The tray offers the same actions on every tab and every channel: Star ·
 // Mark read (Unread only) · Archive · Mute — on Archived, Restore · Mute or
@@ -2046,8 +2047,8 @@ class RetinueChats extends RetinueCard {
       li { margin: 0; }
       /* A swipeable row (swipe-rows.js): the link slides over the layers
          underneath — the quick action on the left (uncovered by a swipe
-         right), and on the right either Archive (uncovered by a swipe left
-         on Unread and Read) or the tray of buttons. The row needs an opaque
+         right), and on the right the tray of buttons (uncovered by a swipe
+         left; no swipe commits Archive). The row needs an opaque
          background of its own to hide them while it rests. */
       ${SWIPE_CSS}
       li.swipe { border-radius: 12px; }
@@ -2347,21 +2348,18 @@ class RetinueChats extends RetinueCard {
         spam + del);
     // The two sides of a swipe, per tab: right marks read (Unread),
     // restores (Archived) or does nothing (Read — nothing to mark); left
-    // uncovers the tray everywhere, and on Unread and Read a full swipe
-    // left archives.
+    // uncovers the tray everywhere and commits nothing, however far or fast
+    // (no data-quick-left): archiving takes a tap on the tray's button.
     const quick = { unread: 'read', archived: 'restore' }[scope] || '';
-    const quickLeft = archived ? '' : 'archive';
     const QUICK_LABEL = { read: 'Mark read', restore: 'Restore' };
     const under = !this._full ? ''
       : (quick ? `<div class="quick ${quick}" aria-hidden="true">${QUICK_LABEL[quick]}</div>` : '') +
-        (quickLeft ? `<div class="quick-left ${quickLeft}" aria-hidden="true">Archive</div>` : '') +
         `<div class="tray">${tray}</div>`;
     const people = participantsText(c);
     const picked = this._selecting && this._selected.has(c.id);
     return (this._full
       ? `<li class="swipe${failed ? ' failed' : ''}${picked ? ' selected' : ''}" data-id="${esc(c.id)}"` +
-        (quick ? ` data-quick="${quick}"` : '') +
-        (quickLeft ? ` data-quick-left="${quickLeft}"` : '') + '>'
+        (quick ? ` data-quick="${quick}"` : '') + '>'
       : '<li>') + under +
       `<a class="row${unread ? ' has-unread' : ''}${people ? ' has-people' : ''}"` +
       (this._full ? ' draggable="false" ' : ' ') +

@@ -14,9 +14,9 @@ and pins:
     archived, unread > 0 → unread, else read);
   * the tabs are a tablist, the tab choice holds across a refresh, and each
     tab has its own empty line;
-  * the swipe each row is wired for: on Unread right = mark read and left =
-    archive, on Read nothing to the right and left = archive, on Archived
-    right = restore and left = the tray (no committing left swipe), with the
+  * the swipe each row is wired for: on Unread right = mark read, on Read
+    nothing to the right, on Archived right = restore; left is the tray on
+    every tab (no committing left swipe, so no swipe archives), with the
     tray carrying what a swipe does for a keyboard;
   * a committed mark read posts `{seen}` — the row's `inbound_seq` as the
     list shows it, `{}` only where the list states none — to
@@ -316,19 +316,19 @@ await ok('the tab choice holds across a refresh', async () => {
   assert.deepEqual(rowIds(html(el)), ['r2', 'r1']);
 });
 
-await ok('swipes per tab: Unread right=read left=archive, Read left=archive only, Archived right=restore', async () => {
+await ok('swipes per tab: Unread right=read, Read nothing, Archived right=restore; no left swipe commits (it opens the tray)', async () => {
   const el = await mount(payload(LIST, COUNTS));
-  assert.deepEqual(rowAttrs(html(el), 'u1'), { quick: 'read', left: 'archive' });
+  assert.deepEqual(rowAttrs(html(el), 'u1'), { quick: 'read', left: '' });
   assert.ok(html(el).includes('<div class="quick read" aria-hidden="true">Mark read</div>'));
-  assert.ok(html(el).includes('<div class="quick-left archive" aria-hidden="true">Archive</div>'));
+  assert.ok(!html(el).includes('<div class="quick-left'), 'a full swipe left never archives');
   assert.deepEqual(trayOf(html(el), 'u1'), ['star', 'read', 'archive', 'mute', 'delete']);
   tab(el, 'read');
-  assert.deepEqual(rowAttrs(html(el), 'r1'), { quick: '', left: 'archive' });
+  assert.deepEqual(rowAttrs(html(el), 'r1'), { quick: '', left: '' });
   assert.ok(!html(el).includes('<div class="quick '), 'no right-hand-swipe layer where nothing commits');
   assert.deepEqual(trayOf(html(el), 'r1'), ['star', 'archive', 'mute', 'delete']);
   tab(el, 'archived');
   assert.deepEqual(rowAttrs(html(el), 'a1'), { quick: 'restore', left: '' });
-  assert.ok(!html(el).includes('<div class="quick-left'), 'the left swipe opens the tray here');
+  assert.ok(!html(el).includes('<div class="quick-left'), 'the left swipe opens the tray here too');
   assert.deepEqual(trayOf(html(el), 'a1'), ['star', 'restore', 'unmute', 'delete']);
 });
 
@@ -454,7 +454,7 @@ await ok('a failed read leaves the row in Unread', async () => {
   assert.deepEqual(wire.filter((w) => w.method === 'GET'), [], 'an outage is not a reason to refetch');
 });
 
-await ok('swipe left archives: the flag is posted and the row moves to Archived', async () => {
+await ok('tray Archive action: the flag is posted and the row moves to Archived', async () => {
   const el = await mount(payload(LIST, COUNTS));
   tab(el, 'read');
   el._swipe._onQuick('r1', 'archive', null);
