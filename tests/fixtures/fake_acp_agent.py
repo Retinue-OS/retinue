@@ -9,6 +9,8 @@ What it does with a prompt is named by words in the prompt itself:
   "CRASH"   exit in the middle of the turn
 Sessions it "knows" are listed in FAKE_ACP_SESSIONS (comma-separated); a
 resume of any other id is refused the way the Claude adapter refuses it.
+`session/list` names those, the one `session/new` makes and one more
+("a-thread-session") that no client of the ACP endpoint may see.
 FAKE_ACP_LOG, when set, receives every request as a JSON line."""
 import json
 import os
@@ -78,7 +80,17 @@ while True:
             send({"jsonrpc": "2.0", "id": mid, "error": {
                 "code": -32002, "message": "Resource not found",
                 "data": {"sessionId": params.get("sessionId")}}})
-    elif method == "session/set_mode":
+    elif method == "session/load":
+        # A load answers without naming the session or its mode.
+        if params.get("sessionId") in KNOWN or params.get("sessionId") == "new-session":
+            send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32002, "message": "Resource not found"}})
+    elif method == "session/list":
+        ids = sorted(KNOWN | {"new-session", "a-thread-session"})
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "sessions": [{"sessionId": i, "cwd": params.get("cwd"), "title": i} for i in ids]}})
+    elif method in ("session/set_mode", "session/delete", "logout"):
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif method == "session/prompt":
         sid = params.get("sessionId")

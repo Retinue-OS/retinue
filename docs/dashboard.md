@@ -895,7 +895,93 @@ A reply junior started and then escalated shows as live text until senior's
 re-run replaces it; the stored reply is senior's alone, as before.
 
 Not built: stopping a turn from the page, a client other than the dashboard
-attached to the same session, and background work that outlives its turn.
+attached to a thread (the ACP endpoint below gives an outside client sessions
+of its own, not the threads), and background work that outlives its turn.
+
+## The ACP endpoint
+
+*Optional: `RETINUE_ACP_ENDPOINT=1`. Off, `/acp` answers 404.*
+
+"Turns over ACP" made the gateway an ACP *client* of an agent in the
+container. The endpoint is the other direction: an ACP client on the user's
+own machine — an editor (Zed, a JetBrains IDE, Neovim, Emacs), or a script
+(`acpx`) — in front of an agent in the container. Such a client starts a
+*command* and speaks JSON-RPC on its stdio; it cannot start one in a
+container on another machine. So:
+
+- **`GET /acp`** on the dashboard's own host is upgraded to a WebSocket; each
+  text frame is one ACP message. The gateway starts the agent
+  (`RETINUE_ACP_AGENT_COMMAND`) for the connection and ends it when the
+  client goes.
+- **`scripts/acp_ws.py`** is the command the client is given. Copied to the
+  user's machine (one file, Python 3.8+, nothing to install), it connects to
+  the endpoint and bridges its stdin/stdout to it:
+
+  ```bash
+  python3 acp_ws.py --url wss://<dashboard host>/acp \
+      --cert client.pem --key client.key      # what the edge asks of a browser
+  ```
+
+  Every option also reads a variable (`RETINUE_ACP_URL`, `_CERT`, `_KEY`,
+  `_CAFILE`, `_BASIC`), so an editor's agent entry can be the bare command
+  with an `env` block. A client certificate kept as PKCS#12 is converted
+  once: `openssl pkcs12 -in client.p12 -out client.pem -nodes`.
+
+No SSH and no new port: the connection comes through the deployment's edge,
+with the credential the dashboard asks for, and the gateway accepts it only
+from the reverse proxy (`_request_from_edge`) — nothing in the container can
+open one. It also insists that `EDGE_PROXY_PEERS` names that proxy (503
+otherwise): without it the check is a heuristic another container of the
+stack would pass, which is not good enough for handing out a session. A request that carries an `Origin` is refused as well: a browser
+sends one with every WebSocket handshake and attaches the user's ambient
+credential, so another site's page could otherwise drive an agent here. An
+ACP client is no browser and sends none.
+
+**What the session is.** Claude Code in `/workspace` with everything a
+thread's turn has — `CLAUDE.md`, the chambers, the allowlisted environment
+(`session_env.py`), the deployment's default thread model, the per-agent
+model overrides — and none of a thread's proofs (no `RETINUE_THREAD_ID`, no
+user-turn token, no reply manifests). It is a session of its own, as a remote
+session in the Claude app is; it does **not** show the dashboard's threads.
+Permission questions go to the client, whose user answers them.
+
+**What a client may do** (`scripts/acp_endpoint.py`, a filter between the
+two; the client was written for an agent that runs next to it):
+
+- **The gateway says where the session runs.** The client's `cwd` is replaced
+  by `/workspace`, its MCP servers and its Claude-specific session options
+  (`_meta`: a replaced system prompt, extra CLI arguments) are dropped, and
+  its offer to serve files and terminals is withdrawn — the agent works on
+  the container's files, not the client's. File paths the client shows are
+  therefore the container's; an editor cannot open them.
+- **It sees only sessions made through the endpoint.** Their ids are kept in
+  `acp-endpoint-sessions.json` beside the session state. `session/list` is
+  filtered to them, and a request naming any other session is refused — a
+  thread's session cannot be continued behind the thread's back, and the
+  transcript of a turn that worked on a stranger's mail cannot be loaded.
+- **Only session methods pass.** `logout` — which would sign the whole
+  deployment out of Claude — `authenticate` and extension methods are
+  answered "method not found" by the gateway and never reach the agent.
+- **The permission mode is the deployment's** (`CLAUDE_PERMISSION_MODE`, as
+  for a thread's turn): each session is put into it before the client hears
+  of the session. The client can change it afterwards; it is the user's.
+
+**Limits.** Each connection is an agent process of some 250 MB for as long as
+the client keeps it open, so at most
+`RETINUE_ACP_ENDPOINT_MAX_CONNECTIONS` (2) are served and the next is
+answered 503. The gateway pings a quiet connection every 30 s and hangs up
+on a client that has answered none for three rounds (a closed laptop, a lost
+network), so it does not keep its agent and a connection. A restart of
+the container ends the connections; the sessions stay and can be loaded
+again.
+
+**Tested with** the scripted agent (`tests/test_acp_endpoint.py`) and, by
+hand, the Claude adapter driven by `acpx` through the bridge. Not tested
+through a real edge with a client certificate, nor with an editor.
+
+The endpoint is the transport a later step can reuse: with Retinue itself as
+the agent behind it, a client would see the dashboard's threads as its
+sessions. That is not built.
 
 ## Agent models (the settings page)
 

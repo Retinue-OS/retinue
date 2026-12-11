@@ -376,6 +376,10 @@ services:
       - RETINUE_THREAD_BACKEND
       - RETINUE_ACP_AGENT_COMMAND
       - RETINUE_ACP_PERMISSION_WAIT_SECONDS
+      # The ACP endpoint (GET /acp, a WebSocket): an ACP client on the
+      # owner's machine in front of a session here. Opt-in.
+      - RETINUE_ACP_ENDPOINT
+      - RETINUE_ACP_ENDPOINT_MAX_CONNECTIONS
       # Per-subagent model overrides (scripts/agent_models.py): the deployment
       # default; the dashboard's Settings › Agent models card writes the file
       # (RETINUE_AGENT_MODELS_FILE, default on the persistent /root volume).
