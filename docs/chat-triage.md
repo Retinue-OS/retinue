@@ -25,7 +25,7 @@ the triage view and starts a run:
 | **Action suggested** (*— see Ara* where follow-ups run) | the user should do or decide something | — (a row with Ara's note opens the chat on her pane) |
 | **No action — proposed archive** | nothing to do, worth keeping | **Archive all** (one Undo for the section) |
 | **No action — proposed delete** | nothing to do, nothing to keep | **Delete all** (two taps, no Undo; a mail thread's mails move to the Trash, other chats are erased for good — the armed button says which) |
-| **Not sorted** | no word yet, a failed sorting, or a message newer than the sorting | — (the next press sorts them) |
+| **Not sorted** | an unread chat with no word yet, a failed sorting, or a message newer than the sorting | — (the next press sorts them) |
 
 **A section's heading closes and opens it**, and the view remembers which are
 closed on this device — close *Action suggested* and *proposed archive* once
@@ -58,7 +58,10 @@ says what happens to them. It is armed for the rows it was armed over: a
 poll that changes the section (a chat sorted into it while the run still
 sorts, one archived elsewhere) disarms it, and the next tap arms it again for
 what is listed then — the second tap never deletes a row the first did not
-see.
+see. Once the second tap is given, the section says *Deleting… n of N* in
+place of the button until the last request has answered (moving a thread's
+mails to the Trash takes a while), so it never offers *Delete all* again
+over rows that are still being deleted.
 
 The lists are there as soon as the fast pass has answered — a minute or two
 for several dozen chats — while Ara's notes are still being written; the
@@ -94,7 +97,10 @@ two turns never work one companion and its draft at once.
 
 Why only the *Unread* tab: that is the backlog. A read chat triage sorted
 before stays in its section until it is archived, deleted or spoken in; a
-read chat it never sorted is not shown.
+read chat it never sorted is not shown, and neither is a read chat whose
+word failed or went stale (a newer message, the user's own included): *Not
+sorted* holds only what the next press sorts, so a row there never waits
+for a sorting that will not come.
 
 ## How it works
 
