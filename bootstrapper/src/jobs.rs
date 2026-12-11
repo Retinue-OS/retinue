@@ -32,15 +32,12 @@ impl Jobs {
             let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
             std::env::temp_dir().join(format!("retinue-bootstrapper-{user}/jobs"))
         };
-        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Some(parent) = dir.parent() {
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-            }
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        // The scripts in it are run: it must be this user's own, the one
+        // above it first (under /tmp anyone can make that name).
+        if let Some(parent) = dir.parent() {
+            crate::util::private_dir(parent)?;
         }
+        crate::util::private_dir(&dir)?;
         Ok(Jobs { dir })
     }
 

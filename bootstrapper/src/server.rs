@@ -1162,13 +1162,9 @@ fn upload_chamber(ctx: &Ctx, req: &mut Request, query: &str) -> ApiResult {
     let url_envs = chambers::url_envs(&doc);
     ctx.inst.check_override(&url_envs)?;
 
+    // /var/tmp is everyone's: the upload goes into a directory of our own.
     let dir = upload_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
+    util::private_dir(&dir)?;
     let zip = dir.join(format!("{name}-{}.zip", util::random_hex(4)));
     let saved = (|| -> Result<u64, ApiError> {
         let mut out = std::fs::File::create(&zip).map_err(|e| format!("{}: {e}", zip.display()))?;

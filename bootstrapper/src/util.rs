@@ -102,6 +102,32 @@ pub fn write_atomic(path: &Path, data: &str, mode: u32) -> io::Result<()> {
     result
 }
 
+/// Make `dir` a directory that only this user can enter, creating it (and
+/// what is missing above it) if need be.
+///
+/// Where others can write too (/var/tmp, /tmp) another user of the machine
+/// can make that name first: as a directory of their own, in which they read
+/// and replace what is put there, or as a link to somewhere else. Such a
+/// directory is refused rather than used.
+pub fn private_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let me: u32 = run("id", &["-u"], None)?.trim().parse().map_err(|_| "id -u printed no number".to_string())?;
+        // Not followed: a link is no directory here.
+        let meta = fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        if !meta.file_type().is_dir() || meta.uid() != me {
+            return Err(format!(
+                "{} is not a directory of this user's own (someone else made it, or it is a link): remove it and try again",
+                dir.display()
+            ));
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
 /// Seconds since the epoch.
 pub fn now() -> u64 {
     std::time::SystemTime::now()
@@ -158,6 +184,29 @@ mod tests {
             assert!(!valid_domain(bad), "{bad:?}");
         }
         assert!(!valid_domain(&format!("{}.org", "x".repeat(64))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("private-dir-test-{}", random_hex(4)));
+        let dir = base.join("a/b");
+        private_dir(&dir).expect("a new directory");
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        // One that is there and ours is taken, and closed to others.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        private_dir(&dir).expect("our own directory");
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        // A link is refused, and what it points at is left as it is.
+        let target = base.join("elsewhere");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(private_dir(&link).is_err());
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
