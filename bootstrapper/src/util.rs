@@ -86,8 +86,15 @@ pub fn write_atomic(path: &Path, data: &str, mode: u32) -> io::Result<()> {
         let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
             f.set_permissions(fs::Permissions::from_mode(mode))?;
+            // The new file keeps the owner of the one it replaces. Started
+            // through sudo on an instance that belongs to a user of its
+            // own, a .env turned root's (mode 0600) would no longer be
+            // readable to that user's `docker compose`.
+            if let Ok(old) = fs::metadata(path) {
+                let _ = std::os::unix::fs::fchown(&f, Some(old.uid()), Some(old.gid()));
+            }
         }
         #[cfg(not(unix))]
         let _ = mode;
@@ -184,6 +191,26 @@ mod tests {
             assert!(!valid_domain(bad), "{bad:?}");
         }
         assert!(!valid_domain(&format!("{}.org", "x".repeat(64))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_writes() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = std::env::temp_dir().join(format!("write-atomic-test-{}", random_hex(4)));
+        fs::create_dir_all(&base).unwrap();
+        let file = base.join(".env");
+        write_atomic(&file, "A=1\n", 0o600).expect("a new file");
+        let first = fs::metadata(&file).unwrap();
+        assert_eq!(first.permissions().mode() & 0o777, 0o600);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic(&file, "A=2\n", 0o600).expect("replacing it");
+        let second = fs::metadata(&file).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "A=2\n");
+        assert_eq!(second.permissions().mode() & 0o777, 0o600, "the mode asked for, whatever it was");
+        assert_eq!((second.uid(), second.gid()), (first.uid(), first.gid()), "the owner stays");
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 1, "no temporary file is left");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]
