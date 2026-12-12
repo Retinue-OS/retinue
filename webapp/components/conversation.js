@@ -1769,8 +1769,7 @@ class RetinueConversation extends HTMLElement {
       // distance to the bottom instead moved the whole thread with each poll.
       const stickToBottom = threadEl.scrollHeight - threadEl.scrollTop - threadEl.clientHeight < 40;
       const prevTop = threadEl.scrollTop;
-      const anchor = stickToBottom ? null : this._firstInView(threadEl);
-      const keep = anchor && anchor.anchor ? anchor : null;
+      const keep = stickToBottom ? null : this._firstInView(threadEl);
       threadEl.innerHTML = this._messagesHtml(t);
       this._threadSig = sig;
       if (stickToBottom) threadEl.scrollTop = threadEl.scrollHeight;
