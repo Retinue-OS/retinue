@@ -560,7 +560,10 @@ def _build_prompt(question: str, context: str, identity: str | None = None,
 def _run_once(prompt: str, model: str,
               escalate_flag: Path | None) -> tuple[str, str]:
     """One `claude -p` answering run on `model`. Returns ``(status, text)``."""
-    cmd = [CLAUDE_BIN, "-p", "--output-format=json"]
+    # stream-json (which -p requires --verbose for) rather than json: a
+    # session killed at TIMEOUT leaves the events it got out, so an answer it
+    # had already given can still be returned.
+    cmd = [CLAUDE_BIN, "-p", "--output-format=stream-json", "--verbose"]
     if model:
         cmd += ["--model", model]
     # Per-agent model overrides for the subagents the answer may dispatch
@@ -582,22 +585,82 @@ def _run_once(prompt: str, model: str,
     # Refresh an access token about to expire before the session starts —
     # once, under the lock every framework spawner shares (docs/claude-auth.md).
     claude_auth.ensure_fresh_credentials(log=log)
+    # A Bash call that outlives its own timeout is moved to the background by
+    # default, and `claude -p` then does not exit until that job ends: a
+    # session that had written its answer sat out the whole TIMEOUT behind a
+    # stray `grep -r /`. With background tasks disabled the call is killed at
+    # its timeout instead, and the session ends with its answer.
+    env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] = "1"
     try:
         proc = subprocess.run(cmd, cwd=WORKDIR, input=prompt, capture_output=True,
                               text=True, timeout=TIMEOUT, env=env)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        # The session may have answered and then hung on something else; the
+        # stream so far still holds that answer, so it is not thrown away.
+        salvaged = _final_text(_stream_events(exc.stdout))
+        if salvaged:
+            log(f"answering session killed after {int(TIMEOUT)}s; "
+                "returning the answer it had already given")
+            return "done", salvaged
         return "error", f"Ara did not answer within {int(TIMEOUT)}s."
     except Exception as exc:  # noqa: BLE001 — surfaced to the caller as-is
         return "error", f"Could not start the answering session: {exc}"
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()[-800:]
         return "error", f"The answering session failed: {detail or 'no output'}"
-    try:
-        payload = json.loads(proc.stdout)
-        text = (payload.get("result") or "").strip()
-    except Exception:
+    events = _stream_events(proc.stdout)
+    result = next((e for e in reversed(events) if e.get("type") == "result"), None)
+    if result is not None:
+        text = (result.get("result") or "").strip()
+    elif events:
+        text = _final_text(events)
+    else:
         text = (proc.stdout or "").strip()
     return ("done", text) if text else ("error", "Ara returned an empty answer.")
+
+
+def _stream_events(output: "str | bytes | None") -> list[dict]:
+    """Parse `--output-format=stream-json` output (one JSON event per line).
+
+    Lines that are not JSON objects are skipped: a killed session can leave
+    a truncated last line. TimeoutExpired carries bytes even with text=True.
+    """
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", "replace")
+    events = []
+    for line in (output or "").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+def _final_text(events: list[dict]) -> str:
+    """The text of the session's last assistant message, if it was final.
+
+    The CLI emits one `assistant` event per content block, so blocks are
+    grouped by message id. A message that also calls a tool is a progress
+    note ("searching the messages…"), not an answer: it yields "".
+    """
+    last_id, blocks = None, []
+    for event in events:
+        if event.get("type") != "assistant":
+            continue
+        message = event.get("message") or {}
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        mid = message.get("id")
+        if mid is None or mid != last_id:
+            last_id, blocks = mid, []
+        blocks += [b for b in content if isinstance(b, dict)]
+    if any(b.get("type") == "tool_use" for b in blocks):
+        return ""
+    return "\n\n".join(b.get("text", "").strip() for b in blocks
+                       if b.get("type") == "text" and b.get("text", "").strip())
 
 
 def _run_claude(prompt: str) -> tuple[str, str]:

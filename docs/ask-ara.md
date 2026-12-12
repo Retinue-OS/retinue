@@ -34,7 +34,10 @@ auto-denies anything the settings allowlist does not already permit. `Bash` stay
 — without it the session cannot query the life store — so the boundary is the
 allowlist plus the prompt, **not a sandbox**. It runs on the router tier and
 escalates to the frontier tier like any door turn (`docs/model-routing.md`);
-`ARA_MCP_MODEL` pins it instead. Every exchange is appended to a per-day
+`ARA_MCP_MODEL` pins it instead. The session runs with background tasks disabled
+(a Bash call past its timeout is killed, not parked, so `claude -p` exits once
+it has answered), and when `ARA_MCP_TIMEOUT` kills it anyway, a final answer
+it had already written is still returned rather than reported as a timeout. Every exchange is appended to a per-day
 dashboard thread of kind `cowork`, quietly (no unread badge, no Web Push), as an
 audit trail the user reads when curious. The user may delete that day's thread
 (the Threads page's Cowork tab); what is asked afterwards goes to a fresh one,
