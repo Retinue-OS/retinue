@@ -1534,8 +1534,10 @@ class RetinueConversation extends HTMLElement {
   _firstInView(threadEl) {
     const top = threadEl.getBoundingClientRect().top;
     for (const m of threadEl.querySelectorAll('.msg[data-ts]')) {
+      const ts = m.getAttribute('data-ts');
+      if (!ts) continue; // an old message without a time cannot be found again
       const r = m.getBoundingClientRect();
-      if (r.bottom > top + 1) return { anchor: m.getAttribute('data-ts'), offset: r.top - top };
+      if (r.bottom > top + 1) return { anchor: ts, offset: r.top - top };
     }
     return null;
   }

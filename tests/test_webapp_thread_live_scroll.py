@@ -12,7 +12,9 @@ scripted DOM that lays messages out:
 - a reader far up stays exactly where they are while the live reply grows
   and shrinks, and when the final reply replaces it;
 - the message they read stays put when one above it changes height, and a
-  message gone from the thread leaves the scroll position as it was;
+  message gone from the thread leaves the scroll position as it was; a
+  message without a time is passed over for the next; a reader inside the
+  live reply stays put as it grows;
 - a reader at the bottom still follows the reply as it is written.
 
 Standalone like the rest of the suite. Needs `node` on PATH; without it the
@@ -162,6 +164,23 @@ await ok('a reader whose message is gone stays where the thread was', () => {
   threadEl.scrollTop = 650;                  // message 3 is first in view
   show({ ...at('x'.repeat(100)), messages: messages.filter((_, i) => i !== 3) });
   assert.equal(threadEl.scrollTop, 650);
+});
+
+await ok('a reader inside the live reply stays where they are as it grows', () => {
+  show(at('x'.repeat(900)));
+  threadEl.scrollTop = 2100;                 // past the last message, in the reply
+  show(at('x'.repeat(1400)));
+  assert.equal(threadEl.scrollTop, 2100);
+});
+
+await ok('a message without a time is passed over for the next one in view', () => {
+  const old = messages.map((m, i) => (i === 2 ? { ...m, ts: '' } : m));
+  show({ ...at('x'.repeat(100)), messages: old });
+  threadEl.scrollTop = 450;                  // the untimed message 2 is first in view
+  const before = top(messages[3].ts);
+  const longer = old.map((m, i) => (i === 0 ? { ...m, text: 'm0 — and a good deal more' } : m));
+  show({ ...at('x'.repeat(100)), messages: longer });
+  assert.equal(top(messages[3].ts), before);
 });
 
 await ok('a reader at the bottom follows the reply as it is written', () => {
