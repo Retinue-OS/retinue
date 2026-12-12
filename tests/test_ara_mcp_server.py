@@ -245,6 +245,81 @@ def test_the_answering_session_inherits_no_secret():
     print("ok: the answering session gets the allowlisted environment, no secret")
 
 
+def _stream(*events):
+    return "\n".join(json.dumps(e) for e in events) + "\n"
+
+
+def _assistant(mid, *blocks):
+    return {"type": "assistant", "message": {"id": mid, "content": list(blocks)}}
+
+
+def _with_fake_run(fake):
+    real_run = mcp.subprocess.run
+    real_fresh = mcp.claude_auth.ensure_fresh_credentials
+    mcp.subprocess.run = fake
+    mcp.claude_auth.ensure_fresh_credentials = lambda **kw: None
+    try:
+        return mcp._run_once("q", "", None)
+    finally:
+        mcp.subprocess.run = real_run
+        mcp.claude_auth.ensure_fresh_credentials = real_fresh
+
+
+def test_the_session_cannot_park_a_command_in_the_background():
+    """A backgrounded Bash job keeps `claude -p` alive until TIMEOUT."""
+    cmd, kw = _capture_session("hello")
+    assert kw["env"].get("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS") == "1"
+    assert "--output-format=stream-json" in cmd and "--verbose" in cmd
+    print("ok: the answering session runs without background tasks, streaming")
+
+
+def test_the_answer_is_read_from_the_result_event():
+    out = _stream({"type": "system", "subtype": "init"},
+                  _assistant("m1", {"type": "text", "text": "Looking."},
+                             {"type": "tool_use", "name": "Bash", "input": {}}),
+                  _assistant("m2", {"type": "text", "text": "The GV is on 29 August."}),
+                  {"type": "result", "subtype": "success",
+                   "result": "The GV is on 29 August."})
+
+    class Proc:
+        returncode, stdout, stderr = 0, out, ""
+
+    assert _with_fake_run(lambda cmd, **kw: Proc()) == (
+        "done", "The GV is on 29 August.")
+    print("ok: the answer comes from the stream's result event")
+
+
+def test_a_session_killed_after_answering_keeps_its_answer():
+    """The session answered, then hung; the kill must not discard the answer."""
+    out = _stream(_assistant("m1", {"type": "tool_use", "name": "Bash", "input": {}}),
+                  _assistant("m2", {"type": "text", "text": "Anouk wants gyoza."}),
+                  _assistant("m2", {"type": "text", "text": "Andrea wants a bowl."}))
+    out = out.encode() + b'{"type": "assist'  # truncated by the kill
+
+    def fake(cmd, **kw):
+        raise mcp.subprocess.TimeoutExpired(cmd, kw["timeout"], output=out)
+
+    status, text = _with_fake_run(fake)
+    assert status == "done", text
+    assert text == "Anouk wants gyoza.\n\nAndrea wants a bowl."
+    print("ok: an answer given before the kill is returned")
+
+
+def test_a_session_killed_mid_work_is_still_an_error():
+    """A progress note next to a tool call is not an answer."""
+    out = _stream(_assistant("m1", {"type": "text", "text": "Searching the messages."},
+                             {"type": "tool_use", "name": "Bash", "input": {}}))
+
+    def fake(cmd, **kw):
+        raise mcp.subprocess.TimeoutExpired(cmd, kw["timeout"], output=out.encode())
+
+    status, text = _with_fake_run(fake)
+    assert status == "error" and "did not answer within" in text, text
+    assert _with_fake_run(lambda cmd, **kw: (_ for _ in ()).throw(
+        mcp.subprocess.TimeoutExpired(cmd, 1, output=None)))[0] == "error"
+    print("ok: a session killed while still working reports the timeout")
+
+
 def test_ask_ara_returns_the_answer_synchronously():
     real = mcp._run_claude
     mcp._run_claude = lambda prompt: ("done", "The GV is on 29 August.")
@@ -565,6 +640,10 @@ def main():
     test_forbidden_tools_are_stripped_from_the_session()
     test_the_prompt_is_fed_on_stdin_not_as_an_argument()
     test_the_answering_session_inherits_no_secret()
+    test_the_session_cannot_park_a_command_in_the_background()
+    test_the_answer_is_read_from_the_result_event()
+    test_a_session_killed_after_answering_keeps_its_answer()
+    test_a_session_killed_mid_work_is_still_an_error()
     test_ask_ara_returns_the_answer_synchronously()
     test_ask_ara_hands_back_a_job_when_slow()
     test_ask_ara_reports_a_failed_session_as_an_error()
