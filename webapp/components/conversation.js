@@ -1523,17 +1523,19 @@ class RetinueConversation extends HTMLElement {
     const threadEl = this.shadowRoot && this.shadowRoot.querySelector('.thread');
     if (!threadEl || !this.isConnected) return this._lastLoc || null;
     if (threadEl.scrollHeight - threadEl.scrollTop - threadEl.clientHeight < 40) return { bottom: true };
-    return this._firstInView(threadEl) || { bottom: true };
+    const at = this._firstInView(threadEl);
+    return at ? { anchor: at.anchor, offset: Math.round(at.offset) } : { bottom: true };
   }
 
   // The first message still (partly) in view, and how far below the thread's
-  // top it sits; null when none is (the reader is in the live reply or the
-  // status line below the last one).
+  // top it sits, unrounded (a redraw puts it back to the subpixel, so polls do
+  // not creep); null when none is (the reader is in the live reply or the
+  // status line below the last message).
   _firstInView(threadEl) {
     const top = threadEl.getBoundingClientRect().top;
     for (const m of threadEl.querySelectorAll('.msg[data-ts]')) {
       const r = m.getBoundingClientRect();
-      if (r.bottom > top + 1) return { anchor: m.getAttribute('data-ts'), offset: Math.round(r.top - top) };
+      if (r.bottom > top + 1) return { anchor: m.getAttribute('data-ts'), offset: r.top - top };
     }
     return null;
   }

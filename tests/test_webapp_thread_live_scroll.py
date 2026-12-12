@@ -11,6 +11,8 @@ scripted DOM that lays messages out:
 
 - a reader far up stays exactly where they are while the live reply grows
   and shrinks, and when the final reply replaces it;
+- the message they read stays put when one above it changes height, and a
+  message gone from the thread leaves the scroll position as it was;
 - a reader at the bottom still follows the reply as it is written.
 
 Standalone like the rest of the suite. Needs `node` on PATH; without it the
@@ -83,6 +85,7 @@ class FakeThread {
       let h = 200;
       if (live) h = Number((html.match(/live-msg"><div class="bubble"><span data-len="(\d+)"/) || [])[1]) || 0;
       else if (m[1].includes('pending-msg')) h = 60;
+      else h = 190 + Number((html.slice(m.index).match(/data-len="(\d+)"/) || [])[1] || 0) * 5;
       this.items.push({ ts: m[3] || null, h });
     }
     this.scrollTop = Math.min(this.scrollTop, Math.max(0, this.scrollHeight - this.clientHeight));
@@ -125,7 +128,7 @@ async function ok(name, fn) { await fn(); passed++; console.log('  ok  ' + name)
 
 await ok('a reader far up does not move while the live reply grows and shrinks', () => {
   show(at('x'.repeat(100)));
-  threadEl.scrollTop = 450;                // message 2, 50px into it
+  threadEl.scrollTop = 450;                // message 2 first in view
   const before = top(messages[2].ts);
   for (const n of [400, 900, 300, 1500, 50]) {
     const h0 = threadEl.scrollHeight;
@@ -140,6 +143,25 @@ await ok('nor when the turn ends and the reply replaces the live text', () => {
   show({ id: CID, title: 't', pending: false, messages: [...messages,
     { role: 'ara', text: 'done', ts: '2026-12-12T11:00:00Z' }] });
   assert.equal(threadEl.scrollTop, 450);
+});
+
+await ok('a reader keeps their message in place when one above it changes height', () => {
+  const longer = messages.map((m, i) => (i === 0 ? { ...m, text: 'm0 — and a good deal more' } : m));
+  show(at('x'.repeat(100)));
+  threadEl.scrollTop = 650;
+  const before = top(messages[3].ts);
+  show({ ...at('x'.repeat(300)), messages: longer });
+  assert.equal(top(messages[3].ts), before);
+  assert.notEqual(threadEl.scrollTop, 650, 'the thread scrolled by what grew above');
+  show(at('x'.repeat(300)));                // and back
+  assert.equal(top(messages[3].ts), before);
+});
+
+await ok('a reader whose message is gone stays where the thread was', () => {
+  show(at('x'.repeat(100)));
+  threadEl.scrollTop = 650;                  // message 3 is first in view
+  show({ ...at('x'.repeat(100)), messages: messages.filter((_, i) => i !== 3) });
+  assert.equal(threadEl.scrollTop, 650);
 });
 
 await ok('a reader at the bottom follows the reply as it is written', () => {

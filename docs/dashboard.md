@@ -820,7 +820,10 @@ chosen or explained:
 
 - **The reply shows while it is written.** `GET /conversations/<id>` carries
   `live_text` (the reply so far) and, as `pending_status`, the tool call in
-  progress. The thread page polls a pending thread every 1.5 s.
+  progress. The thread page polls a pending thread every 1.5 s. A reader at
+  the bottom follows the reply; one scrolled further up stays put — each
+  redraw puts the first message in view back where it was, so the reply
+  growing below never moves the text being read.
 - **A tool call that needs permission becomes a question in the thread**
   (`permission`: the tool, and the command, path or address in full), with
   the answers *Allow once*, *Allow <tool> in this thread* and *Deny*. A push
