@@ -1523,12 +1523,23 @@ class RetinueConversation extends HTMLElement {
     const threadEl = this.shadowRoot && this.shadowRoot.querySelector('.thread');
     if (!threadEl || !this.isConnected) return this._lastLoc || null;
     if (threadEl.scrollHeight - threadEl.scrollTop - threadEl.clientHeight < 40) return { bottom: true };
+    const at = this._firstInView(threadEl);
+    return at ? { anchor: at.anchor, offset: Math.round(at.offset) } : { bottom: true };
+  }
+
+  // The first message still (partly) in view, and how far below the thread's
+  // top it sits, unrounded (a redraw puts it back to the subpixel, so polls do
+  // not creep); null when none is (the reader is in the live reply or the
+  // status line below the last message).
+  _firstInView(threadEl) {
     const top = threadEl.getBoundingClientRect().top;
     for (const m of threadEl.querySelectorAll('.msg[data-ts]')) {
+      const ts = m.getAttribute('data-ts');
+      if (!ts) continue; // an old message without a time cannot be found again
       const r = m.getBoundingClientRect();
-      if (r.bottom > top + 1) return { anchor: m.getAttribute('data-ts'), offset: Math.round(r.top - top) };
+      if (r.bottom > top + 1) return { anchor: ts, offset: r.top - top };
     }
-    return { bottom: true };
+    return null;
   }
 
   // An approval link (/sends/…) tapped here: note which thread it was tapped
@@ -1751,14 +1762,23 @@ class RetinueConversation extends HTMLElement {
     if (sig !== this._threadSig) {
       // Preserve scroll position. Only auto-stick to bottom when the user was
       // already near the bottom before new content arrived; otherwise a
-      // background poll must not fight the user's reading/scrolling.
-      const prevBottom = threadEl.scrollHeight - threadEl.scrollTop;
-      const stickToBottom = (prevBottom - threadEl.clientHeight) < 40;
+      // background poll must not fight the user's reading/scrolling. A reader
+      // further up keeps the message they read where it was: what changes
+      // below it (a live reply growing or shrinking with every poll of a turn
+      // over ACP, the reply that replaces it) must not move it. Keeping the
+      // distance to the bottom instead moved the whole thread with each poll.
+      const stickToBottom = threadEl.scrollHeight - threadEl.scrollTop - threadEl.clientHeight < 40;
       const prevTop = threadEl.scrollTop;
+      const keep = stickToBottom ? null : this._firstInView(threadEl);
       threadEl.innerHTML = this._messagesHtml(t);
       this._threadSig = sig;
-      threadEl.scrollTop = stickToBottom ? threadEl.scrollHeight : Math.max(0, threadEl.scrollHeight - prevBottom);
-      if (!stickToBottom) threadEl.scrollTop = Math.max(threadEl.scrollTop, prevTop);
+      if (stickToBottom) threadEl.scrollTop = threadEl.scrollHeight;
+      else {
+        threadEl.scrollTop = prevTop;
+        const el = keep && Array.from(threadEl.querySelectorAll('.msg[data-ts]'))
+          .find((m) => m.getAttribute('data-ts') === keep.anchor);
+        if (el) threadEl.scrollTop += el.getBoundingClientRect().top - threadEl.getBoundingClientRect().top - keep.offset;
+      }
       this._watchSeen();
     }
     this._updatePendingStatus(t);
