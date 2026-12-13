@@ -1681,6 +1681,18 @@ TRANSCRIPT_CLEANUP_TIMEOUT = float(os.environ.get("TRANSCRIPT_CLEANUP_TIMEOUT", 
 # answering instead of correcting returns something much longer).
 TRANSCRIPT_CLEANUP_CONTEXT_MESSAGES = 6
 TRANSCRIPT_CLEANUP_MAX_GROWTH = 1.6
+# The Android app's system keyboard (ara-android#32): "Process" sends the
+# keyboard's draft here as a one-off instruction and puts the reply back into
+# the draft. Not a thread, not a session: one tool-less model call, nothing
+# kept. An explicit KEYBOARD_PROCESS_MODEL wins; otherwise the frontier tier,
+# then RETINUE_CLAUDE_MODEL, then "sonnet" (the cleanup pass's chain, one step
+# up: this rewrites what the user will send rather than repairing it).
+KEYBOARD_PROCESS_MODEL = (
+    os.environ.get("KEYBOARD_PROCESS_MODEL", "").strip()
+    or FRONTIER_MODEL or CLAUDE_MODEL or "sonnet"
+)
+KEYBOARD_PROCESS_TIMEOUT = float(os.environ.get("KEYBOARD_PROCESS_TIMEOUT", "90"))
+KEYBOARD_PROCESS_MAX_CHARS = 20000
 # Presentation lint (docs/model-routing.md, phase 4). Everything that lands in
 # a dashboard thread as an agent→user message passes through a cheap-model
 # lint that enforces the dashboard-composing form rules — reply chips for
@@ -8374,6 +8386,67 @@ def _cleanup_transcript(raw: str, thread_id: str = "") -> str:
     if not cleaned or len(cleaned) > max(80, len(raw) * TRANSCRIPT_CLEANUP_MAX_GROWTH):
         return raw
     return cleaned
+
+
+# ── Keyboard: Process ─────────────────────────────────────────────────────────
+
+_KEYBOARD_PROCESS_SYSTEM_PROMPT = (
+    "You are Ara, working inside the user's phone keyboard. The user is writing "
+    "a text in some app (a message, an e-mail, a form field) and has handed you "
+    "their draft. The draft may hold the text itself, an instruction about it, "
+    "or both (for example \"make this friendlier\", \"translate to English\", "
+    "\"answer: yes, Thursday works\").\n\n"
+    "Return the text the user wants in the field: carry out the instruction on "
+    "the text, or write the text the instruction asks for. Without an "
+    "instruction, polish the draft lightly (spelling, punctuation, names) and "
+    "keep its wording. Keep the user's language and register unless the "
+    "instruction says otherwise. The instruction itself never appears in your "
+    "output.\n\n"
+    "Output only the resulting text, ready to be typed in: no preface, no "
+    "quotes, no commentary, no Markdown unless the draft uses it."
+)
+
+
+def _keyboard_process(draft: str) -> str | None:
+    """One-off rewrite of the keyboard's draft (POST /keyboard/process).
+    None on any failure: the keyboard then keeps the draft and says so."""
+    parts = []
+    names = _dictation_names()
+    if names:
+        parts.append("Names the user may mean (use the exact spelling):\n" + ", ".join(names))
+    parts.append("The draft:\n" + draft)
+    cmd = [
+        "claude", "-p", "--output-format=json",
+        "--model", KEYBOARD_PROCESS_MODEL,
+        # Nothing resumes it, and the draft may be private: no transcript kept.
+        "--no-session-persistence",
+        # The draft is text to transform, never a task to act on: no tools,
+        # no MCP servers, no project context.
+        "--allowed-tools", "",
+        "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+        "--exclude-dynamic-system-prompt-sections",
+        "--system-prompt", _KEYBOARD_PROCESS_SYSTEM_PROMPT,
+        "--", "\n\n".join(parts),
+    ]
+    try:
+        with _worker_pool:
+            result = _run_claude(
+                cmd, capture_output=True, text=True,
+                timeout=KEYBOARD_PROCESS_TIMEOUT,
+                cwd=tempfile.gettempdir(),  # away from /workspace: no CLAUDE.md
+                env=session_env.build(model=KEYBOARD_PROCESS_MODEL),
+            )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print(f"[web-gateway] keyboard process failed: {exc}", flush=True)
+        return None
+    if result.returncode != 0:
+        print(f"[web-gateway] keyboard process exited {result.returncode}", flush=True)
+        return None
+    try:
+        text = (json.loads(result.stdout).get("result") or "").strip()
+    except (json.JSONDecodeError, AttributeError):
+        return None
+    return text or None
 
 
 # ── Presentation lint ─────────────────────────────────────────────────────────
@@ -20134,6 +20207,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.split("?", 1)[0].rstrip("/") == "/conversations/transcribe":
             self._handle_transcribe()
             return
+        if self.path.split("?", 1)[0].rstrip("/") == "/keyboard/process":
+            self._handle_keyboard_process()
+            return
         if self.path.split("?", 1)[0].rstrip("/") == "/projects/item":
             self._handle_project_write()
             return
@@ -23826,6 +23902,34 @@ class Handler(BaseHTTPRequestHandler):
         wants_cleanup = (params.get("cleanup") or ["1"])[0] != "0"
         text = _cleanup_transcript(raw_text, thread_id) if wants_cleanup else raw_text
         self._send_json(200, {"text": text, "raw_text": raw_text, "lang": lang})
+
+    def _handle_keyboard_process(self) -> None:
+        """POST /keyboard/process: the Android keyboard's "Process" button
+        (ara-android#32). Body {"text": <the draft>}; reply {"text": <what
+        replaces the draft>}. One tool-less model call (_keyboard_process): no
+        thread, no session, nothing stored, no tool that could act on what the
+        draft says. 502 when the model gave nothing; the keyboard then keeps
+        the draft. Same-origin guarded like the composer (a native caller
+        sends no Sec-Fetch-Site and is not affected)."""
+        if not self._claude_auth_same_origin():
+            self._send_json(403, {"error": "cross-site request rejected"})
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            self._send_json(400, {"error": "invalid JSON"})
+            return
+        text = payload.get("text")
+        if not isinstance(text, str) or not text.strip():
+            self._send_json(400, {"error": "empty draft"})
+            return
+        if len(text) > KEYBOARD_PROCESS_MAX_CHARS:
+            self._send_json(413, {"error": "draft too long"})
+            return
+        result = _keyboard_process(text.strip())
+        if result is None:
+            self._send_json(502, {"error": "processing failed"})
+            return
+        self._send_json(200, {"text": result})
 
     def _handle_project_write(self) -> None:
         """Save a project file edited on its dashboard page.
