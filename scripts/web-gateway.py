@@ -158,6 +158,12 @@ Agent models (Settings › Agent models; see scripts/agent_models.py):
                                          dispatchable subagent with its built-in
                                          model and the effective override, plus
                                          the offered model list (the picker's).
+  GET  /keyboard/settings             -> {"process_model", "default_model", "models"}:
+                                         the Ara keyboard's Process model (Settings ›
+                                         Instance › Ara keyboard); "" = the default.
+  POST /keyboard/settings             -> {process_model} ("" = back to the default).
+  POST /keyboard/process              -> {text} → {text}: the keyboard's Process; 429
+                                         when busy (no slot within KEYBOARD_PROCESS_WAIT).
   POST /agent-models                  -> {agent, model} pins one subagent to a
                                          model ("" = built-in); {agent, reset:
                                          true} returns it to the deployment
@@ -1684,15 +1690,22 @@ TRANSCRIPT_CLEANUP_MAX_GROWTH = 1.6
 # The Android app's system keyboard (ara-android#32): "Process" sends the
 # keyboard's draft here as a one-off instruction and puts the reply back into
 # the draft. Not a thread, not a session: one tool-less model call, nothing
-# kept. An explicit KEYBOARD_PROCESS_MODEL wins; otherwise the frontier tier,
-# then RETINUE_CLAUDE_MODEL, then "sonnet" (the cleanup pass's chain, one step
-# up: this rewrites what the user will send rather than repairing it).
-KEYBOARD_PROCESS_MODEL = (
-    os.environ.get("KEYBOARD_PROCESS_MODEL", "").strip()
-    or FRONTIER_MODEL or CLAUDE_MODEL or "sonnet"
-)
+# kept. Its model is a dashboard setting (Settings › Instance › Ara keyboard,
+# stored in KEYBOARD_SETTINGS_FILE); without one, KEYBOARD_PROCESS_MODEL, else
+# Sonnet: the offered list's Sonnet entry where there is one (a LiteLLM
+# deployment serves its own ids), else the alias "sonnet". See
+# _keyboard_process_model.
+KEYBOARD_PROCESS_MODEL = os.environ.get("KEYBOARD_PROCESS_MODEL", "").strip()
+KEYBOARD_SETTINGS_FILE = Path(os.environ.get("KEYBOARD_SETTINGS_FILE")
+                              or "/root/.retinue/keyboard-settings.json")
 KEYBOARD_PROCESS_TIMEOUT = float(os.environ.get("KEYBOARD_PROCESS_TIMEOUT", "90"))
 KEYBOARD_PROCESS_MAX_CHARS = 20000
+# Process has slots of its own, never _worker_pool's: a keyboard waiting
+# behind dashboard turns would time out on the phone while the server still
+# ran the model for nobody. A request that finds no slot within
+# KEYBOARD_PROCESS_WAIT seconds is answered 429 at once.
+KEYBOARD_PROCESS_CONCURRENCY = max(1, int(os.environ.get("KEYBOARD_PROCESS_CONCURRENCY", "2")))
+KEYBOARD_PROCESS_WAIT = float(os.environ.get("KEYBOARD_PROCESS_WAIT", "10"))
 # Presentation lint (docs/model-routing.md, phase 4). Everything that lands in
 # a dashboard thread as an agent→user message passes through a cheap-model
 # lint that enforces the dashboard-composing form rules — reply chips for
@@ -2258,6 +2271,8 @@ _worker_pool = threading.BoundedSemaphore(MAX_CONCURRENCY)
 # Deliberately NOT _worker_pool — see PRESENTATION_LINT_CONCURRENCY for why
 # sharing it deadlocks. Total `claude` processes are bounded by the sum.
 _lint_pool = threading.BoundedSemaphore(PRESENTATION_LINT_CONCURRENCY)
+# The keyboard's Process: its own slots and a capped wait (KEYBOARD_PROCESS_CONCURRENCY).
+_keyboard_pool = threading.BoundedSemaphore(KEYBOARD_PROCESS_CONCURRENCY)
 _state_lock = threading.Lock()
 _conversation_lock = threading.Lock()
 # Guards read-modify-write of the per-thread conversation-tab files.
@@ -8407,9 +8422,69 @@ _KEYBOARD_PROCESS_SYSTEM_PROMPT = (
 )
 
 
+class KeyboardBusy(Exception):
+    """No Process slot within KEYBOARD_PROCESS_WAIT: answered 429 at once."""
+
+
+def _keyboard_settings() -> dict:
+    try:
+        data = json.loads(KEYBOARD_SETTINGS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _keyboard_chosen_model() -> str:
+    """The dashboard's choice for Process ("" for none)."""
+    mid = _keyboard_settings().get("process_model")
+    return mid if isinstance(mid, str) and agent_models.valid_model_id(mid) else ""
+
+
+def _keyboard_default_model() -> str:
+    """Process's model without a dashboard choice: KEYBOARD_PROCESS_MODEL, else Sonnet."""
+    if KEYBOARD_PROCESS_MODEL:
+        return KEYBOARD_PROCESS_MODEL
+    sonnets = [m["id"] for m in _conversation_models() if "sonnet" in m["id"].lower()]
+    return sonnets[0] if sonnets else "sonnet"
+
+
+def _keyboard_process_model() -> str:
+    return _keyboard_chosen_model() or _keyboard_default_model()
+
+
+def _keyboard_settings_payload() -> dict:
+    return {"process_model": _keyboard_chosen_model(),
+            "default_model": _keyboard_default_model(),
+            "models": _conversation_models()}
+
+
+def _keyboard_write_model(model: str) -> None:
+    """Store the dashboard's Process model ("" drops the choice). Atomic."""
+    data = _keyboard_settings()
+    if model:
+        data["process_model"] = model
+    else:
+        data.pop("process_model", None)
+    KEYBOARD_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(KEYBOARD_SETTINGS_FILE.parent), prefix=".keyboard-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.replace(tmp, KEYBOARD_SETTINGS_FILE)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _keyboard_process(draft: str) -> str | None:
     """One-off rewrite of the keyboard's draft (POST /keyboard/process).
-    None on any failure: the keyboard then keeps the draft and says so."""
+    None on any failure: the keyboard then keeps the draft and says so.
+    Raises KeyboardBusy when no slot frees up within KEYBOARD_PROCESS_WAIT."""
+    model = _keyboard_process_model()
     parts = []
     names = _dictation_names()
     if names:
@@ -8417,7 +8492,7 @@ def _keyboard_process(draft: str) -> str | None:
     parts.append("The draft:\n" + draft)
     cmd = [
         "claude", "-p", "--output-format=json",
-        "--model", KEYBOARD_PROCESS_MODEL,
+        "--model", model,
         # Nothing resumes it, and the draft may be private: no transcript kept.
         "--no-session-persistence",
         # The draft is text to transform, never a task to act on: no tools,
@@ -8428,17 +8503,20 @@ def _keyboard_process(draft: str) -> str | None:
         "--system-prompt", _KEYBOARD_PROCESS_SYSTEM_PROMPT,
         "--", "\n\n".join(parts),
     ]
+    if not _keyboard_pool.acquire(timeout=KEYBOARD_PROCESS_WAIT):
+        raise KeyboardBusy()
     try:
-        with _worker_pool:
-            result = _run_claude(
-                cmd, capture_output=True, text=True,
-                timeout=KEYBOARD_PROCESS_TIMEOUT,
-                cwd=tempfile.gettempdir(),  # away from /workspace: no CLAUDE.md
-                env=session_env.build(model=KEYBOARD_PROCESS_MODEL),
-            )
+        result = _run_claude(
+            cmd, capture_output=True, text=True,
+            timeout=KEYBOARD_PROCESS_TIMEOUT,
+            cwd=tempfile.gettempdir(),  # away from /workspace: no CLAUDE.md
+            env=session_env.build(model=model),
+        )
     except (subprocess.TimeoutExpired, OSError) as exc:
         print(f"[web-gateway] keyboard process failed: {exc}", flush=True)
         return None
+    finally:
+        _keyboard_pool.release()
     if result.returncode != 0:
         print(f"[web-gateway] keyboard process exited {result.returncode}", flush=True)
         return None
@@ -20210,6 +20288,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.split("?", 1)[0].rstrip("/") == "/keyboard/process":
             self._handle_keyboard_process()
             return
+        if self.path.split("?", 1)[0].rstrip("/") == "/keyboard/settings":
+            self._handle_keyboard_settings_write()
+            return
         if self.path.split("?", 1)[0].rstrip("/") == "/projects/item":
             self._handle_project_write()
             return
@@ -23903,6 +23984,30 @@ class Handler(BaseHTTPRequestHandler):
         text = _cleanup_transcript(raw_text, thread_id) if wants_cleanup else raw_text
         self._send_json(200, {"text": text, "raw_text": raw_text, "lang": lang})
 
+    def _handle_keyboard_settings_write(self) -> None:
+        """POST /keyboard/settings: Settings › Instance › Ara keyboard. Body
+        {"process_model": <id>}; "" drops the choice (Process then runs on the
+        default, see _keyboard_default_model). The model must be on the
+        offered list, as for Agent models. Replies with the GET payload."""
+        if not self._claude_auth_same_origin():
+            self._send_json(403, {"error": "cross-site request rejected"})
+            return
+        payload = self._read_json_body()
+        model = (payload or {}).get("process_model")
+        if not isinstance(model, str):
+            self._send_json(400, {"error": "process_model is required"})
+            return
+        model = model.strip()
+        if model and not (agent_models.valid_model_id(model) and _model_offered(model, refresh=True)):
+            self._send_json(400, {"error": f"model {model!r} is not on the offered list"})
+            return
+        try:
+            _keyboard_write_model(model)
+        except OSError as exc:
+            self._send_json(500, {"error": "could not save", "detail": str(exc)})
+            return
+        self._send_json(200, _keyboard_settings_payload())
+
     def _handle_keyboard_process(self) -> None:
         """POST /keyboard/process: the Android keyboard's "Process" button
         (ara-android#32). Body {"text": <the draft>}; reply {"text": <what
@@ -23925,7 +24030,11 @@ class Handler(BaseHTTPRequestHandler):
         if len(text) > KEYBOARD_PROCESS_MAX_CHARS:
             self._send_json(413, {"error": "draft too long"})
             return
-        result = _keyboard_process(text.strip())
+        try:
+            result = _keyboard_process(text.strip())
+        except KeyboardBusy:
+            self._send_json(429, {"error": "busy"})
+            return
         if result is None:
             self._send_json(502, {"error": "processing failed"})
             return
@@ -24810,6 +24919,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if conv_path in ("/news/preferences", "/news/preferences/"):
             self._send_json(200, _news_preferences_payload())
+            return
+        if conv_path in ("/keyboard/settings", "/keyboard/settings/"):
+            # Settings › Instance › Ara keyboard: Process's model.
+            self._send_json(200, _keyboard_settings_payload())
             return
         if conv_path in ("/agent-models", "/agent-models/"):
             # Settings › Agent models: every dispatchable subagent with its

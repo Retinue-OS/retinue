@@ -3202,12 +3202,24 @@ draft may be text, an instruction about it, or both ("make this friendlier",
 It is **one tool-less model call**, like the transcript cleanup: no thread,
 no session kept (`--no-session-persistence`), no tools or MCP servers, the
 allowlisted session environment, run away from `/workspace`; the dictation
-vocabulary rides along so names come out spelled right. The model is
-`KEYBOARD_PROCESS_MODEL`, else the frontier tier, else
-`RETINUE_CLAUDE_MODEL`, else `sonnet`; `KEYBOARD_PROCESS_TIMEOUT` (90 s)
-bounds it. Refused: an empty draft (400), a longer one (413), another site's
-page (403). A run that fails or returns nothing answers 502, and the keyboard
-keeps the draft as it was.
+vocabulary rides along so names come out spelled right.
+
+**Its model** is chosen on Settings › Instance › *Ara keyboard*
+(`GET`/`POST /keyboard/settings`, `{"process_model"}`, stored in
+`KEYBOARD_SETTINGS_FILE`, default `/root/.retinue/keyboard-settings.json`;
+`""` returns to the default). The default is `KEYBOARD_PROCESS_MODEL`, else
+Sonnet: the offered list's Sonnet entry, else the alias `sonnet`. A run is
+bounded by `KEYBOARD_PROCESS_TIMEOUT` (90 s).
+
+**Its own slots.** Process never waits on the dashboard turns' worker slots:
+it has `KEYBOARD_PROCESS_CONCURRENCY` (2) of its own, and a request that finds
+none free within `KEYBOARD_PROCESS_WAIT` (10 s) is answered 429 at once,
+which the keyboard shows as busy, instead of timing out on the phone while the
+server still runs the model for nobody.
+
+Refused: an empty draft (400), a longer one (413), another site's page (403).
+A run that fails or returns nothing answers 502, and the keyboard keeps the
+draft as it was.
 
 ### Shell actions: typing on a paired device
 

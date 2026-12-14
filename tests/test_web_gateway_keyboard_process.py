@@ -58,7 +58,7 @@ def test_process_returns_the_rewritten_draft(wg):
     assert "--no-session-persistence" in cmd
     assert cmd[cmd.index("--allowed-tools") + 1] == ""
     assert "--strict-mcp-config" in cmd
-    assert cmd[cmd.index("--model") + 1] == wg.KEYBOARD_PROCESS_MODEL
+    assert cmd[cmd.index("--model") + 1] == wg._keyboard_process_model()
     prompt = cmd[-1]
     assert "answer mara: yes thursday works" in prompt and "Mara" in prompt
     assert kwargs["cwd"] != "/workspace"
@@ -92,28 +92,91 @@ def test_refusals_and_failure(wg):
     print("ok: empty, too long, cross-site refused; a failed run is a 502")
 
 
-def test_model_chain():
-    cases = [
-        ({}, "sonnet"),
-        ({"RETINUE_CLAUDE_MODEL": "qwen3.5"}, "qwen3.5"),
-        ({"RETINUE_CLAUDE_MODEL": "qwen3.5", "RETINUE_FRONTIER_MODEL": "opus"}, "opus"),
-        ({"RETINUE_FRONTIER_MODEL": "opus", "KEYBOARD_PROCESS_MODEL": "haiku"}, "haiku"),
-        ({"RETINUE_FRONTIER_MODEL": "opus", "KEYBOARD_PROCESS_MODEL": "  "}, "opus"),
-    ]
-    for i, (env, want) in enumerate(cases):
-        os.environ.pop("KEYBOARD_PROCESS_MODEL", None)
-        with tempfile.TemporaryDirectory() as td:
-            wg = base._load_gateway(Path(td) / str(i), env)
-            assert wg.KEYBOARD_PROCESS_MODEL == want, (env, wg.KEYBOARD_PROCESS_MODEL)
-    print("ok: explicit model, then frontier tier, then RETINUE_CLAUDE_MODEL, then sonnet")
+def test_busy_is_a_429_and_frees_nothing(wg):
+    """Process has slots of its own: dashboard turns holding every
+    _worker_pool slot do not delay it, and with its own slots taken a request
+    is answered 429 after the capped wait instead of queueing."""
+    spawns = base._capture_spawns(wg, json.dumps({"result": "ok"}))
+    wg.KEYBOARD_PROCESS_WAIT = 0.2
+    server, url = _serve(wg)
+    held_workers = []
+    try:
+        # Every dashboard slot taken: Process still runs.
+        while wg._worker_pool.acquire(blocking=False):
+            held_workers.append(1)
+        assert _http(url, "POST", "/keyboard/process", {"text": "hi"})[0] == 200
+        for _ in held_workers:
+            wg._worker_pool.release()
+        held_workers.clear()
+        # Its own slots taken: 429 at once, nothing spawned.
+        held = 0
+        while wg._keyboard_pool.acquire(blocking=False):
+            held += 1
+        spawns.clear()
+        assert _http(url, "POST", "/keyboard/process", {"text": "hi"})[0] == 429
+        assert spawns == []
+        for _ in range(held):
+            wg._keyboard_pool.release()
+        # And the slot is given back after a run, failed or not.
+        assert _http(url, "POST", "/keyboard/process", {"text": "hi"})[0] == 200
+        assert wg._keyboard_pool.acquire(blocking=False)
+        wg._keyboard_pool.release()
+    finally:
+        for _ in held_workers:
+            wg._worker_pool.release()
+        server.shutdown()
+    print("ok: Process does not wait behind dashboard turns; busy is a 429")
+
+
+def test_model_setting(wg):
+    """The default is Sonnet (the offered Sonnet id, else the alias),
+    KEYBOARD_PROCESS_MODEL replaces it, and the dashboard's choice wins over
+    both; a model off the offered list is refused."""
+    offered = [{"id": "claude-opus-5-5", "label": "Opus"},
+               {"id": "claude-sonnet-5", "label": "Sonnet"}]
+    wg._conversation_models = lambda force=False: offered
+    wg._model_offered = lambda mid, refresh=False: mid in {m["id"] for m in offered}
+    wg.KEYBOARD_PROCESS_MODEL = ""
+    assert wg._keyboard_process_model() == "claude-sonnet-5"
+    wg._conversation_models = lambda force=False: [{"id": "ollama/qwen3:8b", "label": "q"}]
+    assert wg._keyboard_process_model() == "sonnet"
+    wg._conversation_models = lambda force=False: offered
+    wg.KEYBOARD_PROCESS_MODEL = "claude-haiku-4-5"
+    assert wg._keyboard_process_model() == "claude-haiku-4-5"
+
+    spawns = base._capture_spawns(wg, json.dumps({"result": "ok"}))
+    server, url = _serve(wg)
+    try:
+        status, body = _http(url, "GET", "/keyboard/settings")
+        assert status == 200 and body["process_model"] == "" \
+            and body["default_model"] == "claude-haiku-4-5" and body["models"] == offered, body
+        assert _http(url, "POST", "/keyboard/settings", {"process_model": "gpt-x"})[0] == 400
+        assert _http(url, "POST", "/keyboard/settings", {})[0] == 400
+        assert _http(url, "POST", "/keyboard/settings", {"process_model": "claude-opus-5-5"},
+                     {"Sec-Fetch-Site": "cross-site"})[0] == 403
+        status, body = _http(url, "POST", "/keyboard/settings", {"process_model": "claude-opus-5-5"})
+        assert status == 200 and body["process_model"] == "claude-opus-5-5", body
+        assert json.loads(wg.KEYBOARD_SETTINGS_FILE.read_text())["process_model"] == "claude-opus-5-5"
+        assert _http(url, "POST", "/keyboard/process", {"text": "hi"})[0] == 200
+        assert spawns[-1][0][spawns[-1][0].index("--model") + 1] == "claude-opus-5-5"
+        # Back to the default.
+        status, body = _http(url, "POST", "/keyboard/settings", {"process_model": ""})
+        assert status == 200 and body["process_model"] == ""
+        assert wg._keyboard_process_model() == "claude-haiku-4-5"
+    finally:
+        server.shutdown()
+    print("ok: Process runs on Sonnet by default, the env and the dashboard choose otherwise")
 
 
 def main():
     with tempfile.TemporaryDirectory() as td:
-        wg = base._load_gateway(Path(td) / "a", {})
+        # Process's settings file in the sandbox, never /root/.retinue.
+        wg = base._load_gateway(Path(td) / "a",
+                                {"KEYBOARD_SETTINGS_FILE": str(Path(td) / "keyboard-settings.json")})
         test_process_returns_the_rewritten_draft(wg)
         test_refusals_and_failure(wg)
-    test_model_chain()
+        test_busy_is_a_429_and_frees_nothing(wg)
+        test_model_setting(wg)
     print("all web-gateway keyboard-process tests passed")
 
 
