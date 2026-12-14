@@ -61,6 +61,17 @@ const TEMPLATE = `
     <p class="hint" data-agent-models-note hidden></p>
   </section>
 
+  <section class="scard" data-keyboard-settings hidden>
+    <h2>Ara keyboard</h2>
+    <p class="hint">The model behind <em>Process</em> in the Ara keyboard of
+      the Android app: it reworks the draft (or carries out the instruction in
+      it) in one call, with no tools and nothing kept. A fast model keeps the
+      wait short.</p>
+    <label class="num-setting agent-model"><span>Process model</span>
+      <select data-keyboard-model></select></label>
+    <p class="hint" data-keyboard-note hidden></p>
+  </section>
+
   <section class="scard">
     <h2>System</h2>
     <ul class="linklist">
@@ -80,6 +91,64 @@ class RetinueInstanceSettings extends HTMLElement {
     this._wireInstance();
     this._wireFocus();
     this._wireAgentModels();
+    this._wireKeyboard();
+  }
+
+  // Ara keyboard (GET/POST /keyboard/settings): the model Process runs on.
+  // "Default" is no choice of the dashboard's (KEYBOARD_PROCESS_MODEL, else
+  // Sonnet); a choice saves on change and the card re-renders from the
+  // server's answer. Hidden when the gateway offers no model.
+  _wireKeyboard() {
+    const card = this.querySelector('[data-keyboard-settings]');
+    const select = this.querySelector('[data-keyboard-model]');
+    const note = this.querySelector('[data-keyboard-note]');
+    const render = (data) => {
+      const models = Array.isArray(data.models) ? data.models : [];
+      if (!models.length) { card.hidden = true; this._changed(); return; }
+      card.hidden = false;
+      select.replaceChildren();
+      const pick = typeof data.process_model === 'string' ? data.process_model : '';
+      const add = (value, text) => {
+        const opt = document.createElement('option');
+        opt.value = value; opt.textContent = text; opt.selected = value === pick;
+        select.appendChild(opt);
+      };
+      add('', `Default${data.default_model ? ` (${data.default_model})` : ''}`);
+      let present = !pick;
+      for (const m of models) {
+        if (m.id === pick) present = true;
+        add(m.id, m.label || m.id);
+      }
+      // A stored choice no longer offered: show it rather than lie.
+      if (!present) add(pick, pick);
+      select.disabled = false;
+      this._changed();
+    };
+    select.addEventListener('change', async () => {
+      select.disabled = true;
+      try {
+        const res = await fetch('/keyboard/settings', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ process_model: select.value }),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+        note.hidden = true;
+        render(body);
+      } catch (err) {
+        note.textContent = `Could not save: ${err.message}`;
+        note.hidden = false;
+        select.disabled = false;
+        this._changed();
+      }
+    });
+    (async () => {
+      try {
+        const res = await fetch('/keyboard/settings', { cache: 'no-store' });
+        if (!res.ok) return;
+        render(await res.json());
+      } catch (_err) { /* card stays hidden */ }
+    })();
   }
 
   // Name and colour (GET/POST /instance): each field saves on change and the
