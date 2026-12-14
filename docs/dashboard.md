@@ -3189,9 +3189,11 @@ uploads next to nothing.
 
 The Android app can be the phone's **system keyboard** (ara-android#32): its
 own draft area, a microphone, and two buttons, *Process* and *Type it in*.
-Typed text stays on the phone until Process; dictation goes to
-`POST /conversations/transcribe?cleanup=0` when the user stops recording (the
-raw transcript, since Process is where the text is reworked).
+Nothing reaches the app's field before *Type it in*. Dictation goes to
+`POST /conversations/transcribe` when the user stops recording, the same path
+as the web app's dictation (Whisper, then the cleanup pass; with no thread, the
+pass has the dictation vocabulary but no thread context). The draft itself
+reaches the instance only on Process.
 
 *Process* posts the draft to `POST /keyboard/process` (`{"text"}`, at most
 20 000 characters) and puts the reply's `{"text"}` back into the draft. The
