@@ -186,6 +186,30 @@ prompt forbids. Follow-ups become the default once the backend enforces a
 triage-turn capability that refuses those calls; until then a deployment
 that accepts the exposure opts in with a number.
 
+### Protected chats: never proposed for deletion
+
+Deleting a chat erases the **whole conversation** — on a messenger its
+ledger, media and companion at once — not the message that was judged. So a
+chat with a person is never proposed for *delete*, whoever judged it:
+
+- **protected** (`protected` on every GET /chats row, `_chat_protected`): a
+  one-to-one messenger chat, a chat the user wrote in (or an agent for them —
+  `participated`), or a chat with somebody in the address book
+  (`in_contacts`);
+- the sorting pass is told so, and whatever it answers, a protected chat's
+  `delete` is stored as `archive` with `guarded: true`
+  (`chat_triage.guard`);
+- an arrival turn's `--triage delete` on a protected chat is kept as
+  `archive` the same way (`_triage_protected`; a chat the list cannot place
+  counts as protected — a wrong *archive* costs a swipe, a wrong *delete* a
+  conversation);
+- the page lists a stored `delete` word on a protected chat under *proposed
+  archive*, which covers words stored before the guard.
+
+The user's own press still deletes any chat. This is step 1 of issue #505
+(Desk / Shelf / Bin), which replaces deletion from triage with a Bin that
+keeps everything for a grace period.
+
 ### Arrival turns
 
 A message from a VIP or from a sender with a standing instruction already

@@ -10931,6 +10931,17 @@ def _chats_agent_wrote() -> frozenset:
         return _chats_agent_wrote_known(pairs, now)
 
 
+def _chat_protected(summary: dict) -> bool:
+    """Whether triage must never propose this chat for deletion
+    (chat_triage.guard): a one-to-one messenger chat, a chat the user wrote
+    in (or an agent for them), or a chat with somebody in the address book.
+    ``summary`` is the chat's ChatSummary, with `participated` and
+    `in_contacts` already stated."""
+    if summary.get("participated") or summary.get("in_contacts"):
+        return True
+    return not _is_mail(summary.get("channel")) and not summary.get("group")
+
+
 def _chat_in_contacts(doc: dict, channel: str, key: str, described: dict,
                       book: _AddressBook, account: str | None) -> bool:
     """Is this chat with somebody in the address book? — the Chats page's
@@ -11247,6 +11258,11 @@ def _chats_payload() -> dict:
             "in_contacts": _chat_in_contacts(doc, channel, key, described, book, account),
             **people,
         }
+        # `protected`: a chat with a person — one-to-one on a messenger, one
+        # the user took part in, or one with somebody in the address book.
+        # Triage never proposes such a chat for deletion (chat_triage.guard,
+        # issue #505): deleting erases the whole conversation.
+        summary["protected"] = _chat_protected(summary)
         # `in_focus`: the mode in force admits it (null: not known). Asked
         # of the finished row, which is what the attention item is built of.
         summary["in_focus"] = _chat_in_focus(summary, doc, focus_mode, focus_profile)
@@ -11668,7 +11684,11 @@ _TRIAGE_SCALE = (
     "user should do or decide something (answer, pay, sign, confirm, meet a "
     "deadline; also when you staged a reply that still needs their send "
     "press); `archive` — nothing to do, worth keeping; `delete` — nothing to "
-    "do, nothing worth keeping. The --triage-note is one short sentence for "
+    "do, nothing worth keeping, for advertising and automated notices only. "
+    "Deleting erases the WHOLE chat, not this message: never give `delete` "
+    "for a chat with a person (a contact, a one-to-one messenger chat, anyone "
+    "the user has written to) — a thank-you that needs nothing is `archive`; "
+    "the gateway turns such a `delete` into `archive` anyway. The --triage-note is one short sentence for "
     "the row, in the language of the chat: what it is and, for action, what "
     "the user should do. ")
 
@@ -13074,6 +13094,21 @@ def _parse_triage_verdict(payload: dict) -> dict | None:
     return {"bucket": bucket, "note": " ".join(note.split())[:chat_triage.NOTE_CHARS]}
 
 
+def _triage_protected(chat_id: str) -> bool:
+    """Whether one chat is protected from a delete proposal (_chat_protected).
+    Where the list cannot say — the store away, the chat not on it — it is
+    taken as protected: a word that should have been *delete* and is kept as
+    *archive* costs the user a swipe; the other way round can cost them a
+    conversation."""
+    try:
+        summary = _chat_summary(chat_id)
+    except Exception as exc:  # noqa: BLE001 - see the docstring
+        print(f"[web-gateway] chat triage: cannot tell whether {chat_id} is "
+              f"protected ({exc}); taking it as protected", flush=True)
+        return True
+    return True if summary is None else bool(summary.get("protected"))
+
+
 def _triage_from_arrival(chat_id: str, record: dict, reply: str | None, *,
                          partial: bool = False) -> None:
     """Write a completed arrival turn's triage word into the triage store
@@ -13107,7 +13142,8 @@ def _triage_from_arrival(chat_id: str, record: dict, reply: str | None, *,
     try:
         _TRIAGE_STORE.put_arrival(chat_id, chat_triage.arrival_entry(
             triage["bucket"], triage.get("note") or "", max(places),
-            attention_store.markup_words(reply) if reply else None))
+            attention_store.markup_words(reply) if reply else None,
+            protected=_triage_protected(chat_id)))
     except OSError as exc:
         print(f"[web-gateway] chat triage: could not keep the arrival's word for "
               f"{chat_id} ({exc})", flush=True)
@@ -16775,7 +16811,8 @@ def _triage_start(again: bool, feedback=None) -> tuple[int, dict]:
         listed = {c["id"] for c in chats}
         _TRIAGE_STORE.prune(lambda cid: cid in listed or (
             cid not in merged_away and _CHAT_STATE.exists(cid)))
-    scope = [{"id": c["id"], "seq": c.get("inbound_seq"), "replied": _triage_replied(c)}
+    scope = [{"id": c["id"], "seq": c.get("inbound_seq"), "replied": _triage_replied(c),
+              "protected": bool(c.get("protected"))}
              for c in chats if c.get("list_group") == "unread"]
     started = _TRIAGE.start(scope, again=again)
     return (202 if started.get("started") else 200), {**started, **_triage_payload()}

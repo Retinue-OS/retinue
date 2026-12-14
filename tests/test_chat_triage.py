@@ -466,6 +466,26 @@ def test_an_arrival_word_never_replaces_an_entry_for_a_newer_message():
         assert store.put_arrival("b", ct.arrival_entry("archive", "new chat", 1))
 
 
+def test_a_protected_chat_is_never_proposed_for_deletion():
+    """Issue #505: deleting erases a whole chat, so a chat with a person is
+    proposed for archive at most — by the sorting and by an arrival turn."""
+    assert ct.guard("delete", True) == ("archive", True)
+    assert ct.guard("delete", False) == ("delete", False)
+    assert ct.guard("action", True) == ("action", False)
+    with tempfile.TemporaryDirectory() as d:
+        store = ct.TriageStore(Path(d) / "t.json")
+        r, _calls = _runner(store, {"person": "delete", "ad": "delete"})
+        r.start([{"id": "person", "seq": 1, "protected": True}, {"id": "ad", "seq": 1}])
+        r.join(10)
+        snap = store.snapshot()["entries"]
+        assert snap["person"]["bucket"] == "archive" and snap["person"]["guarded"] is True
+        assert snap["ad"]["bucket"] == "delete" and "guarded" not in snap["ad"]
+    e = ct.arrival_entry("delete", "thanks for the transfer", 3, protected=True)
+    assert e["bucket"] == "archive" and e["guarded"] is True
+    assert ct.arrival_entry("delete", "ad", 3)["bucket"] == "delete"
+    assert "Never for a chat with a real" in ct.build_prompt([digest("x", "hi")])
+
+
 if __name__ == "__main__":
     t0 = time.time()
     test_prompt_numbers_and_escapes_every_chat()
@@ -487,4 +507,5 @@ if __name__ == "__main__":
     test_an_arrival_turns_word_stands_until_a_newer_message()
     test_a_sorting_never_overwrites_an_arrival_word_in_one_write()
     test_an_arrival_word_never_replaces_an_entry_for_a_newer_message()
+    test_a_protected_chat_is_never_proposed_for_deletion()
     print(f"all chat-triage tests passed ({time.time() - t0:.1f}s)")

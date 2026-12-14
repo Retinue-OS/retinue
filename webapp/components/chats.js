@@ -1431,6 +1431,11 @@ class RetinueChats extends RetinueCard {
         // the view like any read chat never sorted; still unread, the next
         // press sorts it again.
         if (listGroup(c) === 'unread') out.unsorted.push({ chat: c, entry: e, why: 'You wrote in it since it was sorted.' });
+      } else if (e.bucket === 'delete' && c.protected) {
+        // A chat with a person is never proposed for deletion (issue #505):
+        // deleting erases the whole conversation. The gateway keeps such a
+        // word as archive; this catches one stored before it did.
+        out.archive.push({ chat: c, entry: e });
       } else {
         out[e.bucket].push({ chat: c, entry: e });
       }

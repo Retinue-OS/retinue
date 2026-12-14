@@ -33,6 +33,13 @@ Buckets:
     action   the user should do or decide something (Ara's note says what)
     archive  nothing to do, worth keeping
     delete   nothing to do, nothing worth keeping
+
+**Protected chats** (issue #505): a chat with a person — a one-to-one
+messenger chat, a chat the user has written in, a chat with somebody in the
+address book — is never proposed for deletion, whatever a model answered.
+Deleting a chat erases its whole history, not the message that was judged;
+for such a chat the most a sorting may propose is *archive* (``guard``). The
+user's own press still deletes anything.
 """
 from __future__ import annotations
 
@@ -48,6 +55,15 @@ from pathlib import Path
 from typing import Callable
 
 BUCKETS = ("action", "archive", "delete")
+
+
+def guard(bucket: str | None, protected: bool) -> tuple[str | None, bool]:
+    """The bucket a sorting may propose for a chat: ``delete`` becomes
+    ``archive`` for a protected chat (see the module docstring). Returns the
+    bucket and whether it was changed."""
+    if protected and bucket == "delete":
+        return "archive", True
+    return bucket, False
 
 # Bounds of what one chat contributes to a prompt: the newest messages that
 # need judging, each cut to MESSAGE_CHARS, all of them to CHAT_CHARS.
@@ -87,7 +103,9 @@ sent themselves is marked from="me"). Put every chat in exactly one bucket:
   may want to find again.
 - "delete": nothing to do and nothing worth keeping — advertising and
   promotions, expired or routine notifications, social-media alerts,
-  surveys, anything plainly unsolicited.
+  surveys, anything plainly unsolicited. Never for a chat with a real
+  person: deleting erases the whole conversation, not this message — a
+  personal message that needs nothing is "archive".
 
 When unsure between action and another bucket, choose action. When unsure
 between archive and delete, choose archive.
@@ -378,12 +396,17 @@ def from_arrival(entry: dict | None, seq) -> bool:
     return is_fresh(entry, seq) and entry.get("source") == "arrival"
 
 
-def arrival_entry(bucket: str, note: str, seq: int, reply: str | None = None) -> dict:
+def arrival_entry(bucket: str, note: str, seq: int, reply: str | None = None, *,
+                  protected: bool = False) -> dict:
     """The entry an arrival turn's triage verdict leaves (docs/chat-triage.md,
     "Arrival turns"): its bucket and note for the message count it judged, and
-    the turn's own reply in the companion as Ara's note on the row."""
+    the turn's own reply in the companion as Ara's note on the row. A
+    ``protected`` chat's ``delete`` is kept as ``archive`` (``guard``)."""
+    bucket, guarded = guard(bucket, protected)
     entry = {"bucket": bucket, "note": _cut(" ".join(str(note or "").split()), NOTE_CHARS)[0],
              "reply": False, "seq": seq, "at": _now(), "run": "arrival", "source": "arrival"}
+    if guarded:
+        entry["guarded"] = True
     words = " ".join(str(reply or "").split())
     if words:
         entry["followup"] = {"state": "done", "finished": entry["at"],
@@ -470,9 +493,10 @@ class TriageRunner:
             return self._running or self._open > 0
 
     def start(self, chats: list[dict], *, again: bool = False) -> dict:
-        """Start a run over ``chats`` (``[{id, seq, replied?}]``, the chats in
-        scope, newest first; ``replied``: the stamp of the user's own message
-        where it is the chat's newest). A chat whose stored result is fresh is skipped unless
+        """Start a run over ``chats`` (``[{id, seq, replied?, protected?}]``,
+        the chats in scope, newest first; ``replied``: the stamp of the user's
+        own message where it is the chat's newest; ``protected``: a chat with
+        a person, never proposed for deletion — ``guard``). A chat whose stored result is fresh is skipped unless
         ``again``. Returns ``{started, total, skipped}``; ``started`` False
         while a run is sorting or its follow-ups still work (the caller
         shows that run)."""
@@ -570,8 +594,11 @@ class TriageRunner:
                                if answer is not None else "the sorting did not complete",
                                counted, count_lock)
                 continue
-            entry = {"bucket": v["bucket"], "note": v["note"], "reply": v["reply"],
+            bucket, guarded = guard(v["bucket"], bool(c.get("protected")))
+            entry = {"bucket": bucket, "note": v["note"], "reply": v["reply"],
                      "seq": c.get("seq"), "at": _now(), "run": run_id}
+            if guarded:
+                entry["guarded"] = True
             if from_arrival(self.store.entry(c["id"]), c.get("seq")):
                 # An arrival turn judged this very message while the batch ran:
                 # its word stands over the quick pass's (and the write below

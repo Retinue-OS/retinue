@@ -649,6 +649,16 @@ def test_chat_list_filter_facts(base, wg):
     for cid in (CHAT1, CHAT2):
         assert rows[cid]["participated"] is False and rows[cid]["in_contacts"] is False, rows[cid]
         assert isinstance(rows[cid]["in_focus"], bool), rows[cid]
+        # One-to-one messenger chats: protected from a delete proposal
+        # (issue #505) even with nobody in the book and no reply.
+        assert rows[cid]["protected"] is (not rows[cid]["group"]), rows[cid]
+    # Protected: a person — 1:1 messenger, participated, or in the book. A
+    # mail thread or group nobody took part in, with nobody known, is not.
+    assert wg._chat_protected({"channel": "signal", "group": False}) is True
+    assert wg._chat_protected({"channel": "signal", "group": True}) is False
+    assert wg._chat_protected({"channel": "email", "group": False}) is False
+    assert wg._chat_protected({"channel": "email", "participated": True}) is True
+    assert wg._chat_protected({"channel": "email", "in_contacts": True}) is True
     assert {"id", "name", "label", "admits_all"} <= set(body["focus"]), body["focus"]
     assert body["focus"]["admits_all"] is False
 

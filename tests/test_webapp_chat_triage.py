@@ -157,6 +157,20 @@ await ok('the poll: buckets, Ara\'s note escaped, not sorted with reasons, the l
   assert.equal(el._triTimer, null, 'nothing open: no further poll');
 });
 
+await ok('a delete word on a protected chat is shown as archive (issue #505)', async () => {
+  const list = LIST.map((c) => (c.id === 'u3' ? { ...c, protected: true } : c));
+  const el = await mount(payload(list));
+  await openTriage(el);
+  el._pollTriage();
+  takeTri('GET', 'the poll').answer(JSON.parse(JSON.stringify(DONE)));
+  await settle();
+  takeList().answer(payload(list));
+  await settle();
+  const h = html(el);
+  assert.deepEqual(ids(sectionOf(h, 'archive')), ['u2', 'u3'], h);
+  assert.ok(!h.includes('tri-sec delete'), 'no delete section for a person');
+});
+
 await ok('Not sorted holds only what the next press sorts: unread chats, stale or failed', async () => {
   const list = LIST.map((c) => ({ ...c, last: c.last ? { ...c.last } : c.last }));
   list.push(chat('r2', { unread: 0, list_group: 'read', inbound_seq: 6 }));
