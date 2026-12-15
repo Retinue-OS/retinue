@@ -826,6 +826,10 @@ class RetinueChatPage extends HTMLElement {
     // and draft, its model picker, its polling, its dictation and its
     // read-aloud — belongs to <retinue-conversation> (see _companionHtml).
     this._companionId = '';
+    // The companions the user closed with the cross (issue #505): their
+    // summary lines, most recently closed first — [{id, summary, unread}].
+    this._closed = [];
+    this._placing = false;     // a close or open is on the wire
     this._pane = 'chat';       // chat | companion (phone pane indicator)
     this._draft = '';          // chat composer text
     this._draftByAra = false;  // composer holds the staged agent draft
@@ -1038,6 +1042,7 @@ class RetinueChatPage extends HTMLElement {
         if (!id) return;
         this._companionId = String(id);
         if (this._chat) this._chat.companion = this._companionId;
+        this._refreshCloseBtn();
       });
     }
     this._watchKeyboard();
@@ -1209,6 +1214,8 @@ class RetinueChatPage extends HTMLElement {
       // actually says something — the element mints it on that first turn
       // (see _companionHtml).
       this._companionId = this._chat.companion || '';
+      this._closed = Array.isArray(this._chat.companions_closed)
+        ? this._chat.companions_closed.filter((c) => c && typeof c === 'object' && c.id) : [];
       this._seen = new Set(this._messages.map((m) => m.id));
       // The sends still waiting for approval, whoever queued them: shown at
       // the thread's end on every load, so a reload does not lose them.
@@ -1487,6 +1494,13 @@ class RetinueChatPage extends HTMLElement {
       // be on its way", then what it did and flagged — updates its own line
       // in place; a send since then retires it (_instructedFresh).
       if (doc.chat) this._chat.instructed = doc.chat.instructed || null;
+      if (doc.chat && Array.isArray(doc.chat.companions_closed) && !this._placing) {
+        const next = doc.chat.companions_closed.filter((c) => c && typeof c === 'object' && c.id);
+        if (JSON.stringify(next) !== JSON.stringify(this._closed)) {
+          this._closed = next;
+          this._refreshClosed();
+        }
+      }
       this._refreshInstructed();
       this._ensurePreview();
     } catch (_err) {
@@ -3563,6 +3577,7 @@ class RetinueChatPage extends HTMLElement {
       `<p class="comp-help" id="comp-help" data-comp-help${this._helpOpen ? '' : ' hidden'}>Ara reads this chat and writes ` +
       `replies into its draft &mdash; you read the draft in the chat&rsquo;s composer, change what ` +
       `you like, and your send press is what sends it.</p>` +
+      `<div class="comp-closed-wrap" data-comp-closed-wrap>${this._closedHtml()}</div>` +
       this._companionHtml() +
       `</section></div>`;
   }
@@ -3596,7 +3611,80 @@ class RetinueChatPage extends HTMLElement {
       `<span class="comp-who">Ara</span>` +
       `<button type="button" class="help-btn" data-comp-help-btn aria-controls="comp-help" ` +
       `aria-expanded="${!!this._helpOpen}" title="What is this pane?" aria-label="What is this pane?">?</button>` +
-      `</span></retinue-conversation>`;
+      `</span><button type="button" slot="bar-end" class="comp-close" data-comp-close ` +
+      `title="Close this conversation: it stays above, one tap away" aria-label="Close this conversation"` +
+      `${this._companionId ? '' : ' hidden'}>&#10005;</button></retinue-conversation>`;
+  }
+
+  // The companions the user closed (issue #505): one summary line each, the
+  // most recently closed first, at the top of the pane — a list of limited
+  // height that scrolls once it holds more. Nothing is shown until one has
+  // been closed. A click makes that one the open conversation.
+  _closedHtml() {
+    if (!this._closed.length) return '';
+    return `<ul class="comp-closed" aria-label="Closed conversations with Ara">` +
+      this._closed.map((c) => `<li><button type="button" class="comp-closed-row${c.unread ? ' unread' : ''}" ` +
+        `data-comp-open="${esc(c.id)}" title="Open this conversation again">` +
+        `<span class="comp-closed-sum">${esc(c.summary || 'Conversation with Ara')}</span>` +
+        (c.pending ? '<span class="comp-closed-mark" aria-label="Ara is working">&#8230;</span>'
+          : c.unread ? '<span class="comp-closed-mark dot" aria-label="Unread reply"></span>' : '') +
+        `</button></li>`).join('') +
+      `</ul>`;
+  }
+
+  _refreshClosed() {
+    const wrap = this.shadowRoot && this.shadowRoot.querySelector('[data-comp-closed-wrap]');
+    if (!wrap) return;
+    wrap.innerHTML = this._closedHtml();
+    this._bindClosed();
+  }
+
+  _bindClosed() {
+    const root = this.shadowRoot;
+    if (!root) return;
+    root.querySelectorAll('[data-comp-open]').forEach((b) =>
+      b.addEventListener('click', () => this._placeCompanion('open', b.getAttribute('data-comp-open'))));
+  }
+
+  // The cross (close) and a click on a closed one (open): the server swaps
+  // them (POST /chats/<id>/companion/close|open) and answers the panel; the
+  // element is pointed at the open one — none after a close, so the next
+  // question starts a fresh conversation, as the pane is before anything is
+  // said.
+  async _placeCompanion(action, id) {
+    if (this._placing) return;
+    this._placing = true;
+    try {
+      const res = await fetch(`/chats/${encodeURIComponent(this._id)}/companion/${action}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(action === 'open' ? { id } : {}),
+      });
+      const doc = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (Array.isArray(doc.companions_closed)) this._closed = doc.companions_closed;
+        this._refreshClosed();
+        return;
+      }
+      this._companionId = doc.companion || '';
+      if (this._chat) this._chat.companion = this._companionId || null;
+      this._closed = Array.isArray(doc.companions_closed) ? doc.companions_closed : [];
+      this._refreshClosed();
+      const el = this._companionEl();
+      if (el) {
+        if (this._companionId) el.setAttribute('conversation-id', this._companionId);
+        else el.removeAttribute('conversation-id');
+      }
+      this._refreshCloseBtn();
+    } catch (_err) {
+      // Offline: nothing moved; the next press tries again.
+    } finally {
+      this._placing = false;
+    }
+  }
+
+  _refreshCloseBtn() {
+    const btn = this.shadowRoot && this.shadowRoot.querySelector('[data-comp-close]');
+    if (btn) btn.hidden = !this._companionId;
   }
 
   // The element, while it is on screen.
@@ -4845,6 +4933,9 @@ class RetinueChatPage extends HTMLElement {
     this._bindMenu();
     const min = root.querySelector('[data-minimize]');
     if (min) min.addEventListener('click', () => this._minimize());
+    this._bindClosed();
+    const close = root.querySelector('[data-comp-close]');
+    if (close) close.addEventListener('click', () => this._placeCompanion('close'));
     const help = root.querySelector('[data-comp-help-btn]');
     if (help) {
       help.addEventListener('click', () => {
@@ -6560,6 +6651,27 @@ const CSS = `
   .comp-help { flex: none; margin: 8px 2px 6px; color: var(--muted, #8b93a3); font-size: .78rem;
                line-height: 1.4; }
   .comp-help[hidden] { display: none; }
+  /* The closed companions (issue #505): summary lines above the open one, a
+     list of limited height that scrolls when there are more. */
+  .comp-closed-wrap { flex: none; }
+  .comp-closed { list-style: none; margin: 0 0 6px; padding: 0; max-height: 9.5rem; overflow-y: auto;
+                 border-bottom: 1px solid var(--line, rgba(231, 235, 242, .08)); }
+  .comp-closed-row { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
+                     background: transparent; border: 0; color: var(--muted, #8b93a3); font: inherit;
+                     font-size: .82rem; padding: 7px 4px; cursor: pointer; border-radius: 6px;
+                     -webkit-tap-highlight-color: transparent; }
+  .comp-closed-row:hover, .comp-closed-row:focus-visible { background: rgba(110, 168, 254, .08);
+                                                           color: var(--text, #e7ebf2); }
+  .comp-closed-row.unread { color: var(--text, #e7ebf2); font-weight: 600; }
+  .comp-closed-sum { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .comp-closed-mark { flex: none; }
+  .comp-closed-mark.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent, #6ea8fe); }
+  .comp-close { flex: none; width: 28px; height: 28px; border-radius: 50%; background: transparent;
+                border: 0; color: var(--muted, #8b93a3); cursor: pointer; font: inherit; font-size: .9rem;
+                padding: 0; display: inline-flex; align-items: center; justify-content: center;
+                -webkit-tap-highlight-color: transparent; }
+  .comp-close:hover, .comp-close:focus-visible { color: var(--text, #e7ebf2); }
+  .comp-close[hidden] { display: none; }
   @media ${WIDE_FRAME} {
     .panes { overflow-x: visible; scroll-snap-type: none; }
     .pane-chat { flex: 1 1 auto; }

@@ -431,6 +431,12 @@ Messenger chats (the deterministic chat mirror; see scripts/chat_state.py):
                                          only reconciled (nothing read; the
                                          draft cleared only where it still
                                          holds that press's words).
+  POST /chats/<id>/companion/close    -> the side panel's cross (issue #505):
+                                         the open companion is closed to its
+                                         summary line (or goes, if empty);
+                                         answers {companion, companions_closed}.
+  POST /chats/<id>/companion/open     -> body {id}: a closed companion is the
+                                         open one again, the open one closed.
   POST /chats/<id>/companion          -> {"id"} the chat's companion thread —
                                          the conversation where the user works
                                          out a reply with Ara. Creates it on
@@ -5080,6 +5086,67 @@ def _conv_mail_send_note(chat_id: str, doc: dict) -> list[str]:
     return lines
 
 
+# The companion side panel (issue #505): the user closes a companion with its
+# cross, and it collapses to one summary line above the open one. Ara writes
+# that line as the last line of every companion reply, where it costs no
+# extra model call; the gateway takes it off the reply (_companion_summary_take)
+# and keeps it on the thread as `summary`. A thread with none yet shows its
+# first question (_companion_summary).
+COMPANION_SUMMARY_NOTE = (
+    "End every reply in this thread with one last line of its own, "
+    "[[summary: …]] — at most twelve words saying what this conversation "
+    "with the user is about so far, in the user's language (e.g. "
+    "[[summary: Reply to the invoice reminder, asked for a later date]]). "
+    "It is not shown in your reply: it becomes the line this conversation "
+    "collapses to when the user closes it.")
+_COMPANION_SUMMARY_RE = re.compile(r"\n?[ \t]*\[\[\s*summary\s*:\s*([^\]\n]{1,300}?)\s*\]\][ \t]*\s*$",
+                                   re.IGNORECASE)
+COMPANION_SUMMARY_MAX = 120
+
+
+def _companion_summary_take(reply: str) -> tuple[str, str | None]:
+    """``(reply without its summary line, the summary or None)``."""
+    m = _COMPANION_SUMMARY_RE.search(reply or "")
+    if m is None:
+        return reply, None
+    summary = " ".join(m.group(1).split())[:COMPANION_SUMMARY_MAX]
+    return reply[:m.start()].rstrip(), summary or None
+
+
+def _companion_summary(conv: dict) -> str:
+    """The line a closed companion collapses to: Ara's latest summary, else
+    the user's first question there, else the thread's title."""
+    if conv.get("summary"):
+        return str(conv["summary"])
+    for m in conv.get("messages") or []:
+        if m.get("role") == "user" and str(m.get("text") or "").strip():
+            text = " ".join(str(m["text"]).split())
+            return text if len(text) <= COMPANION_SUMMARY_MAX else text[:COMPANION_SUMMARY_MAX - 1] + "…"
+    return str(conv.get("title") or "")
+
+
+def _conv_has_exchange(conv: dict | None) -> bool:
+    """Whether a companion holds anything but its opening line: a message of
+    the user's or a reply. An empty one is not kept when closed."""
+    msgs = (conv or {}).get("messages") or []
+    return any(m.get("role") in ("user", "assistant") for m in msgs) or len(msgs) > 1
+
+
+def _chat_companions_closed(doc: dict) -> list[dict]:
+    """The chat's closed companions, most recently closed first, as the side
+    panel lists them: ``[{id, summary, updated, unread}]``; threads that are
+    gone are left out."""
+    out = []
+    for cid in doc.get("companions_closed") or []:
+        conv = _load_conv(str(cid))
+        if conv is None:
+            continue
+        out.append({"id": conv["id"], "summary": _companion_summary(conv),
+                    "updated": conv.get("updated"), "unread": bool(conv.get("unread")),
+                    "pending": bool(conv.get("pending"))})
+    return out
+
+
 def _conv_chat_note(conv: dict) -> str:
     """Context block for a messenger chat's companion thread.
 
@@ -5265,6 +5332,7 @@ def _conv_chat_note(conv: dict) -> str:
         # A mail thread has an outbound path of its own; what follows for a
         # messenger chat — no send at all, and why — is not true of it.
         lines.extend(_conv_mail_send_note(chat_id, doc))
+        lines.append(COMPANION_SUMMARY_NOTE)
         return "\n\n[Context: " + "\n\n".join(lines) + "]"
     lines.append(
         "You do not send, under any circumstances, and this is not a "
@@ -5287,6 +5355,7 @@ def _conv_chat_note(conv: dict) -> str:
         "briefings to the owner. This chat has exactly one correct outbound "
         "path and it is the user's press on the draft you staged."
     )
+    lines.append(COMPANION_SUMMARY_NOTE)
     return "\n\n[Context: " + "\n\n".join(lines) + "]"
 
 
@@ -5684,6 +5753,11 @@ def _conv_worker(cid: str, session_key: str, *, arrival: str | None = None,
             with _state_lock:
                 _reset_session_keys.discard(session_key)
         return False
+    summary = None
+    if (_load_conv(cid) or {}).get("kind") == "companion":
+        reply, summary = _companion_summary_take(reply)
+        if summary:
+            _conv_set_flags(cid, summary=summary)
     conv = _conv_add_message(cid, "assistant", reply, unread=True,
                              pending=bool(still_running),
                              stored_attachments=reply_atts,
@@ -9418,6 +9492,7 @@ _CHAT_SEND_RE = re.compile(r"^/chats/([^/]+)/send/?$")
 _CHAT_REPLY_PREVIEW_RE = re.compile(r"^/chats/([^/]+)/reply-preview/?$")
 _CHAT_PENDING_DISMISS_RE = re.compile(r"^/chats/([^/]+)/pending/([A-Za-z0-9_-]{1,64})/dismiss/?$")
 _CHAT_COMPANION_RE = re.compile(r"^/chats/([^/]+)/companion/?$")
+_CHAT_COMPANION_PLACE_RE = re.compile(r"^/chats/([^/]+)/companion/(close|open)/?$")
 _CHAT_CONTACT_RE = re.compile(r"^/chats/([^/]+)/contact/?$")
 _CONTACT_RE = re.compile(r"^/contacts/([^/]+)/?$")
 _INTERNAL_CHAT_DRAFT_RE = re.compile(r"^/internal/chats/([^/]+)/draft/?$")
@@ -11363,6 +11438,9 @@ def _chats_payload() -> dict:
             # This chat's companion conversation, or null until one is asked
             # for — see POST /chats/<id>/companion.
             "companion": doc.get("companion"),
+            # The companions the user closed, most recently first (the side
+            # panel's collapsed list) — POST /chats/<id>/companion/close|open.
+            "companions_closed": [str(c) for c in doc.get("companions_closed") or []],
             # How the newest message a standing instruction applied to is
             # being, or was, worked — see _instructed_note — or null.
             "instructed": doc.get("instructed") or None,
@@ -13899,6 +13977,8 @@ def _delete_chat(chat_id: str) -> tuple[dict, str | None]:
         companion = (removed or {}).get("companion")
         if companion:
             report["companion"] = _delete_conversation(str(companion))
+        for closed in (removed or {}).get("companions_closed") or []:
+            _delete_conversation(str(closed))
     # The contact, if the card filed one, stays: it is a person in a chamber,
     # not a trace of this chat (the account remains theirs until unlinked).
     _chats_cache_invalidate()
@@ -14048,14 +14128,15 @@ def _merge_chats(channel: str, account: str | None, absorbed_keys,
             if gone is None:
                 continue
             merged.append(absorbed)
-            theirs = str(gone.get("companion") or "")
-            if theirs:
+            # Every companion of the absorbed chat — its open one and those
+            # it had closed — is a companion of the survivor now: the open
+            # one where the survivor had none, the rest among its closed.
+            theirs = [str(c) for c in [gone.get("companion"), *(gone.get("companions_closed") or [])] if c]
+            for tid in theirs:
                 with _conversations_lock:
-                    conv = _load_conv_raw(theirs)
+                    conv = _load_conv_raw(tid)
                     if conv is not None:
                         conv["chat"] = survivor
-                        if doc.get("companion") != theirs:
-                            conv["kind"] = "chat"
                         _save_conv(conv)
     if merged:
         _chats_cache_invalidate()
@@ -17212,6 +17293,7 @@ def _chat_messages_payload(chat_id: str, before: str | None = None) -> dict:
             "pending": len(pending),
             "draft": doc.get("draft"),
             "companion": doc.get("companion"),
+            "companions_closed": _chat_companions_closed(doc),
             "instructed": doc.get("instructed") or None,
             "messages": _chat_messages_url(chat_id),
             **_mail_summary_fields(doc, channel, book, account),
@@ -20518,6 +20600,10 @@ class Handler(BaseHTTPRequestHandler):
         if chat_send_match:
             self._handle_chat_send(chat_send_match.group(1))
             return
+        companion_place = _CHAT_COMPANION_PLACE_RE.match(self.path)
+        if companion_place:
+            self._handle_chat_companion_place(companion_place.group(1), companion_place.group(2))
+            return
         chat_companion_match = _CHAT_COMPANION_RE.match(self.path)
         if chat_companion_match:
             self._handle_chat_companion(chat_companion_match.group(1))
@@ -22199,6 +22285,51 @@ class Handler(BaseHTTPRequestHandler):
                                   "detail": str(exc)})
             return
         self._send_json(201 if created else 200, {"id": cid})
+
+    def _handle_chat_companion_place(self, raw_id: str, action: str) -> None:
+        """The companion side panel (issue #505). ``close`` (the open
+        conversation's cross): it collapses to its summary at the head of
+        `companions_closed` — or simply goes, when nothing was said in it — and
+        the next question starts a fresh one. ``open`` {id} (a click on a
+        collapsed one): that one is the open conversation again, and the one
+        that was open is closed the same way. Answers the panel:
+        {companion, companions_closed}. Nothing is deleted either way."""
+        if not self._user_act_same_origin():
+            return
+        chat_id = self._chat_id_or_404(raw_id)
+        if chat_id is None:
+            return
+        target = None
+        if action == "open":
+            payload = self._read_json_body()
+            if payload is None:
+                self._send_json(400, {"error": "invalid JSON"})
+                return
+            target = str(payload.get("id") or "")
+            if not _CONV_ID_RE.fullmatch(target):
+                self._send_json(400, {"error": "id (a closed companion of this chat) is required"})
+                return
+        with _companion_lock:
+            if _chat_tombstoned(chat_id) and not _CHAT_STATE.exists(chat_id):
+                self._send_json(404, {"error": f"chat {chat_id} was deleted"})
+                return
+            doc = _CHAT_STATE.get(chat_id)
+            if target is not None:
+                if target not in (doc.get("companions_closed") or []):
+                    self._send_json(409, {"error": "not a closed companion of this chat"})
+                    return
+                if _load_conv(target) is None:
+                    _CHAT_STATE.drop_closed_companion(chat_id, target)
+                    self._send_json(409, {"error": "that conversation is gone"})
+                    return
+            was = doc.get("companion")
+            was_conv = _load_conv(str(was)) if was else None
+            keep = _conv_has_exchange(was_conv)
+            doc = _CHAT_STATE.swap_companion(chat_id, target, keep_open=keep)
+            if was_conv is not None and not keep:
+                _delete_conversation(str(was))
+        self._send_json(200, {"companion": doc.get("companion"),
+                              "companions_closed": _chat_companions_closed(doc)})
 
     def _handle_chat_send(self, raw_id: str) -> None:
         """Send {text} through the chat's own gateway as the user.

@@ -849,6 +849,12 @@ class ChatStateStore:
             # where the user works out a reply with Ara. None until one is
             # first asked for; see `set_companion`.
             "companion": None,
+            # The companion conversations the user closed (the side panel's
+            # cross), most recently closed first: ids of kind-`companion`
+            # threads of this chat, collapsed to their summary line above the
+            # open one. Clicking one swaps it with the open `companion`; see
+            # `swap_companion`.
+            "companions_closed": [],
             # The attention model's block for this chat (scripts/attention.py,
             # `item_from_doc`): importance, deadline, lead, sphere, tags, kind
             # and the delivery state. Written by the web-gateway when an
@@ -1311,6 +1317,14 @@ class ChatStateStore:
             doc["draft_version"] = version
 
             doc["companion"] = doc.get("companion") or gone.get("companion")
+            # Both halves' closed companions stay closed companions of the
+            # whole; an absorbed open one that did not become the open one is
+            # closed too (its thread is the caller's to keep).
+            closed = list(doc.get("companions_closed") or [])
+            theirs = list(gone.get("companions_closed") or [])
+            if gone.get("companion") and gone.get("companion") != doc.get("companion"):
+                theirs.insert(0, gone["companion"])
+            doc["companions_closed"] = closed + [c for c in theirs if c not in closed]
             # The queued sends of both: they are this conversation's now.
             if doc.get("pending") or gone.get("pending"):
                 doc["pending"] = clean_pendings(
@@ -1397,6 +1411,33 @@ class ChatStateStore:
         with self._lock:
             doc = self._read(chat_id)
             doc["companion"] = conv_id or None
+            self._write(doc)
+            return doc
+
+    def swap_companion(self, chat_id: str, open_id: str | None, *,
+                       keep_open: bool = True) -> dict:
+        """Make ``open_id`` the chat's open companion (None: a fresh one on the
+        next question) and put the one that was open at the head of
+        ``companions_closed`` — unless ``keep_open`` is False (an empty
+        conversation, which simply goes). ``open_id`` leaves the closed list.
+        The side panel's cross is ``swap_companion(id, None)``, a click on a
+        collapsed conversation ``swap_companion(id, that)``."""
+        with self._lock:
+            doc = self._read(chat_id)
+            was = doc.get("companion")
+            closed = [c for c in (doc.get("companions_closed") or []) if c != open_id and c != was]
+            if was and was != open_id and keep_open:
+                closed.insert(0, was)
+            doc["companions_closed"] = closed
+            doc["companion"] = open_id or None
+            self._write(doc)
+            return doc
+
+    def drop_closed_companion(self, chat_id: str, conv_id: str) -> dict:
+        """Forget a closed companion (its thread is gone)."""
+        with self._lock:
+            doc = self._read(chat_id)
+            doc["companions_closed"] = [c for c in (doc.get("companions_closed") or []) if c != conv_id]
             self._write(doc)
             return doc
 

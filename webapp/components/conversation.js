@@ -27,7 +27,9 @@
 //                     (a messenger chat's companion belongs to its chat).
 //                     A child with slot="bar-start" is shown at the bar's
 //                     left end (the host's pane name, a help button), and
-//                     keeps the bar up before the thread exists. The bar is
+//                     keeps the bar up before the thread exists; one with
+//                     slot="bar-end" at its right end (the chat page's
+//                     cross that closes a companion). The bar is
 //                     exposed as part="bar" so a host can hide it (the chat
 //                     page does, while the phone keyboard is up).
 //   stamp="clock"     stamp messages with the clock time instead of an age,
@@ -1855,7 +1857,11 @@ class RetinueConversation extends HTMLElement {
     // start, so the bar is too, holding only the slot until a thread exists.
     const lead = bar === 'actions' && this.querySelector(':scope > [slot="bar-start"]')
       ? '<slot name="bar-start"></slot>' : '';
-    const leadOnly = lead ? `<div class="thread-bar bar-slim" part="bar">${lead}</div>` : '';
+    // And its end (slot "bar-end": the chat page's cross that closes the
+    // companion, issue #505), last in the bar, at the top right.
+    const end = bar === 'actions' && this.querySelector(':scope > [slot="bar-end"]')
+      ? '<slot name="bar-end"></slot>' : '';
+    const leadOnly = lead ? `<div class="thread-bar bar-slim" part="bar">${lead}${end}</div>` : '';
     if (bar === 'actions' && !this._id) return leadOnly;
     const back = this.hasAttribute('back')
       ? '<button class="back" data-back aria-label="Back">&#8249;</button>' : '';
@@ -1889,7 +1895,7 @@ class RetinueConversation extends HTMLElement {
     if (bar === 'actions') {
       return `<div class="thread-bar bar-slim" part="bar">${lead}` +
         `<span class="bar-actions"><span data-picker>${this._modelPickerHtml()}</span>` +
-        `${this._contBtnHtml()}${autoBtn}</span></div>`;
+        `${this._contBtnHtml()}${autoBtn}</span>${end}</div>`;
     }
     // The attention sheet — importance, urgency, delivery and their
     // corrections — for the threads the model lists: those an agent opened.

@@ -626,6 +626,25 @@ verdict's judgement and without a ring.
   column behind a `layout.js` splitter; on the phone a horizontal swipe/drag
   (or a two-tab header) between *Chat* and *Ara*. The pane is the existing
   conversation thread UI, unchanged — model picker, pending indicator, chips.
+- **Several conversations with Ara** (issue #505). The pane shows one open
+  conversation, as before. A cross at its top right closes it: it collapses
+  to one summary line in a list at the top of the pane, the most recently
+  closed first, and below the list the pane is a fresh conversation again,
+  as it looks before anything is said. The list appears only once one has
+  been closed, has a limited height and scrolls when there are more. A click
+  on a line makes that conversation the open one; the one that was open goes
+  into the list, or simply goes when nothing was said in it. Nothing is
+  deleted: the chat's state keeps the open one (`companion`) and the closed
+  ones (`companions_closed`), `POST /chats/<id>/companion/close` and
+  `…/open {id}` swap them (the user's act, same origin), and the messages
+  answer lists the closed ones with their summaries. The summary is Ara's:
+  every companion turn is asked to end in a `[[summary: …]]` line, which the
+  gateway takes off the reply and keeps on the thread (`summary`) — no extra
+  model call; until she has answered, the user's first question stands in.
+  A closed conversation's reply marks its line unread rather than opening
+  it. Arrival turns and quick patterns go into whichever conversation is
+  open — a fresh one after a close. Deleting the chat deletes them all; a
+  merged chat's companions become the survivor's closed ones.
 - **Quick patterns** are chips above the composer — *Proofread*, *Translate*,
   *Draft reply*, *Summarize*, *Shorten* — each a canned prompt over the current
   draft. Tapping one switches to the companion pane with that prompt already

@@ -624,6 +624,57 @@ await ok('a send that failed brings the button back', async () => {
   assert.ok(el._thread.layout().includes('ROW'), 'the button is back');
 });
 
+// ── The companion side panel (issue #505) ───────────────────────────────────
+await ok('the companion panel: one open conversation; the cross closes it to a summary above; a click opens one again', async () => {
+  const A = 'a'.repeat(32), B = 'b'.repeat(32);
+  const el = await open({ companion: A, companions_closed: [] });
+  assert.equal(el._closedHtml(), '', 'nothing closed: no list, only the open conversation');
+  assert.ok(el._companionHtml().includes(`conversation-id="${A}"`));
+  assert.ok(/slot="bar-end" class="comp-close" data-comp-close[^>]*>/.test(el._companionHtml()), 'the cross');
+  assert.ok(!/data-comp-close[^>]*hidden/.test(el._companionHtml()), 'shown while a conversation is open');
+
+  const comp = { attrs: new Map(), setAttribute(n, v) { this.attrs.set(n, v); }, removeAttribute(n) { this.attrs.delete(n); } };
+  comp.setAttribute('conversation-id', A);
+  el._companionEl = () => comp;
+  const closing = el._placeCompanion('close');
+  const post = take((w) => w.method === 'POST', 'the close');
+  assert.equal(post.url, `/chats/${encodeURIComponent(ID)}/companion/close`);
+  post.answer({ companion: null, companions_closed: [{ id: A, summary: 'Why that proposal?', unread: false }] });
+  await closing;
+  assert.equal(el._companionId, '');
+  assert.ok(!comp.attrs.has('conversation-id'), 'the pane is a fresh conversation, as before anything is said');
+  assert.ok(el._companionHtml().includes('create-url='), 'the next question mints a new one');
+  const list = el._closedHtml();
+  assert.ok(list.includes(`data-comp-open="${A}"`) && list.includes('Why that proposal?'), list);
+
+  // A second one is closed later: most recently closed first, from the server.
+  el._closed = [{ id: B, summary: 'Shorter draft', unread: true }, { id: A, summary: 'Why that proposal?' }];
+  const rows = [...el._closedHtml().matchAll(/data-comp-open="([a-f0-9]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(rows, [B, A]);
+  assert.ok(/comp-closed-row unread" data-comp-open="b+"/.test(el._closedHtml()), 'an unread reply marks its line');
+
+  const opening = el._placeCompanion('open', A);
+  const op = take((w) => w.method === 'POST', 'the open');
+  assert.ok(op.url.endsWith('/companion/open') && op.body.id === A, JSON.stringify(op));
+  op.answer({ companion: A, companions_closed: [{ id: B, summary: 'Shorter draft' }] });
+  await opening;
+  assert.equal(comp.attrs.get('conversation-id'), A, 'that one is the open conversation');
+  assert.equal(el._companionId, A);
+  assert.deepEqual(el._closed.map((c) => c.id), [B]);
+});
+
+await ok('the closed list follows the poll, and limits its height', async () => {
+  const A = 'a'.repeat(32);
+  const el = await open({ companion: null, companions_closed: [] });
+  let refreshed = 0;
+  el._refreshClosed = () => { refreshed += 1; };
+  await poll(el, { companions_closed: [{ id: A, summary: 'Asked from another device' }] }, BASE);
+  assert.equal(refreshed, 1);
+  assert.deepEqual(el._closed.map((c) => c.id), [A]);
+  const src = (await import('node:fs')).readFileSync(new URL('./chat-page.js', import.meta.url), 'utf8');
+  assert.ok(/\.comp-closed \{[^}]*max-height:[^}]*overflow-y: auto/.test(src), 'a list of limited height that scrolls');
+});
+
 console.log(`${passed} checks passed`);
 process.exit(0);
 """

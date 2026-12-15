@@ -344,6 +344,107 @@ def test_companion_activity_orders_the_list(wg):
     print("PASS test_companion_activity_orders_the_list")
 
 
+class _Place:
+    """Drives Handler._handle_chat_companion_place without a server."""
+
+    def __init__(self, wg, body=None):
+        self.wg, self.body, self.sent = wg, body, None
+
+    def _user_act_same_origin(self):
+        return True
+
+    def _chat_id_or_404(self, raw, said=None):
+        return raw
+
+    def _read_json_body(self):
+        return self.body
+
+    def _send_json(self, status, body):
+        self.sent = (status, body)
+
+
+def _place(wg, chat, action, cid=None):
+    h = _Place(wg, {"id": cid} if cid else {})
+    wg.Handler._handle_chat_companion_place(h, chat, action)
+    return h.sent
+
+
+def test_side_panel_close_and_open(wg):
+    """Issue #505: the companion side panel. The cross closes the open
+    conversation — it collapses to its summary, most recent first, and the
+    next question starts a fresh one; a click on a closed one opens it again
+    and closes the one that was open, unless that one was empty."""
+    _serve(wg, MESSAGES)
+    chat = "signal:+41770000001"
+    first, _ = wg._chat_companion(chat)
+    wg._conv_add_message(first, "user", "Warum hast du das vorgeschlagen?")
+    status, body = _place(wg, chat, "close")
+    assert status == 200 and body["companion"] is None, body
+    assert [c["id"] for c in body["companions_closed"]] == [first], body
+    assert body["companions_closed"][0]["summary"] == "Warum hast du das vorgeschlagen?", \
+        "without Ara's summary, the user's first question names it"
+
+    second, created = wg._chat_companion(chat)
+    assert created and second != first, "the next question starts a fresh conversation"
+    wg._conv_add_message(second, "user", "Kürzer bitte.")
+    wg._conv_set_flags(second, summary="Entwurf gekürzt")
+    status, body = _place(wg, chat, "close")
+    assert [c["id"] for c in body["companions_closed"]] == [second, first], "most recently closed first"
+    assert body["companions_closed"][0]["summary"] == "Entwurf gekürzt", "Ara's summary wins"
+
+    # Open the older one: the panel had no open conversation, so nothing else moves.
+    status, body = _place(wg, chat, "open", first)
+    assert status == 200 and body["companion"] == first, body
+    assert [c["id"] for c in body["companions_closed"]] == [second]
+    assert wg._CHAT_STATE.get(chat)["companion"] == first
+    # Open the other while this one holds messages: they swap.
+    status, body = _place(wg, chat, "open", second)
+    assert body["companion"] == second and [c["id"] for c in body["companions_closed"]] == [first], body
+
+    # An empty open conversation is not kept when another is opened.
+    _place(wg, chat, "close")
+    empty, _ = wg._chat_companion(chat)
+    status, body = _place(wg, chat, "open", first)
+    assert body["companion"] == first and empty not in [c["id"] for c in body["companions_closed"]], body
+    assert wg._load_conv(empty) is None, "an empty conversation simply goes"
+
+    status, _ = _place(wg, chat, "open", "f" * 32)
+    assert status == 409, "only a closed companion of this chat can be opened"
+
+    # The chat answer names them; a deleted chat takes every one with it.
+    doc = wg._CHAT_STATE.get(chat)
+    closed = list(doc["companions_closed"])
+    assert closed, doc
+    wg._CHAT_STATE.delete(chat)
+    for cid in [doc["companion"], *closed]:
+        wg._delete_conversation(cid)
+    print("PASS test_side_panel_close_and_open")
+
+
+def test_summary_is_taken_off_the_reply(wg):
+    """Ara's [[summary: …]] line is stored on the companion and not shown."""
+    take = wg._companion_summary_take
+    text, summary = take("Ich habe den Entwurf gekürzt.\n\n[[summary: Entwurf an Mara gekürzt]]")
+    assert text == "Ich habe den Entwurf gekürzt." and summary == "Entwurf an Mara gekürzt", (text, summary)
+    assert take("No summary here.") == ("No summary here.", None)
+    assert take("A [[summary: mid-text]] stays.\nMore.")[1] is None, "only a last line is a summary"
+    assert "[[summary:" in wg.COMPANION_SUMMARY_NOTE
+
+    _serve(wg, MESSAGES)
+    wg.push_notify.enabled = lambda: False
+    wg.send_message = lambda *a, **k: {"response": "Erledigt.\n[[summary: Zusage an Mara entworfen]]"}
+    chat = "signal:+41770000002"
+    cid, _ = wg._chat_companion(chat)
+    wg._conv_add_message(cid, "user", "Sag ihr zu.")
+    wg._conv_worker(cid, f"conv:{cid}")
+    conv = wg._load_conv(cid)
+    assert conv["messages"][-1]["text"] == "Erledigt.", conv["messages"][-1]
+    assert conv["summary"] == "Zusage an Mara entworfen"
+    note = wg._conv_chat_note(conv)
+    assert "[[summary:" in note, "every companion turn is asked for the line"
+    print("PASS test_summary_is_taken_off_the_reply")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         wg = _load_gateway(Path(tmp))
@@ -359,6 +460,8 @@ def main():
         test_arrival_reply_is_marked(wg)
         test_stated_type_is_one_media_type(wg)
         test_companion_activity_orders_the_list(wg)
+        test_side_panel_close_and_open(wg)
+        test_summary_is_taken_off_the_reply(wg)
     print("all companion-thread tests passed")
 
 
