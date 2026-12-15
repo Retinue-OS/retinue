@@ -221,7 +221,7 @@ def test_three_groups(base, wg):
     assert g["group"] is True and g["list_group"] == "unread", g
     assert rows["signal:" + a]["group"] is False
     # Chats per group, and every chat is in exactly one.
-    assert body["counts"] == {"unread": 4, "read": 1, "archived": 1}, body["counts"]
+    assert body["counts"] == {"unread": 4, "read": 1, "archived": 1, "bin": 0}, body["counts"]
     assert sum(body["counts"].values()) == len(body["chats"])
     # None of them carries a read mark: the store's replies read B and E.
     assert all(rows["signal:" + key]["last_read"] is None for key in (a, b, c, d, e))

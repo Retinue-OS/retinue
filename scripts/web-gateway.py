@@ -1596,6 +1596,9 @@ CHAT_LIST_STALE_SECONDS = float(os.environ.get("CHAT_LIST_STALE_SECONDS", "600")
 # the gateways hold it. Unset, deletion is refused (503) rather than falling
 # back to the send token.
 CHAT_ERASE_TOKEN = os.environ.get("CHAT_ERASE_TOKEN", "").strip()
+# The Bin's grace period (issue #505): a chat binned this many days ago is
+# erased by the Shredder (_bin_shred_due). 0 keeps binned chats for good.
+CHAT_BIN_DAYS = max(0.0, float(os.environ.get("CHAT_BIN_DAYS", "30") or 0))
 CHAT_DELETE_TOMBSTONE_SECONDS = float(
     os.environ.get("CHAT_DELETE_TOMBSTONE_SECONDS", str(CHAT_LIST_STALE_SECONDS + 300)))
 # The whole of one list rebuild — heads, records, unread counts, several
@@ -10561,10 +10564,13 @@ def _chat_read_cut(doc: dict | None, row: dict | None) -> str:
     return max(chat_state_mod.read_cut(doc), (row or {}).get("replied") or "")
 
 
-def _chat_list_group(archived: bool, unread: int) -> str:
-    """Which of the Chats page's three groups a chat is in. Archived wins: a
-    chat the user put out of the way stays there whatever it holds — which,
-    arrivals un-archiving every chat but a muted one, means a muted chat."""
+def _chat_list_group(archived: bool, unread: int, binned: bool = False) -> str:
+    """Which of the Chats page's groups a chat is in. The Bin wins (issue
+    #505), then archived: a chat the user put out of the way stays there
+    whatever it holds — which, arrivals un-archiving every chat but a muted
+    one, means a muted chat."""
+    if binned:
+        return "bin"
     if archived:
         return "archived"
     return "unread" if unread > 0 else "read"
@@ -11212,13 +11218,18 @@ def _chats_payload() -> dict:
             "inbound_seq": int((docs.get(chat_id) or {}).get("inbound_seq") or 0),
             # Which of the page's three groups the chat is in — "unread",
             # "read" or "archived" — stated here so no client derives it.
-            "list_group": _chat_list_group(bool(doc.get("archived")), count),
+            "list_group": _chat_list_group(bool(doc.get("archived")), count,
+                                           bool(doc.get("binned_at"))),
             # The read mark itself, as POST /chats/<id>/read answers it and
             # as an undo must name it; null for a chat never marked.
             "last_read": doc.get("last_read") or None,
             "archived": bool(doc.get("archived")),
             "muted": bool(doc.get("muted")),
             "starred": bool(doc.get("starred")),
+            # In the Bin since (issue #505), and when the Shredder erases it
+            # (null: kept for good, CHAT_BIN_DAYS 0).
+            "binned_at": doc.get("binned_at") or None,
+            "shred_at": _bin_shred_at(doc.get("binned_at")),
             # Whose chat this is, once the user has said: the contact card, or
             # null while it is only a handle. `unknown_sender` is the other
             # half — nothing on the rail vouched for the last sender (no VIP)
@@ -11270,7 +11281,7 @@ def _chats_payload() -> dict:
     chats.sort(key=lambda c: c["active"], reverse=True)
     _schedule_chat_name_backfill(nameless)
     _schedule_pending_sync()
-    counts = {"unread": 0, "read": 0, "archived": 0}
+    counts = {"unread": 0, "read": 0, "archived": 0, "bin": 0}
     for chat in chats:
         counts[chat["list_group"]] += 1
     return {
@@ -11311,7 +11322,8 @@ def _chat_read_state(chat_id: str, doc: dict) -> tuple[int, str]:
     if summary is not None:
         return summary["unread"], summary["list_group"]
     unread = chat_state_mod.arrived_since_read(doc)
-    return unread, _chat_list_group(bool(doc.get("archived")), unread)
+    return unread, _chat_list_group(bool(doc.get("archived")), unread,
+                                    bool(doc.get("binned_at")))
 
 
 # Serializes create-or-get for companion threads. The web-gateway is the only
@@ -13573,6 +13585,61 @@ def _delete_conversation(cid: str, *, by_user: bool = False) -> bool:
 CHAT_DELETE_REASON_MAX = 300
 
 
+def _bin_parse(value) -> datetime | None:
+    """A stored UTC stamp as an aware datetime, or None."""
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        when = datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def _bin_shred_at(binned_at) -> str | None:
+    """When the Shredder erases a chat binned at ``binned_at`` — None for a
+    chat not in the Bin, or with CHAT_BIN_DAYS 0 (kept for good)."""
+    when = _bin_parse(binned_at)
+    if when is None or CHAT_BIN_DAYS <= 0:
+        return None
+    return (when + timedelta(days=CHAT_BIN_DAYS)).astimezone(timezone.utc) \
+        .isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _chat_bin_returns(chat_id: str) -> bool:
+    """Whether a new message brings this chat out of the Bin (issue #505): a
+    chat with a person does (_chat_protected) — anyone else stays binned.
+    Asked only of a binned chat; where the list cannot say, it comes back
+    (a person's message never lands unseen in the Bin)."""
+    if not _CHAT_STATE.get(chat_id).get("binned_at"):
+        return True
+    return _triage_protected(chat_id)
+
+
+def _bin_shred_due(now: datetime | None = None) -> list[str]:
+    """The Shredder: erase every chat whose grace period in the Bin is over
+    (_delete_chat — the same erase as the user's own). Returns the ids
+    erased; one that fails stays binned and is tried on the next tick."""
+    if CHAT_BIN_DAYS <= 0:
+        return []
+    now = now or datetime.now(timezone.utc)
+    erased = []
+    for chat_id, doc in _CHAT_STATE.all().items():
+        due = _bin_parse(_bin_shred_at(doc.get("binned_at")))
+        if due is None or due > now:
+            continue
+        _report, error = _delete_chat(chat_id)
+        if error:
+            print(f"[web-gateway] shredder: {chat_id} stays in the Bin ({error})", flush=True)
+            continue
+        erased.append(chat_id)
+    if erased:
+        print(f"[web-gateway] shredder: erased {len(erased)} chat(s) past "
+              f"{CHAT_BIN_DAYS:g} days in the Bin", flush=True)
+    return erased
+
+
 def _delete_chat(chat_id: str) -> tuple[dict, str | None]:
     """Erase a chat from the whole system; ``(report, error)``.
 
@@ -15227,14 +15294,14 @@ def _read_chat_flags(payload: dict) -> dict[str, bool]:
     """The flags a request body names: ``{archived?, muted?, starred?}``,
     each a boolean, at least one. Raises ValueError with what is wrong."""
     flags: dict[str, bool] = {}
-    for name in ("archived", "muted", "starred"):
+    for name in ("archived", "muted", "starred", "binned"):
         if name not in payload:
             continue
         if not isinstance(payload[name], bool):
             raise ValueError(f"{name} must be a boolean")
         flags[name] = payload[name]
     if not flags:
-        raise ValueError("archived, muted and/or starred (boolean) is required")
+        raise ValueError("archived, muted, starred and/or binned (boolean) is required")
     return flags
 
 
@@ -15264,6 +15331,10 @@ def _set_chat_flags(chat_id: str, flags: dict[str, bool], *, user: bool = False,
     before = _CHAT_STATE.get(chat_id)
     doc = _CHAT_STATE.set_flags(chat_id, **flags,
                                 forget_asked=user and flags.get("archived") is False)
+    # Binning is an archive to everything that follows one (the mailbox,
+    # the attention item, a running turn's record): issue #505.
+    if flags.get("binned") and "archived" not in flags:
+        flags = {**flags, "archived": True}
     _turn_flags_overruled(chat_id, flags)
     return _chat_flags_follow(chat_id, flags, before, doc, scope=scope)
 
@@ -15380,7 +15451,8 @@ def _turn_flags(record: dict, flags: dict[str, bool]) -> tuple[dict, dict]:
     refused = [on if flags[name] else off
                for name, on, off in (("muted", "mute", "unmute"),
                                      ("archived", None, "unarchive"),
-                                     ("starred", "star", "unstar"))
+                                     ("starred", "star", "unstar"),
+                                     ("binned", "bin", "unbin"))
                if name in flags and not (name == "archived" and flags[name])]
     archive = flags.get("archived") is True or (flags.get("muted") is True
                                                  and "archived" not in flags)
@@ -16974,7 +17046,8 @@ def _chat_messages_payload(chat_id: str, before: str | None = None) -> dict:
             # list states, as far as the state document knows them.
             "unread": chat_state_mod.arrived_since_read(doc),
             "list_group": _chat_list_group(
-                bool(doc.get("archived")), chat_state_mod.arrived_since_read(doc)),
+                bool(doc.get("archived")), chat_state_mod.arrived_since_read(doc),
+                bool(doc.get("binned_at"))),
             "last_read": doc.get("last_read") or None,
             "archived": bool(doc.get("archived")),
             "muted": bool(doc.get("muted")),
@@ -18908,6 +18981,10 @@ def _attention_tick_loop() -> None:
         except Exception as exc:  # noqa: BLE001
             print(f"[web-gateway] reminder tick failed: {exc!r}", flush=True)
         _contacts_sync_policy()
+        try:
+            _bin_shred_due()
+        except Exception as exc:  # noqa: BLE001 - the loop must survive
+            print(f"[web-gateway] shredder failed ({exc!r})", flush=True)
         try:
             _chats_autolink(force=False)
         except Exception as exc:  # noqa: BLE001 - the loop must survive
@@ -21196,7 +21273,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(200, {"id": chat_id,
                               "archived": bool(doc.get("archived")),
                               "muted": bool(doc.get("muted")),
-                              "starred": bool(doc.get("starred"))})
+                              "starred": bool(doc.get("starred")),
+                              "binned_at": doc.get("binned_at") or None})
 
     def _handle_internal_chat_flags(self, raw_id: str) -> None:
         """An agent sets a chat's flags (body {archived?, muted?, starred?},
@@ -21304,7 +21382,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(200, {"id": doc.get("id", chat_id),
                               "archived": bool(doc.get("archived")),
                               "muted": bool(doc.get("muted")),
-                              "starred": bool(doc.get("starred")), **extra})
+                              "starred": bool(doc.get("starred")),
+                              "binned_at": doc.get("binned_at") or None, **extra})
 
     def _handle_chat_reply_preview(self, raw_id: str) -> None:
         """GET /chats/<id>/reply-preview — to whom a reply in this mail
@@ -23039,7 +23118,8 @@ class Handler(BaseHTTPRequestHandler):
             # the state lock (see ChatState.unarchive_unless_muted): the
             # dashboard can set these flags concurrently now, and deciding
             # from a snapshot read a moment earlier would undo half of a mute.
-            doc = counted_doc if repeat else _CHAT_STATE.unarchive_unless_muted(chat_id)
+            doc = counted_doc if repeat else _CHAT_STATE.unarchive_unless_muted(
+                chat_id, protected=_chat_bin_returns(chat_id))
             gate = payload.get("gate") if isinstance(payload.get("gate"), dict) else None
             # Held classes (an ignored or quieted group) update the mirror
             # silently — the gate already decided they are not worth the user's

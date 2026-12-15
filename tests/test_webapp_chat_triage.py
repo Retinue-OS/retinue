@@ -130,7 +130,7 @@ await ok('opening it presses: the sections, the notes and the status while it so
   assert.ok(h.includes('data-triage="again" disabled'), 'no second press while it sorts');
   // The list's own row: its swipes and tray, by the tab it is on.
   assert.deepEqual(rowAttrs(h, 'u1'), { quick: 'read', left: '' });
-  assert.deepEqual(trayOf(h, 'u1'), ['star', 'read', 'archive', 'mute', 'delete']);
+  assert.deepEqual(trayOf(h, 'u1'), ['star', 'read', 'archive', 'mute', 'bin']);
 });
 
 await ok('the poll: buckets, Ara\'s note escaped, not sorted with reasons, the list fetched again', async () => {
@@ -223,57 +223,29 @@ await ok('Archive all: one request per row, one Undo for all', async () => {
   dismissUndo();
 });
 
-await ok('Delete all takes two taps and deletes every row of the section', async () => {
+await ok('Bin all: one request per row, one Undo for all, nothing erased (issue #505)', async () => {
   const el = await mount(payload(LIST));
   await openTriage(el, DONE);
-  await el._triageAll('delete');
-  assert.ok(!wire.some((w) => w.url.endsWith('/delete')), 'the first tap only arms');
-  assert.ok(sectionOf(html(el), 'delete').includes('Delete 1 chat? For good'), html(el));
+  assert.ok(sectionOf(html(el), 'delete').includes('>Bin all</button>'), sectionOf(html(el), 'delete'));
   const run = el._triageAll('delete');
   await settle();
-  take((w) => w.method === 'POST' && w.url === '/chats/u3/delete', 'the delete').answer({ deleted: true });
+  const post = take((w) => w.method === 'POST' && w.url === '/chats/u3/flags', 'the bin');
+  assert.deepEqual(post.body, { binned: true });
+  post.answer({ id: 'u3', archived: true, muted: false, starred: false, binned_at: '2026-12-14T10:00:00Z' });
   await run;
   await settle();
-  assert.ok(!ids(html(el)).includes('u3'));
-  assert.ok(!html(el).includes('tri-sec delete'), 'an empty section is not shown');
-});
-
-await ok('while Delete all works, the section says so instead of offering it again', async () => {
-  const list = LIST.map((c) => ({ ...c }));
-  list.push(chat('u5', { unread: 1, list_group: 'unread', inbound_seq: 1, last: { ts: '2026-11-17T09:00:00Z', direction: 'in', text: 'ad' } }));
-  const el = await mount(payload(list));
-  const doc = JSON.parse(JSON.stringify(DONE));
-  doc.entries.u5 = { bucket: 'delete', note: 'Advertising.', seq: 1, run: 'r' };
-  await openTriage(el, doc);
-  await el._triageAll('delete');
-  assert.ok(sectionOf(html(el), 'delete').includes('Delete 2 chats? For good'));
-  const run = el._triageAll('delete');
+  assert.ok(!wire.some((w) => w.url.endsWith('/delete')), 'nothing erased');
+  assert.ok(!ids(html(el)).includes('u3'), 'the binned row leaves the view');
+  assert.ok(toast && toast.undo && /Moved to the Bin 1/.test(toast.text), JSON.stringify(toast));
+  toast.undo();
   await settle();
-  let sec = sectionOf(html(el), 'delete');
-  assert.ok(sec.includes('Deleting… 0 of 2'), sec);
-  assert.ok(!sec.includes('data-tri-all='), 'no Delete all while it works');
-  const first = take((w) => w.method === 'POST' && /\/chats\/u[35]\/delete$/.test(w.url), 'the first');
-  first.answer({ deleted: true });
+  const back = take((w) => w.method === 'POST' && w.url === '/chats/u3/flags', 'the undo');
+  assert.deepEqual(back.body, { archived: false, muted: false, starred: false, binned: false });
+  back.answer({ id: 'u3', archived: false, muted: false, starred: false, binned_at: null });
   await settle();
-  sec = sectionOf(html(el), 'delete');
-  assert.ok(sec.includes('Deleting… 1 of 2'), sec);
-  // A poll meanwhile re-renders: still under way, still no button.
-  el._rerender();
-  assert.ok(sectionOf(html(el), 'delete').includes('Deleting… 1 of 2'));
-  // Closing the section meanwhile is allowed: closed, it shows neither rows
-  // nor an action (the progress button included); opened again, the count.
-  el._toggleTriageSection('delete');
-  assert.ok(html(el).includes('tri-sec delete closed'), 'the section is closed');
-  const shut = html(el).slice(html(el).indexOf('tri-sec delete closed'));
-  assert.ok(!html(el).includes('Deleting…') && !shut.slice(0, shut.indexOf('</section>')).includes('class="tri-all'),
-    'closed: no progress button');
-  el._toggleTriageSection('delete');
-  assert.ok(sectionOf(html(el), 'delete').includes('Deleting… 1 of 2'));
-  take((w) => w.method === 'POST' && /\/chats\/u[35]\/delete$/.test(w.url), 'the second').answer({ deleted: true });
-  await run;
   await settle();
-  assert.ok(!html(el).includes('tri-sec delete'), 'all gone: the section with them');
-  assert.equal(el._triDeleting, null);
+  assert.deepEqual(ids(sectionOf(html(el), 'delete')), ['u3'], 'Undo puts it back');
+  dismissUndo();
 });
 
 await ok('without a follow-up an action row opens on its messages, and the heading names no Ara', async () => {
@@ -304,59 +276,12 @@ await ok('a follow-up that left no note neither links to Ara nor heads the secti
   }
 });
 
-await ok('a row that leaves the delete section and comes back must be armed for again', async () => {
-  const el = await mount(payload(LIST));
-  await openTriage(el, DONE);
-  await el._triageAll('delete');
-  assert.equal(el._triArmed, 'delete');
-  // u3 is archived elsewhere: the section is gone…
-  const u3 = el._data.chats.find((c) => c.id === 'u3');
-  u3.archived = true; u3.list_group = 'archived';
-  el._rerender();
-  assert.ok(!html(el).includes('tri-sec delete'));
-  // …and its Undo brings it back: disarmed, one tap arms, nothing deleted.
-  u3.archived = false; u3.list_group = 'unread';
-  el._rerender();
-  assert.ok(sectionOf(html(el), 'delete').includes('>Delete all</button>'));
-  await el._triageAll('delete');
-  assert.ok(!wire.some((w) => w.url.endsWith('/delete')), 'the tap after the return only arms');
-});
-
-await ok('the armed Delete all says what happens to a mix of mails and messenger chats', async () => {
+await ok('the Bin\'s own Shred says what happens to a mix of mails and messenger chats', async () => {
   const { deleteManyText } = await import('./chats.js');
   const mailChat = { channel: 'email' };
   const sig = { channel: 'signal' };
-  assert.equal(deleteManyText([mailChat, mailChat]), 'Delete 2 chats? Mails move to the Trash');
-  assert.equal(deleteManyText([sig]), 'Delete 1 chat? For good');
-  assert.equal(deleteManyText([mailChat, sig, sig]),
-    'Delete 3 chats? Mails move to the Trash, other chats are deleted for good');
-});
-
-await ok('an armed Delete all is disarmed when a poll changes its rows, and never deletes unseen rows', async () => {
-  const el = await mount(payload(LIST));
-  await openTriage(el, DONE);
-  await el._triageAll('delete');
-  assert.ok(sectionOf(html(el), 'delete').includes('Delete 1 chat? For good'));
-  // A poll sorts u2 into delete too.
-  const more = JSON.parse(JSON.stringify(DONE));
-  more.entries.u2.bucket = 'delete';
-  el._tri = more;
-  el._rerender();
-  const sec = sectionOf(html(el), 'delete');
-  assert.deepEqual(ids(sec), ['u2', 'u3']);
-  assert.ok(sec.includes('>Delete all</button>'), 'disarmed: the rows changed');
-  // A tap on a stale arm (rows changed, not yet re-rendered) only re-arms.
-  el._triArmed = 'delete';
-  el._triArmedKey = 'u3';
-  await el._triageAll('delete');
-  assert.ok(!wire.some((w) => w.url.endsWith('/delete')), 'nothing deleted');
-  assert.ok(sectionOf(html(el), 'delete').includes('Delete 2 chats? For good'));
-  const run = el._triageAll('delete');
-  await settle();
-  take((w) => w.url === '/chats/u2/delete', 'u2').answer({ deleted: true });
-  await settle();
-  take((w) => w.url === '/chats/u3/delete', 'u3').answer({ deleted: true });
-  await run;
+  assert.equal(deleteManyText([mailChat, mailChat]), 'Shred 2 chats? Mails move to the Trash');
+  assert.equal(deleteManyText([sig]), 'Shred 1 chat? For good');
 });
 
 await ok('Sort again presses with again; a refused press says why', async () => {
@@ -603,12 +528,6 @@ await ok('a section closes on its heading: count kept, rows and its button gone,
   assert.deepEqual(ids(html(two)), ['u3', 'u4']);
   two._toggleTriageSection('archive');
   assert.deepEqual(ids(html(two)), ['u2', 'u5', 'u3', 'u4']);
-  // An armed Delete all is disarmed by closing its section.
-  await two._triageAll('delete');
-  assert.equal(two._triArmed, 'delete');
-  two._toggleTriageSection('delete');
-  html(two);
-  assert.equal(two._triArmed, '');
   stored.delete('retinue.chats.triage.closed');
 });
 
@@ -618,15 +537,13 @@ await ok('multi-select in the view: the bar acts on what is selected, sections o
   const el = await mount(payload(LIST2));
   await openTriage(el, DONE2);
   assert.ok(html(el).includes('data-bulk="start"'), 'a Select button in the view');
-  await el._triageAll('delete');  // armed …
   el._swipe._onLongPress('u2');
   assert.equal(el._selecting, true);
-  assert.equal(el._triArmed, '', '… and disarmed by the selection');
   assert.equal(history.state.chatsSelect && history.state.chatsTriage, true, 'an entry above the view');
   let h = html(el);
   assert.ok(barOf(h).includes('1 selected'), barOf(h));
   // The sections' own buttons give way to Select all.
-  assert.ok(!h.includes('data-tri-all='), 'no Archive all / Delete all while selecting');
+  assert.ok(!h.includes('data-tri-all='), 'no Archive all / Bin all while selecting');
   assert.ok(sectionOf(h, 'archive').includes('data-tri-pick="archive"'));
   assert.ok(sectionOf(h, 'archive').includes('Select all'));
   el._pickTriageSection('archive');
@@ -634,7 +551,7 @@ await ok('multi-select in the view: the bar acts on what is selected, sections o
   h = html(el);
   assert.ok(sectionOf(h, 'archive').includes('Select none'));
   assert.deepEqual([...barOf(h).matchAll(/data-bulk="([a-z]+)"/g)].map((m) => m[1]),
-    ['read', 'archive', 'mute', 'star', 'delete', 'cancel'], 'what the tray offers');
+    ['read', 'archive', 'mute', 'star', 'bin', 'cancel'], 'what the tray offers');
   // A read row among them (u1, read since it was sorted): no Mark read.
   const u1 = el._data.chats.find((c) => c.id === 'u1');
   u1.unread = 0; u1.list_group = 'read';
@@ -648,16 +565,15 @@ await ok('multi-select in the view: the bar acts on what is selected, sections o
   assert.deepEqual([...el._selected].sort(), ['u2', 'u5']);
   el._pickTriageSection('delete');
   assert.deepEqual([...el._selected].sort(), ['u2', 'u5']);
-  // Delete, on rows the sorting proposed to archive: two taps, those rows only.
-  await el._bulk('delete');
-  assert.ok(barOf(html(el)).includes('class="bulk delete confirm"'), barOf(html(el)));
-  assert.deepEqual(wire.filter((w) => w.method !== 'GET'), []);
-  const done = el._bulk('delete');
+  // Bin, on rows the sorting proposed to archive: one tap, those rows only.
+  const done = el._bulk('bin');
   await settle();
   const sent = wire.filter((w) => w.method !== 'GET');
-  assert.deepEqual(sent.map((w) => w.url).sort(), ['/chats/u2/delete', '/chats/u5/delete'], JSON.stringify(sent.map((w) => [w.method, w.url])));
-  for (const w of sent) { wire.splice(wire.indexOf(w), 1); w.answer({ ok: true }); }
+  assert.deepEqual(sent.map((w) => w.url).sort(), ['/chats/u2/flags', '/chats/u5/flags'], JSON.stringify(sent.map((w) => [w.method, w.url])));
+  assert.ok(sent.every((w) => w.body && w.body.binned === true));
+  for (const w of sent) { wire.splice(wire.indexOf(w), 1); w.answer({ archived: true, binned_at: '2026-12-14T10:00:00Z' }); }
   await done;
+  dismissUndo();
   assert.equal(el._selecting, false);
   assert.equal(el._triage, true, 'still in the view');
   stored.delete('retinue.chats.triage.closed');

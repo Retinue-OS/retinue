@@ -24,26 +24,26 @@ the triage view and starts a run:
 |---|---|---|
 | **Action suggested** (*— see Ara* where follow-ups run) | the user should do or decide something | — (a row with Ara's note opens the chat on her pane) |
 | **No action — proposed archive** | nothing to do, worth keeping | **Archive all** (one Undo for the section) |
-| **No action — proposed delete** | nothing to do, nothing to keep | **Delete all** (two taps, no Undo; a mail thread's mails move to the Trash, other chats are erased for good — the armed button says which) |
+| **No action — proposed for the Bin** | nothing to do, nothing to keep | **Bin all** (one Undo for the section; nothing is erased — see *The Bin* below) |
 | **Not sorted** | an unread chat with no word yet, a failed sorting, or a message newer than the sorting | — (the next press sorts them) |
 
 **A section's heading closes and opens it**, and the view remembers which are
 closed on this device — close *Action suggested* and *proposed archive* once
-and the view opens on the deletes. A closed section keeps its count and shows
-neither its rows nor its section action: nothing is archived or deleted that
-is not on screen (closing a section disarms its *Delete all*).
+and the view opens on the Bin proposals. A closed section keeps its count and
+shows neither its rows nor its section action: nothing is archived or binned
+that is not on screen.
 
 **Multi-select works here as on the tabs**: a long press on a row, or
 *Select*, starts it, and the bar acts on what is selected — whatever the
-sorting proposed for it, so rows of *proposed archive* can be deleted
-together (two taps, as ever). While selecting, each open section offers
+sorting proposed for it, so rows of *proposed archive* can be binned
+together. While selecting, each open section offers
 **Select all** (*Select none* once all are) in place of its own action, so
 the bar is the only thing that acts; a Shift-click range and the selection
-itself run over the rows of the open sections only. Deleting what the sorting
+itself run over the rows of the open sections only. Binning what the sorting
 proposed to archive teaches it nothing — that is what the feedback is for.
 
 Every row is the Chats list's own row: tapping opens the chat, the swipes and
-the tray (mark read, archive, mute, spam, delete) do what they do on the
+the tray (mark read, archive, mute, spam, bin) do what they do on the
 chat's tab. Under the row stands the sorting's one-line note ("Invoice from
 the plumber, CHF 320, due 30 Nov — pay it."). Where follow-ups are switched
 on (`CHAT_TRIAGE_FOLLOWUPS`, off by default: *The follow-up* below), an action
@@ -53,19 +53,31 @@ row opens the chat on its companion pane (`chat.html?id=…&pane=ara`), where
 the note is in full and a staged reply waits in the composer. Without a
 follow-up, an action row opens the chat on its messages like any other.
 
-**Delete all** takes two taps, and the armed button counts the rows and
-says what happens to them. It is armed for the rows it was armed over: a
-poll that changes the section (a chat sorted into it while the run still
-sorts, one archived elsewhere) disarms it, and the next tap arms it again for
-what is listed then — the second tap never deletes a row the first did not
-see. Once the second tap is given, the section says *Deleting… n of N* in
-place of the button until the last request has answered (moving a thread's
-mails to the Trash takes a while), so it never offers *Delete all* again
-over rows that are still being deleted.
+### The Bin
+
+Nothing triage offers erases (issue #505, step 2). **Bin all** and the
+tray's **Bin** put chats in the **Bin**: archived (the mailbox, the
+attention item and the lists follow as for an archive), with `binned_at`,
+and kept whole — messages, media, companion. The Chats page lists them
+under a **Bin** tab, with when each is shredded (`shred_at`), where a swipe
+right or **Restore** takes a chat back out and **Shred** (two taps) erases
+it at once with the existing erase (`POST /chats/<id>/delete`).
+
+- **The Shredder**: after `CHAT_BIN_DAYS` (default 30; `0` keeps binned
+  chats for good) the attention tick erases a binned chat
+  (`_bin_shred_due`, the same erase as Shred). An erase that fails leaves
+  the chat in the Bin for the next tick.
+- **An arrival** brings a binned chat back only when it is a person's (a
+  *protected* chat, below); anyone else's — the advertiser writing again —
+  stays in the Bin. A muted chat stays where it is either way.
+- **A starred chat** is never binned: the tray and the bar offer no Bin for
+  one, and binning unstars.
+- Binning is the user's act: an arrival turn's `--bin` is refused like its
+  mute (`_turn_flags`).
 
 The lists are there as soon as the fast pass has answered — a minute or two
 for several dozen chats — while Ara's notes are still being written; the
-status line says how many are still on their way. A chat archived or deleted
+status line says how many are still on their way. A chat archived or binned
 leaves the view; back (or *‹ Chats*) returns to the tabs.
 
 The view is in the URL (`chats.html#triage`): a chat opened from it and

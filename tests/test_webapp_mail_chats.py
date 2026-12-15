@@ -1162,17 +1162,16 @@ await ok('a chat a merge absorbed: the page follows it, quietly', async () => {
   assert.ok(!page._pollTimer);
 });
 
-await ok('the chat page\'s menu: Spam (mail only) hands over to the list; Delete takes two taps', async () => {
+await ok('the chat page\'s menu: Spam (mail only) hands over to the list; Bin, and in the Bin Restore or Shred', async () => {
   const el = await open();
   const m = el._menuHtml();
   const acts = [...m.matchAll(/data-chat-act="([a-z]+)"/g)].map((x) => x[1]);
-  assert.deepEqual(acts, ['spam', 'delete'], m);
+  assert.deepEqual(acts, ['spam', 'bin'], m);
   assert.ok(m.indexOf('data-flag="muted"') < m.indexOf('data-chat-act="spam"'), 'under Archive, Mute');
   assert.ok(m.includes(`title="Moves the thread's mails to the Junk folder of me@example.org, then mutes and archives the chat">Spam</button>`), m);
-  assert.ok(m.includes(`title="Moves the thread's mails to the Trash of me@example.org, then erases the chat here">Delete</button>`), m);
   // A messenger chat: no Spam.
   const sig = await open({ channel: 'signal', account: '+41000', participants: undefined });
-  assert.deepEqual([...sig._menuHtml().matchAll(/data-chat-act="([a-z]+)"/g)].map((x) => x[1]), ['delete']);
+  assert.deepEqual([...sig._menuHtml().matchAll(/data-chat-act="([a-z]+)"/g)].map((x) => x[1]), ['bin']);
   await sig._chatAct('spam');
   assert.deepEqual(replaced, [], 'nothing for a messenger chat');
   // Spam: handed to the list, which carries it out with its Undo — nothing sent here.
@@ -1184,27 +1183,24 @@ await ok('the chat page\'s menu: Spam (mail only) hands over to the list; Delete
   assert.deepEqual([h.id, h.kind, h.name], [ID, 'spam', 'Quarterly numbers']);
   assert.ok(!wire.some((w) => w.method === 'POST'), 'nothing sent from the page');
   store.delete(chats.HANDOFF_KEY);
-  // Delete: the first tap arms it and says what the second does.
+  // Bin: one tap, the flag, back to the list.
   replaced.length = 0;
-  await el._chatAct('delete');
+  const binning = el._chatAct('bin');
+  const flag = take((w) => w.method === 'POST', 'the bin');
+  assert.equal(flag.url, `/chats/${ENC}/flags`);
+  assert.deepEqual(flag.body, { binned: true });
+  flag.answer({ archived: true, muted: false, starred: false, binned_at: '2026-12-14T10:00:00Z' });
+  await binning;
+  assert.deepEqual(replaced, ['/chats.html'], 'binned: back to the list');
+  // In the Bin: Restore, and Shred in two taps.
+  const binned = await open({ binned_at: '2026-12-14T10:00:00Z', archived: true });
+  assert.deepEqual([...binned._menuHtml().matchAll(/data-chat-act="([a-z]+)"/g)].map((x) => x[1]), ['unbin', 'delete']);
+  replaced.length = 0;
+  await binned._chatAct('delete');
   assert.ok(!wire.some((w) => w.method === 'POST'), 'the first tap sends nothing');
-  assert.ok(el._actionsHtml().includes('>Move mails to Trash?</button>'), el._actionsHtml());
-  assert.ok(sig._actionsHtml().includes('>Delete</button>'));
-  sig._deleteArmed = true;
-  assert.ok(sig._actionsHtml().includes('>Delete for good?</button>'));
-  // Shutting the menu disarms it.
-  el._toggleMenu(false);
-  assert.ok(el._actionsHtml().includes('>Delete</button>'));
-  await el._chatAct('delete');
-  let p = el._chatAct('delete');
-  take((w) => w.method === 'POST', 'the delete').answer({ error: 'the mailbox has no Trash folder' }, 502);
-  await p;
-  assert.deepEqual(replaced, [], 'refused: the page stays');
-  const a = el._actionsHtml();
-  assert.ok(a.includes('The mailbox has no Trash folder') && a.includes('>Retry delete</button>'), a);
-  await el._chatAct('delete');
-  p = el._chatAct('delete');
-  const post = take((w) => w.method === 'POST', 'the delete');
+  assert.ok(binned._actionsHtml().includes('>Shred for good?</button>'), binned._actionsHtml());
+  const p = binned._chatAct('delete');
+  const post = take((w) => w.method === 'POST', 'the shred');
   assert.equal(post.url, `/chats/${ENC}/delete`);
   post.answer({ deleted: true });
   await p;

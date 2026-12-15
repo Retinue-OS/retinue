@@ -171,7 +171,7 @@ export const TRIAGE_SECTIONS = [
   // "— see Ara" is added where follow-ups write her notes (_triageHtml).
   { id: 'action', title: 'Action suggested' },
   { id: 'archive', title: 'No action — proposed archive' },
-  { id: 'delete', title: 'No action — proposed delete' },
+  { id: 'delete', title: 'No action — proposed for the Bin' },
   { id: 'unsorted', title: 'Not sorted' },
 ];
 // What the full page's ＋ can start (docs/mail-chats.md, "Writing"): the
@@ -205,7 +205,9 @@ const ACTIONS = {
   star: { done: 'Starred', failed: 'Not starred' },
   unstar: { done: 'Unstarred', failed: 'Not unstarred' },
   spam: { done: 'Marked as spam', failed: 'Not marked as spam', retry: 'Retry spam' },
-  delete: { done: 'Deleted', failed: 'Not deleted', retry: 'Retry delete' },
+  delete: { done: 'Shredded', failed: 'Not shredded', retry: 'Retry shred' },
+  bin: { done: 'Moved to the Bin', failed: 'Not moved to the Bin' },
+  unbin: { done: 'Restored', failed: 'Not restored' },
 };
 
 // The flags each flag action writes, exactly as a conversation has them.
@@ -215,6 +217,9 @@ const FLAGS = {
   // Stays archived — it only lets the next message bring the chat back.
   unmute: { muted: false },
   restore: { archived: false, muted: false },
+  // The Bin (issue #505): kept whole for the grace period, then shredded.
+  bin: { binned: true },
+  unbin: { binned: false, archived: false, muted: false },
   star: { starred: true },
   unstar: { starred: false },
 };
@@ -510,7 +515,7 @@ export function previewHtml(chat) {
 }
 
 // The three lists of the full page, in tab order.
-export const LIST_GROUPS = ['unread', 'read', 'archived'];
+export const LIST_GROUPS = ['unread', 'read', 'archived', 'bin'];
 
 // Which list a chat belongs in by its own flags and count: archived first
 // (an archived chat with unread messages is still archived — muted, or not
@@ -519,6 +524,7 @@ export const LIST_GROUPS = ['unread', 'read', 'archived'];
 // and after a write from here changed what it was computed from.
 export function deriveListGroup(chat) {
   const c = chat || {};
+  if (c.binned_at) return 'bin';
   if (c.archived) return 'archived';
   return Number(c.unread) > 0 ? 'unread' : 'read';
 }
@@ -548,7 +554,7 @@ export function deleteManyText(chats) {
   const what = mails === n ? 'Mails move to the Trash'
     : mails === 0 ? 'For good'
     : 'Mails move to the Trash, other chats are deleted for good';
-  return `Delete ${n} chat${n === 1 ? '' : 's'}? ${what}`;
+  return `Shred ${n} chat${n === 1 ? '' : 's'}? ${what}`;
 }
 
 // Whether Ara has a note on a row, or is writing one: a follow-up queued,
@@ -1409,7 +1415,7 @@ class RetinueChats extends RetinueCard {
     const done = !!(this._tri && this._tri.run && this._tri.run.state === 'done');
     const noWord = done ? 'Came in after the sorting.' : 'Not sorted yet.';
     for (const c of all) {
-      if (listGroup(c) === 'archived') continue;
+      if (listGroup(c) === 'archived' || listGroup(c) === 'bin') continue;
       const e = entries[c.id];
       if (!e) {
         if (listGroup(c) === 'unread') out.unsorted.push({ chat: c, entry: null, why: noWord });
@@ -1543,14 +1549,7 @@ class RetinueChats extends RetinueCard {
       } else if (sec.id === 'archive') {
         bulk = `<button type="button" class="tri-all archive" data-tri-all="archive">Archive all</button>`;
       } else if (sec.id === 'delete') {
-        // Armed for the rows it was armed over: a poll that changed them
-        // (a chat sorted in while it still sorts, one gone) disarms it, so
-        // the second tap never deletes a row the first one did not see.
-        if (this._triArmed === 'delete' && this._triArmedKey !== triKey(items)) this._triArmed = '';
-        bulk = this._triArmed === 'delete'
-          ? `<button type="button" class="tri-all delete confirm" data-tri-all="delete">${
-            esc(deleteManyText(items.map((it) => it.chat)))}</button>`
-          : `<button type="button" class="tri-all delete" data-tri-all="delete">Delete all</button>`;
+        bulk = `<button type="button" class="tri-all delete" data-tri-all="delete">Bin all</button>`;
       }
       // "see Ara" only where her follow-ups write notes (CHAT_TRIAGE_FOLLOWUPS;
       // off by default): an action row opens on her pane only when it has one.
@@ -1611,48 +1610,16 @@ class RetinueChats extends RetinueCard {
     this._rerender();
   }
 
-  // "Archive all" (one Undo for the section) and "Delete all" (two taps,
-  // no Undo) over the rows the section shows.
+  // "Archive all" and "Bin all", each with one Undo for the section, over
+  // the rows the section shows. Nothing triage offers erases: the Bin keeps
+  // every chat for its grace period (issue #505).
   async _triageAll(bucket) {
     if (!this._triage || this._flagging || !this._data) return;
     const ids = (this._triageSections(this._data)[bucket] || []).map((it) => it.chat.id);
     if (!ids.length) return;
-    if (bucket === 'archive') {
-      this._triArmed = '';
-      await this._runBulk(ids, 'archive');
-      return;
-    }
-    if (bucket !== 'delete') return;
-    const key = triKey(this._triageSections(this._data).delete);
-    if (this._triArmed !== 'delete' || this._triArmedKey !== key) {
-      // The first tap — or a second one over rows that changed since the
-      // first: (re-)armed for what is listed now, and nothing deleted.
-      this._triArmed = 'delete';
-      this._triArmedKey = key;
-      this._rerender();
-      return;
-    }
     this._triArmed = '';
-    this._flagging = true;
-    // Deleting takes a while (a mail thread's mails move to the Trash one
-    // request at a time): the section says it is under way, and how far,
-    // instead of offering "Delete all" again over rows still being deleted.
-    const progress = { total: ids.length, done: 0 };
-    this._triDeleting = progress;
-    this._rerender();
-    try {
-      const outs = await this._deleteMany(ids, () => {
-        progress.done += 1;
-        if (this._triDeleting === progress) this._rerender();
-      });
-      const ok = outs.filter((o) => o && o.ok).length;
-      showNotice(ok === ids.length ? `${ACTIONS.delete.done} ${ok}`
-        : `${ACTIONS.delete.done} ${ok} of ${ids.length} — ${ids.length - ok} failed`);
-    } finally {
-      this._flagging = false;
-      if (this._triDeleting === progress) this._triDeleting = null;
-      if (this._triage) this._rerender();
-    }
+    if (bucket === 'archive') await this._runBulk(ids, 'archive');
+    else if (bucket === 'delete') await this._runBulk(ids, 'bin');
   }
 
   // ── Multi-select ───────────────────────────────────────────────────────────
@@ -1733,6 +1700,10 @@ class RetinueChats extends RetinueCard {
       // every one selected is unread.
       if (all((c) => listGroup(c) === 'unread')) out.push('read');
       out.push('archive', 'mute');
+    } else if (this._scope === 'bin') {
+      // The Bin: back out, or shredded now (two taps) — nothing else.
+      out.push('unbin', 'delete');
+      return out;
     } else if (this._scope === 'archived') {
       out.push('restore', all((c) => c.muted) ? 'unmute' : 'mute');
     } else {
@@ -1742,7 +1713,8 @@ class RetinueChats extends RetinueCard {
     out.push(all((c) => c.starred) ? 'unstar' : 'star');
     // Spam only where every chat selected is a mail thread.
     if (all(isMail)) out.push('spam');
-    out.push('delete');
+    // A starred chat stays on the Desk: no Bin for a selection holding one.
+    if (!chats.some((c) => c.starred)) out.push('bin');
     return out;
   }
 
@@ -1755,7 +1727,7 @@ class RetinueChats extends RetinueCard {
     const chats = inScope.filter((c) => this._selected.has(c.id));
     const n = chats.length;
     const LABEL = { read: 'Mark read', archive: 'Archive', mute: 'Mute', unmute: 'Unmute', restore: 'Restore',
-      star: '&#9733; Star', unstar: 'Unstar', spam: 'Spam', delete: 'Delete' };
+      star: '&#9733; Star', unstar: 'Unstar', spam: 'Spam', delete: 'Shred', bin: 'Bin', unbin: 'Restore' };
     const btn = (what) => {
       if (what === 'delete' && this._bulkArmed) {
         return `<button type="button" class="bulk delete confirm" data-bulk="delete">${
@@ -1885,7 +1857,10 @@ class RetinueChats extends RetinueCard {
       return { ok: true, undo };
     }
     const flags = FLAGS[what];
-    const before = chat ? { archived: !!chat.archived, muted: !!chat.muted, starred: !!chat.starred } : null;
+    // Undo writes back what the row had; `binned` only where the Bin is
+    // involved (the action bins, or the chat was binned).
+    const before = chat ? { archived: !!chat.archived, muted: !!chat.muted, starred: !!chat.starred,
+      ...((chat.binned_at || 'binned' in flags) ? { binned: !!chat.binned_at } : {}) } : null;
     const out = await this._postFlags(id, flags);
     if (!out.ok) return out;
     return {
@@ -1905,6 +1880,7 @@ class RetinueChats extends RetinueCard {
     const chat = this._chat(id);
     if (chat) {
       chat.archived = !!doc.archived; chat.muted = !!doc.muted; chat.starred = !!doc.starred;
+      chat.binned_at = doc.binned_at || null;
       chat.list_group = deriveListGroup(chat);
     }
     if (doc.muted) shelf.muted(`chat:${id}`);
@@ -1940,7 +1916,8 @@ class RetinueChats extends RetinueCard {
     const flags = typeof action === 'string' ? FLAGS[action] : action;
     if (!id || !flags || this._flagging) return;
     const chat0 = (this._data && this._data.chats || []).find((c) => c.id === id);
-    const before = chat0 ? { archived: !!chat0.archived, muted: !!chat0.muted } : null;
+    const before = chat0 ? { archived: !!chat0.archived, muted: !!chat0.muted,
+      ...((chat0.binned_at || 'binned' in flags) ? { binned: !!chat0.binned_at } : {}) } : null;
     this._flagging = true;
     try {
       const res = await fetch(`/chats/${encodeURIComponent(id)}/flags`, {
@@ -1955,6 +1932,7 @@ class RetinueChats extends RetinueCard {
       const chat = (this._data && this._data.chats || []).find((c) => c.id === id);
       if (chat) {
         chat.archived = !!doc.archived; chat.muted = !!doc.muted; chat.starred = !!doc.starred;
+        chat.binned_at = doc.binned_at || null;
         // Archive and Restore move the row between tabs; the server's group
         // was computed before them, so the flags just written decide it.
         chat.list_group = deriveListGroup(chat);
@@ -1966,7 +1944,7 @@ class RetinueChats extends RetinueCard {
       this._failed.delete(id);
       this._changed();
       // What took the row out of view (or brought it back) can be taken back.
-      const said = { archive: 'Archived', mute: 'Muted', restore: 'Restored' }[action];
+      const said = { archive: 'Archived', mute: 'Muted', restore: 'Restored', bin: 'Moved to the Bin', unbin: 'Restored' }[action];
       if (said && before) {
         offerUndo(`${said} · ${chat ? chat.name : ''}`, () => this._setFlags(id, before));
       }
@@ -2279,10 +2257,12 @@ class RetinueChats extends RetinueCard {
   // where the payload carries no counts).
   _counts(d, all) {
     const given = d && d.counts;
-    if (!this._dirty && given && LIST_GROUPS.every((g) => typeof given[g] === 'number')) {
-      return { unread: given.unread, read: given.read, archived: given.archived };
+    // A server from before the Bin states no `bin` count: none is binned.
+    if (!this._dirty && given && ['unread', 'read', 'archived'].every((g) => typeof given[g] === 'number')) {
+      return { unread: given.unread, read: given.read, archived: given.archived,
+        bin: typeof given.bin === 'number' ? given.bin : 0 };
     }
-    const n = { unread: 0, read: 0, archived: 0 };
+    const n = { unread: 0, read: 0, archived: 0, bin: 0 };
     for (const c of all) n[listGroup(c)] += 1;
     return n;
   }
@@ -2292,7 +2272,7 @@ class RetinueChats extends RetinueCard {
   // messages). Starred chats lead whichever list is showing.
   _filterHtml(counts) {
     if (!this._full) return '';
-    const LABELS = { unread: 'Unread', read: 'Read', archived: 'Archived' };
+    const LABELS = { unread: 'Unread', read: 'Read', archived: 'Archived', bin: 'Bin' };
     const tab = (scope) => {
       const on = this._scope === scope;
       const n = scope === 'unread' && counts && counts.unread > 0
@@ -2311,6 +2291,7 @@ class RetinueChats extends RetinueCard {
       unread: 'Nothing unread.',
       read: 'No read chats.',
       archived: 'No archived chats.',
+      bin: 'The Bin is empty.',
     }[this._scope];
   }
 
@@ -2357,11 +2338,17 @@ class RetinueChats extends RetinueCard {
     // button says what before the second tap: the mails move to the
     // mailbox's Trash (nothing is expunged), then the chat is erased here.
     const mailbox = c.account || 'the mailbox';
+    // Shred: the Bin's alone — erased for good, after a second tap.
     const del = isMail(c)
-      ? again('delete', 'Delete',
+      ? again('delete', 'Shred',
           `Moves the thread's mails to the Trash of ${mailbox}, then erases the chat here`,
-          'Move mails to Trash?')
-      : again('delete', 'Delete', 'Erase this chat and all its messages from the system');
+          'Shred for good?')
+      : again('delete', 'Shred', 'Erase this chat and all its messages from the system', 'Shred for good?');
+    // Bin (issue #505): out of every list, kept whole and restorable until
+    // the grace period ends. Not for a starred chat, which stays on the Desk.
+    const bin = c.starred ? '' : act('Bin', 'bin',
+      `Into the Bin: kept and restorable${c.shred_at ? ` until ${String(c.shred_at).slice(0, 10)}` : ''}, then shredded`);
+    const inBin = scope === 'bin';
     // Spam: a mail thread's alone — its mails go to the Junk folder, and
     // the chat is muted and archived. A messenger chat is muted instead.
     const spam = isMail(c)
@@ -2373,24 +2360,26 @@ class RetinueChats extends RetinueCard {
     // What a swipe does is in the tray too — Mark read and Archive beside
     // Star and Mute — so a keyboard, which opens the tray with the
     // context-menu key, reaches everything a finger does.
-    const tray = star + (archived
+    const tray = inBin
+      ? act('Restore', 'unbin', 'Take this chat out of the Bin, back into the list') + del
+      : star + (archived
       ? act('Restore', 'restore', 'Put this chat back in the list') +
         (c.muted
           ? act('Unmute', 'unmute', 'Stay archived, but come back when it speaks')
           : act('Mute', 'mute', 'Keep it out of the list, even when it speaks')) +
-        spam + del
+        spam + bin
       : (scope === 'unread'
         ? act('Mark read', 'read', 'Mark everything in this chat as read') : '') +
         act('Archive', 'archive', 'Out of the list until the next message') +
         act('Mute', 'mute',
             'Out of the list, and the next message does not bring it back') +
-        spam + del);
+        spam + bin);
     // The two sides of a swipe, per tab: right marks read (Unread),
     // restores (Archived) or does nothing (Read — nothing to mark); left
     // uncovers the tray everywhere and commits nothing, however far or fast
     // (no data-quick-left): archiving takes a tap on the tray's button.
-    const quick = { unread: 'read', archived: 'restore' }[scope] || '';
-    const QUICK_LABEL = { read: 'Mark read', restore: 'Restore' };
+    const quick = { unread: 'read', archived: 'restore', bin: 'unbin' }[scope] || '';
+    const QUICK_LABEL = { read: 'Mark read', restore: 'Restore', unbin: 'Restore' };
     const under = !this._full ? ''
       : (quick ? `<div class="quick ${quick}" aria-hidden="true">${QUICK_LABEL[quick]}</div>` : '') +
         `<div class="tray">${tray}</div>`;
@@ -2435,7 +2424,7 @@ class RetinueChats extends RetinueCard {
     // that is not archived. The Archived tab is where archived chats remain
     // reachable — and where Restore puts them back.
     const scope = this._full ? this._scope : '';
-    const inScope = (c) => (scope ? listGroup(c) === scope : listGroup(c) !== 'archived');
+    const inScope = (c) => (scope ? listGroup(c) === scope : !['archived', 'bin'].includes(listGroup(c)));
     // The full page's filter narrows the tab; how many chats of it that
     // hides is said under the filter, so none is hidden unsaid.
     const ofTab = all.filter(inScope);

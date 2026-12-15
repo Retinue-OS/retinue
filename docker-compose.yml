@@ -285,6 +285,10 @@ services:
       # value here and on the messenger gateways; unset, deletion is refused.
       # Not a *_GATEWAY_TOKEN on purpose — agent sessions inherit those.
       - CHAT_ERASE_TOKEN
+      # The Bin's grace period in days (default 30): a binned chat is erased
+      # by the Shredder this long after it was binned; 0 keeps binned chats
+      # for good (docs/chat-triage.md, "The Bin").
+      - CHAT_BIN_DAYS
       # The chat surface's ownership of inbound messages: "1" (the default)
       # has the chat take every arrival — the user sees it there, pushed, for
       # no model turn, and the gateway marks it delivered — and run a companion

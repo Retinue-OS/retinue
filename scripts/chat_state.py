@@ -656,6 +656,12 @@ def state_filename(chat_id: str) -> str:
     return hashlib.sha256((chat_id or "").encode("utf-8")).hexdigest()[:32] + ".json"
 
 
+
+def _now_iso() -> str:
+    """Now, as the UTC stamp the documents keep."""
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
 class ChatStateStore:
     """One JSON document per chat; atomic writes behind one in-process lock."""
 
@@ -717,6 +723,11 @@ class ChatStateStore:
             "draft_version": 0,
             "archived": False,
             "muted": False,
+            # The Bin (issue #505): when the user threw the chat out, or None.
+            # A binned chat is archived too — the mailbox, the attention item
+            # and the lists follow the archive — and is kept whole until the
+            # grace period ends, when the Shredder erases it.
+            "binned_at": None,
             # The user's mark: the chat sorts above the rest of its list.
             # Independent of the two above — muting, restoring and an arrival
             # all leave it as it is.
@@ -1898,7 +1909,7 @@ class ChatStateStore:
                 self._write(doc)
             return doc, True
 
-    def unarchive_unless_muted(self, chat_id: str) -> dict:
+    def unarchive_unless_muted(self, chat_id: str, *, protected: bool = True) -> dict:
         """Bring an archived chat back for a new message — unless it is muted.
 
         The check and the write are one operation under the lock because they
@@ -1909,16 +1920,25 @@ class ChatStateStore:
         back in the active list. Nothing wrote these flags concurrently with
         the rail until the dashboard could, which is why the split version
         stood for as long as it did.
+
+        A binned chat comes back out of the Bin only when ``protected`` (a
+        chat with a person, issue #505); any other stays binned.
         """
         with self._lock:
             doc = self._read(chat_id)
+            if doc.get("binned_at") and not protected:
+                # A binned chat stays in the Bin for anyone but a person
+                # (issue #505): advertising that writes again is not back.
+                return doc
             if doc.get("archived") and not doc.get("muted"):
                 doc["archived"] = False
+                doc["binned_at"] = None
                 self._write(doc)
             return doc
 
     def set_flags(self, chat_id: str, *, archived: bool | None = None,
                   muted: bool | None = None, starred: bool | None = None,
+                  binned: bool | None = None,
                   forget_asked: bool = False) -> dict:
         """Set a chat's user-facing flags, which say where the user wants
         the chat on their screen and nothing else. `starred` puts it at the
@@ -1936,6 +1956,9 @@ class ChatStateStore:
 
         The inverse rule lives in :meth:`unarchive_unless_muted`, which an
         arrival calls: a new message un-archives an unmuted chat.
+
+        ``binned``: into the Bin (issue #505) — archived, unstarred, with
+        ``binned_at`` — or out of it; any unarchive takes it out too.
 
         ``forget_asked``, with ``archived`` false: the user brought the
         thread back, and what the turns that completed so far asked
@@ -1957,6 +1980,18 @@ class ChatStateStore:
                     doc["archived"] = True
             if starred is not None:
                 doc["starred"] = bool(starred)
+            if binned is not None:
+                # Binning archives and unstars (a starred chat stays on the
+                # Desk — the page offers no Bin for one); taking a chat out
+                # of the Bin leaves the archive to the call's own `archived`.
+                if binned:
+                    doc["binned_at"] = doc.get("binned_at") or _now_iso()
+                    doc["archived"] = True
+                    doc["starred"] = False
+                else:
+                    doc["binned_at"] = None
+            elif archived is False:
+                doc["binned_at"] = None
             self._write(doc)
             return doc
 

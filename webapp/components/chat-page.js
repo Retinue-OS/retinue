@@ -144,7 +144,7 @@ import { canRecord, micErrorText, recordingRowHtml, statusRowHtml, Waveform, VOI
 import { pastedFiles, pastedText } from './clipboard.js';
 import {
   avatarHtml, avatarInitials, avatarKey, colorFor, CHANNELS, contactHref, isMail, participantsText,
-  handOffChatAction, commitChatAction,
+  handOffChatAction, commitChatAction, reasonOf,
 } from './chats.js';
 import { openAttentionSheet, instructedSummary } from './attention-sheet.js';
 import { shelf, goLive, takeRestore, threadFacts } from './shelf-store.js';
@@ -3343,12 +3343,21 @@ class RetinueChatPage extends HTMLElement {
     const mail = isMail(c);
     const mailbox = c.account || 'the mailbox';
     const armed = !!this._deleteArmed;
-    const label = armed ? (mail ? 'Move mails to Trash?' : 'Delete for good?')
-      : (this._deleteFailed ? (this._deleteFailed.unconfigured ? 'Delete not set up' : 'Retry delete') : 'Delete');
+    const label = armed ? 'Shred for good?'
+      : (this._deleteFailed ? (this._deleteFailed.unconfigured ? 'Shred not set up' : 'Retry shred') : 'Shred');
+    // The Bin (issue #505): outside it the chat is binned, kept whole and
+    // restorable for the grace period; inside it, Restore or Shred for good.
+    if (!c.binned_at) {
+      return `<div class="items" data-chat-acts>` +
+        (mail
+          ? `<button class="item" data-chat-act="spam" title="Moves the thread's mails to the Junk folder of ` +
+            `${esc(mailbox)}, then mutes and archives the chat">Spam</button>` : '') +
+        (c.starred ? '' : `<button class="item danger" data-chat-act="bin" title="Into the Bin: kept and ` +
+          `restorable${c.shred_at ? ` until ${esc(String(c.shred_at).slice(0, 10))}` : ''}, then shredded">Bin</button>`) +
+        `</div>`;
+    }
     return `<div class="items" data-chat-acts>` +
-      (mail
-        ? `<button class="item" data-chat-act="spam" title="Moves the thread's mails to the Junk folder of ` +
-          `${esc(mailbox)}, then mutes and archives the chat">Spam</button>` : '') +
+      `<button class="item" data-chat-act="unbin" title="Take this chat out of the Bin">Restore from Bin</button>` +
       `<button class="item danger${armed ? ' confirm' : ''}" data-chat-act="delete" title="${mail
         ? `Moves the thread's mails to the Trash of ${esc(mailbox)}, then erases the chat here`
         : 'Erase this chat and all its messages from the system'}">${label}</button>` +
@@ -3392,6 +3401,36 @@ class RetinueChatPage extends HTMLElement {
           else this._showNote(`Not marked as spam: ${esc(out.reason)}`);
         },
       });
+      return;
+    }
+    if (what === 'bin' || what === 'unbin') {
+      this._toggleMenu(false);
+      const body = what === 'bin' ? { binned: true } : { binned: false, archived: false, muted: false };
+      this._acting = true;
+      try {
+        const res = await fetch(`/chats/${encodeURIComponent(this._id)}/flags`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        });
+        if (!res.ok) {
+          this._showNote(`${what === 'bin' ? 'Not moved to the Bin' : 'Not restored'}: ${esc(await reasonOf(res, `The server answered ${res.status}.`))}`);
+          return;
+        }
+        const out = await res.json();
+        if (this._chat) {
+          this._chat.archived = !!out.archived; this._chat.muted = !!out.muted;
+          this._chat.starred = !!out.starred; this._chat.binned_at = out.binned_at || null;
+        }
+        if (what === 'bin') {
+          // To the list; the chat waits in its Bin tab, one tap from Restore.
+          shelf.muted(this._shelfKey());
+          location.replace(CHATS_URL);
+          return;
+        }
+      } finally {
+        this._acting = false;
+      }
+      this._refreshActionsUi();
+      this._refreshFlagsUi();
       return;
     }
     if (what !== 'delete') return;

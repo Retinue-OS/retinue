@@ -250,7 +250,7 @@ await ok('the tabs are a tablist; the Unread tab carries the number of unread ch
   assert.ok(h.includes('role="tablist"'), h);
   const tabs = [...h.matchAll(/<button type="button" role="tab"[^>]*data-scope="([a-z]+)">([^<]*)(?:<span class="tab-count">(\d+)<\/span>)?/g)]
     .map((m) => [m[1], m[2].trim(), m[3] || '']);
-  assert.deepEqual(tabs, [['unread', 'Unread', '7'], ['read', 'Read', ''], ['archived', 'Archived', '']],
+  assert.deepEqual(tabs, [['unread', 'Unread', '7'], ['read', 'Read', ''], ['archived', 'Archived', ''], ['bin', 'Bin', '']],
     'the payload\'s counts while the list is as fetched');
   assert.ok(/aria-selected="true"[^>]*tabindex="0" data-scope="unread"/.test(h), 'the selected tab is the tab stop');
   assert.ok(/aria-selected="false"[^>]*tabindex="-1" data-scope="read"/.test(h));
@@ -321,15 +321,15 @@ await ok('swipes per tab: Unread right=read, Read nothing, Archived right=restor
   assert.deepEqual(rowAttrs(html(el), 'u1'), { quick: 'read', left: '' });
   assert.ok(html(el).includes('<div class="quick read" aria-hidden="true">Mark read</div>'));
   assert.ok(!html(el).includes('<div class="quick-left'), 'a full swipe left never archives');
-  assert.deepEqual(trayOf(html(el), 'u1'), ['star', 'read', 'archive', 'mute', 'delete']);
+  assert.deepEqual(trayOf(html(el), 'u1'), ['star', 'read', 'archive', 'mute', 'bin']);
   tab(el, 'read');
   assert.deepEqual(rowAttrs(html(el), 'r1'), { quick: '', left: '' });
   assert.ok(!html(el).includes('<div class="quick '), 'no right-hand-swipe layer where nothing commits');
-  assert.deepEqual(trayOf(html(el), 'r1'), ['star', 'archive', 'mute', 'delete']);
+  assert.deepEqual(trayOf(html(el), 'r1'), ['star', 'archive', 'mute', 'bin']);
   tab(el, 'archived');
   assert.deepEqual(rowAttrs(html(el), 'a1'), { quick: 'restore', left: '' });
   assert.ok(!html(el).includes('<div class="quick-left'), 'the left swipe opens the tray here too');
-  assert.deepEqual(trayOf(html(el), 'a1'), ['star', 'restore', 'unmute', 'delete']);
+  assert.deepEqual(trayOf(html(el), 'a1'), ['star', 'restore', 'unmute', 'bin']);
 });
 
 await ok('swipe right on Unread marks read: POST {seen}, the row moves to Read, Undo restores', async () => {
@@ -500,62 +500,85 @@ const fakeBtn = (confirm) => ({ classList: { add() {}, remove() {} }, dataset: c
 
 await ok('the same tray on every tab and channel; Spam on mail only', async () => {
   const el = await mount(payload(MIXED));
-  assert.deepEqual(trayOf(html(el), 'su'), ['star', 'read', 'archive', 'mute', 'delete']);
-  assert.deepEqual(trayOf(html(el), 'mu'), ['star', 'read', 'archive', 'mute', 'spam', 'delete']);
+  assert.deepEqual(trayOf(html(el), 'su'), ['star', 'read', 'archive', 'mute', 'bin']);
+  assert.deepEqual(trayOf(html(el), 'mu'), ['star', 'read', 'archive', 'mute', 'spam', 'bin']);
   tab(el, 'read');
-  assert.deepEqual(trayOf(html(el), 'sr'), ['star', 'archive', 'mute', 'delete']);
-  assert.deepEqual(trayOf(html(el), 'mr'), ['star', 'archive', 'mute', 'spam', 'delete']);
+  assert.deepEqual(trayOf(html(el), 'sr'), ['star', 'archive', 'mute', 'bin']);
+  assert.deepEqual(trayOf(html(el), 'mr'), ['star', 'archive', 'mute', 'spam', 'bin']);
   tab(el, 'archived');
-  assert.deepEqual(trayOf(html(el), 'sa'), ['star', 'restore', 'mute', 'delete']);
-  assert.deepEqual(trayOf(html(el), 'ma'), ['star', 'restore', 'mute', 'spam', 'delete']);
+  assert.deepEqual(trayOf(html(el), 'sa'), ['star', 'restore', 'mute', 'bin']);
+  assert.deepEqual(trayOf(html(el), 'ma'), ['star', 'restore', 'mute', 'spam', 'bin']);
   assert.ok(liOf(html(el), 'ma').includes('title="Moves the thread&#39;s mails to the Junk folder of me@example.org, then mutes and archives the chat"'));
 });
 
-await ok('Delete takes two taps on every tab, mail and messenger alike', async () => {
-  for (const [scope, sid, mid] of [['unread', 'su', 'mu'], ['read', 'sr', 'mr'], ['archived', 'sa', 'ma']]) {
-    const el = await mount(payload(MIXED));
-    tab(el, scope);
-    const h = html(el);
-    const delOf = (id) => (/<button type="button" class="delete"[^>]*>Delete<\/button>/.exec(liOf(h, id)) || [''])[0];
-    assert.ok(delOf(mid).includes('data-confirm="Move mails to Trash?"'), delOf(mid));
-    assert.ok(delOf(mid).includes('Moves the thread&#39;s mails to the Trash of me@example.org, then erases the chat here'));
-    assert.ok(delOf(sid) && !delOf(sid).includes('data-confirm'), delOf(sid));
-    for (const id of [sid, mid]) {
-      const btn = fakeBtn(id === mid ? 'Move mails to Trash?' : '');
-      el._confirmDelete(id, btn);
-      assert.equal(btn.textContent, id === mid ? 'Move mails to Trash?' : 'Delete for good?', 'armed, and saying so');
-      await settle();
-      assert.deepEqual(wire.filter((w) => w.method === 'POST'), [], 'the first tap sends nothing');
-      el._confirmDelete(id, btn);
-      const post = take((w) => w.method === 'POST', 'the delete');
-      assert.equal(post.url, `/chats/${id}/delete`);
-      post.answer({ deleted: true });
-      await settle();
-      assert.ok(!rowIds(html(el)).includes(id), `${scope}: ${id} is gone`);
-    }
-    assert.equal(toast === null || !toast.text.includes('Deleted'), true, 'no Undo for a delete');
+await ok('Shred is the Bin\'s alone, and takes two taps, mail and messenger alike', async () => {
+  const binned = MIXED.map((c) => ({ ...c, list_group: 'bin', archived: true, binned_at: '2026-12-01T00:00:00Z' }));
+  const el = await mount(payload(binned));
+  tab(el, 'bin');
+  const h = html(el);
+  assert.deepEqual(trayOf(h, 'su'), ['unbin', 'delete']);
+  const delOf = (id) => (/<button type="button" class="delete"[^>]*>Shred<\/button>/.exec(liOf(h, id)) || [''])[0];
+  assert.ok(delOf('mu').includes('data-confirm="Shred for good?"'), delOf('mu'));
+  assert.ok(delOf('mu').includes('Moves the thread&#39;s mails to the Trash of me@example.org, then erases the chat here'));
+  for (const id of ['su', 'mu']) {
+    const btn = fakeBtn('Shred for good?');
+    el._confirmDelete(id, btn);
+    assert.equal(btn.textContent, 'Shred for good?', 'armed, and saying so');
+    await settle();
+    assert.deepEqual(wire.filter((w) => w.method === 'POST'), [], 'the first tap sends nothing');
+    el._confirmDelete(id, btn);
+    const post = take((w) => w.method === 'POST', 'the shred');
+    assert.equal(post.url, `/chats/${id}/delete`);
+    post.answer({ deleted: true });
+    await settle();
+    assert.ok(!rowIds(html(el)).includes(id), `${id} is gone`);
   }
 });
 
-await ok('a failed delete comes back with the server\'s reason and a Retry', async () => {
+await ok('Bin from the tray: binned with an Undo, listed in the Bin, restored from it', async () => {
   const el = await mount(payload(MIXED));
-  const btn = fakeBtn('Move mails to Trash?');
+  el._setFlags('su', 'bin');
+  const post = take((w) => w.method === 'POST', 'the bin');
+  assert.equal(post.url, '/chats/su/flags');
+  assert.deepEqual(post.body, { binned: true });
+  post.answer({ archived: true, muted: false, starred: false, binned_at: '2026-12-14T10:00:00Z' });
+  await settle();
+  assert.ok(!rowIds(html(el)).includes('su'), 'gone from Unread');
+  assert.ok(toast && toast.text.includes('Moved to the Bin'), toast && toast.text);
+  tab(el, 'bin');
+  assert.deepEqual(rowIds(html(el)), ['su']);
+  el._swipe._onQuick('su', 'unbin', null);
+  const back = take((w) => w.method === 'POST', 'the restore');
+  assert.deepEqual(back.body, { binned: false, archived: false, muted: false });
+  back.answer({ archived: false, muted: false, starred: false, binned_at: null });
+  await settle();
+  assert.deepEqual(rowIds(html(el)), [], 'out of the Bin');
+});
+
+await ok('a starred chat offers no Bin', async () => {
+  const el = await mount(payload([chat('st', { unread: 1, list_group: 'unread', starred: true })]));
+  assert.ok(!trayOf(html(el), 'st').includes('bin'));
+});
+
+await ok('a failed shred comes back with the server\'s reason and a Retry', async () => {
+  const binned = MIXED.map((c) => ({ ...c, list_group: 'bin', archived: true, binned_at: '2026-12-01T00:00:00Z' }));
+  const el = await mount(payload(binned));
+  tab(el, 'bin');
+  const btn = fakeBtn('Shred for good?');
   el._confirmDelete('mu', btn);
   el._confirmDelete('mu', btn);
-  take((w) => w.method === 'POST', 'the delete').answer(
+  take((w) => w.method === 'POST', 'the shred').answer(
     { error: "the chat's messages could not be completely erased (mail-gateway: the mailbox has no Trash folder)" }, 502);
   await settle();
   const li = liOf(html(el), 'mu');
-  assert.ok(li.includes('<li class="swipe failed"') || /class="swipe failed/.test(li), li.slice(0, 80));
-  assert.ok(li.includes('Not deleted: The chat&#39;s messages could not be completely erased (mail-gateway: the mailbox has no Trash folder)'), li);
-  assert.ok(li.includes('>Retry delete</button>'), li);
-  // A deployment without the capability: 503, and no reason given.
-  el._confirmDelete('su', fakeBtn(''));
-  el._confirmDelete('su', fakeBtn(''));
-  take((w) => w.method === 'POST', 'the delete').answer({}, 503);
+  assert.ok(/class="swipe failed/.test(li), li.slice(0, 80));
+  assert.ok(li.includes('Not shredded: The chat&#39;s messages could not be completely erased (mail-gateway: the mailbox has no Trash folder)'), li);
+  assert.ok(li.includes('>Retry shred</button>'), li);
+  el._confirmDelete('su', fakeBtn('Shred for good?'));
+  el._confirmDelete('su', fakeBtn('Shred for good?'));
+  take((w) => w.method === 'POST', 'the shred').answer({}, 503);
   await settle();
-  assert.ok(liOf(html(el), 'su').includes('Not deleted: Delete not set up'));
-  assert.ok(liOf(html(el), 'su').includes('>Delete not set up</button>'));
+  assert.ok(liOf(html(el), 'su').includes('Not shredded: Delete not set up'));
 });
 
 await ok('Spam is deferred: nothing sent in the window, Undo sends nothing, its end sends it', async () => {
@@ -693,7 +716,7 @@ await ok('a long press starts selecting with that row; a tap toggles; the bar co
   assert.equal(history.state && history.state.chatsSelect, true, 'the mode is a history entry');
   let h = html(el);
   assert.ok(barOf(h).includes('1 selected'), barOf(h));
-  assert.deepEqual(bulkActs(h), ['read', 'archive', 'mute', 'star', 'delete', 'cancel'],
+  assert.deepEqual(bulkActs(h), ['read', 'archive', 'mute', 'star', 'bin', 'cancel'],
     'what the tray offers; no Spam for messenger chats');
   assert.ok(/class="swipe selected" data-id="u1"/.test(h));
   assert.ok(liOf(h, 'u1').includes('aria-pressed="true"'));
@@ -812,29 +835,28 @@ await ok('a partial failure: counted in the toast, each failed row says why', as
   assert.equal(undos.length, 2, 'only what was done is undone');
 });
 
-await ok('a bulk delete takes two taps, and says what the second does', async () => {
+await ok('a bulk Bin outside the Bin, a bulk Shred in it in two taps', async () => {
   const el = await mount(payload(MIXED));
   el._enterSelect('su');
   el._toggleSelect('mu', {});
-  assert.deepEqual(bulkActs(html(el)), ['read', 'archive', 'mute', 'star', 'delete', 'cancel'], 'a messenger chat among them: no Spam');
-  el._bulk('delete');
+  assert.deepEqual(bulkActs(html(el)), ['read', 'archive', 'mute', 'star', 'bin', 'cancel'], 'a messenger chat among them: no Spam');
+  el._exitSelect();
+  const binned = MIXED.map((c) => ({ ...c, list_group: 'bin', archived: true, binned_at: '2026-12-01T00:00:00Z' }));
+  const bin = await mount(payload(binned));
+  tab(bin, 'bin');
+  bin._enterSelect('su');
+  bin._toggleSelect('mu', {});
+  assert.deepEqual(bulkActs(html(bin)), ['unbin', 'delete', 'cancel']);
+  bin._bulk('delete');
   await settle();
   assert.deepEqual(wire.filter((w) => w.method === 'POST'), [], 'armed only');
-  assert.ok(barOf(html(el)).includes('Delete 2 chats? Mails move to the Trash'), barOf(html(el)));
-  el._bulk('delete');
+  assert.ok(barOf(html(bin)).includes('Shred 2 chats? Mails move to the Trash'), barOf(html(bin)));
+  bin._bulk('delete');
   const dels = await answerAll((w) => w.method === 'POST',
     (w) => (w.url.includes('mu') ? { error: 'the mailbox has no Trash folder' } : { deleted: true }),
     (w) => (w.url.includes('mu') ? 502 : 200));
   assert.deepEqual(dels.map((w) => w.url).sort(), ['/chats/mu/delete', '/chats/su/delete']);
-  assert.deepEqual(rowIds(html(el)), ['mu']);
-  assert.ok(liOf(html(el), 'mu').includes('Not deleted: The mailbox has no Trash folder'));
-  // Messenger chats only: "For good".
-  const two = await mount(payload([chat('x1', { unread: 1 }), chat('x2', { unread: 1 })]));
-  two._enterSelect('x1');
-  two._toggleSelect('x2', {});
-  two._bulk('delete');
-  assert.ok(barOf(html(two)).includes('Delete 2 chats? For good'));
-  two._exitSelect();
+  assert.ok(liOf(html(bin), 'mu').includes('Not shredded: The mailbox has no Trash folder'));
 });
 
 await ok('a bulk spam: offered only when every chat is a mail; deferred like one', async () => {

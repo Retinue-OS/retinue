@@ -373,7 +373,9 @@ license to skip the skill. Three standing rules:
   never archive a starred thread on your own initiative.
   A **chat** (a messenger or mail thread) the user tells you to archive is
   archived the same way, with `scripts/chat-flags.py --chat <id> --archive
-  --mute`; its `--star` is theirs too, and a chat has no delete.
+  --mute`; its `--star` is theirs too. Binning and shredding a chat are the
+  user's own presses on the Chats page (its Bin keeps a chat for
+  `CHAT_BIN_DAYS`, then shreds it) — never yours.
 - Threads of kind `edit` (project command bar) get the change applied to the
   project file plus a one-sentence confirmation.
 - **"Switch off continuous conversation"** — the user asking, in any

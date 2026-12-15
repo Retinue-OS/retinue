@@ -2695,34 +2695,23 @@ await ok('no ＋ without an offer; a gateway without the endpoint is not asked a
   assert.ok(wire.some((w) => w.url === '/chats/compose'), 'asked again with the next refresh');
 });
 
-await ok('Delete on a mail thread says the mails go to the Trash; a messenger chat\'s as before', async () => {
+await ok('Shred (the Bin\'s) on a mail thread says the mails go to the Trash', async () => {
   const el = await mountList({ channels: [] }, [
-    listChat('email:~me@example.org:r1'),
-    { ...listChat('signal:~+41000:+41999'), channel: 'signal', account: '+41000', participants: undefined, name: 'Mara' },
+    listChat('email:~me@example.org:r1', { binned_at: '2026-12-01T00:00:00Z', archived: true, list_group: 'bin' }),
+    { ...listChat('signal:~+41000:+41999', { binned_at: '2026-12-01T00:00:00Z', archived: true, list_group: 'bin' }),
+      channel: 'signal', account: '+41000', participants: undefined, name: 'Mara' },
   ]);
-  el._setScope('unread');
-  el._setScope('archived');
+  el._setScope('bin');
   const h = el.shadowRoot.innerHTML;
   const delOf = (id) => {
     const li = h.slice(h.indexOf(`data-id="${id}"`));
-    return (/<button type="button" class="delete"[^>]*>Delete<\/button>/.exec(li) || [''])[0];
+    return (/<button type="button" class="delete"[^>]*>Shred<\/button>/.exec(li) || [''])[0];
   };
   const m = delOf('email:~me@example.org:r1');
   assert.ok(m.includes('title="Moves the thread&#39;s mails to the Trash of me@example.org, then erases the chat here"'), m);
-  assert.ok(m.includes('data-confirm="Move mails to Trash?"'), m);
+  assert.ok(m.includes('data-confirm="Shred for good?"'), m);
   const s = delOf('signal:~+41000:+41999');
-  assert.ok(s.includes('title="Erase this chat and all its messages from the system"') && !s.includes('data-confirm'), s);
-  // The armed button says it.
-  const rows = new SwipeRows({}, { onQuick() {} });
-  const btn = (confirm) => ({ classList: { add() {}, remove() {} }, dataset: confirm ? { confirm } : {}, textContent: 'Delete' });
-  const mailBtn = btn('Move mails to Trash?');
-  rows._arm(mailBtn);
-  assert.equal(mailBtn.textContent, 'Move mails to Trash?');
-  rows._unarm(mailBtn);
-  assert.equal(mailBtn.textContent, 'Delete');
-  const sigBtn = btn('');
-  rows._arm(sigBtn);
-  assert.equal(sigBtn.textContent, 'Delete for good?');
+  assert.ok(s.includes('title="Erase this chat and all its messages from the system"'), s);
 });
 
 await ok('a chat that is only a queued mail previews as waiting — or as what became of it', async () => {

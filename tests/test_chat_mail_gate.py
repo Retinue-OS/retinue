@@ -1031,7 +1031,7 @@ def test_internal_flags_endpoint(base, wg):
     # the user's own endpoint.
     status, out = _agent_flags(base, chat_a, archived=True)
     assert status == 200 and out == {"id": chat_a, "archived": True, "muted": False,
-                                     "starred": False}, out
+                                     "starred": False, "binned_at": None}, out
     status, mine = _http(base, "POST", f"/chats/{_quote(chat_u)}/flags", {"archived": True})
     assert status == 200 and mine == dict(out, id=chat_u)
     wg._mailbox_wait()
@@ -1096,13 +1096,13 @@ def test_internal_flags_endpoint(base, wg):
     done = cli("--chat", chat_a, "--archive")
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout) == {"id": chat_a, "archived": True, "muted": False,
-                                       "starred": False}
+                                       "starred": False, "binned_at": None}
     assert wg._CHAT_STATE.get(chat_a)["archived"] is True
     done = cli("--chat", chat_a, "--unarchive", "--star")
     assert done.returncode == 0 and json.loads(done.stdout)["starred"] is True, done.stderr
     assert json.loads(cli("--chat", chat_a, "--mute").stdout)["muted"] is True
     assert json.loads(cli("--chat", chat_a, "--unmute", "--unstar", "--unarchive").stdout) == {
-        "id": chat_a, "archived": False, "muted": False, "starred": False}
+        "id": chat_a, "archived": False, "muted": False, "starred": False, "binned_at": None}
     assert cli("--chat", chat_a).returncode == 2, "nothing to set"
     assert cli("--chat", chat_a, "--archive", "--unarchive").returncode == 2
     assert cli("--chat", chat_a, "--delete").returncode == 2, "there is no delete"
@@ -1119,7 +1119,7 @@ def test_internal_flags_endpoint(base, wg):
     status, out = _http(base, "POST", f"/internal/chats/{_quote(sig)}/flags",
                         {"muted": True}, headers=AGENT)
     assert status == 200 and out == {"id": sig, "archived": True, "muted": True,
-                                     "starred": False}, out
+                                     "starred": False, "binned_at": None}, out
     wg._CHAT_STATE.delete(sig)
     assert not PUSHES and not TURNS
     wg._CHAT_STATE.delete(gone)

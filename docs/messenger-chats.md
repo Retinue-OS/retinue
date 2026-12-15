@@ -339,8 +339,9 @@ send and a pending send's approve or reject).
 The gateways' erase endpoint also requires `CHAT_ERASE_TOKEN`, a capability
 that agent sessions do not inherit (unlike the `*_GATEWAY_TOKEN`s they send
 with). Without it configured, deletion is refused. The
-dashboard's Archived tab is where the action lives (swipe left → Delete, two
-taps).
+dashboard's Bin tab is where the action lives (swipe left → Shred, two taps):
+a chat is first put in the Bin, kept whole, and erased by the Shredder after
+`CHAT_BIN_DAYS` ([chat-triage.md](chat-triage.md), "The Bin").
 
 A **mail thread** is deleted by the same call, which means more to its
 gateway ([mail-chats.md](mail-chats.md), "The mailbox follows the chat"):
@@ -396,6 +397,10 @@ Every chat is in exactly one of three groups, on every channel:
   it is marked read.
 - **Archived** — the `archived` flag, as before. Archived wins: a muted chat
   stays there however much arrives.
+- **Bin** — `binned_at` set (issue #505): archived, kept whole, and erased by
+  the Shredder after `CHAT_BIN_DAYS`. The Bin wins over Archived. A person's
+  new message brings the chat back; anyone else's leaves it in the Bin
+  ([chat-triage.md](chat-triage.md), "The Bin").
 
 **Opening a chat does not mark it read.** Looking is not dealing with: a chat
 the user glanced at on the way to something else must still be in *Unread*

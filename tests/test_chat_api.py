@@ -64,6 +64,7 @@ import tempfile
 import threading
 import time
 import types
+from datetime import datetime, timedelta, timezone
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -598,7 +599,7 @@ def test_chat_list_contract(base, wg):
         # Never answered, never marked: unread, and no mark to show.
         assert c["list_group"] == "unread" and c["last_read"] is None, c
     # Chats per group, stated beside the list.
-    assert body["counts"] == {"unread": 2, "read": 0, "archived": 0}, body["counts"]
+    assert body["counts"] == {"unread": 2, "read": 0, "archived": 0, "bin": 0}, body["counts"]
     # The two halves of a chat's identity, both surfaced: the peer (stable
     # across accounts, so the client can colour one person one way) and the
     # account, null while the records carry none.
@@ -2616,6 +2617,51 @@ def test_archive_and_mute(base, wg):
     print("PASS test_archive_and_mute")
 
 
+def test_the_bin(base, wg):
+    """Issue #505: Bin is a flag, not an erase. A binned chat is listed in
+    the Bin with when the Shredder takes it; an arrival brings a person's
+    chat back and leaves anyone else's binned; the Shredder erases a chat
+    past the grace period, with the same erase as the user's own."""
+    rail = "/internal/chats/inbound"
+    key = "+41790008888"
+    cid = "signal:" + key
+    event = {"direction": "in", "channel": "signal", "chat": key,
+             "sender": key, "sender_name": "A person",
+             "message_id": "b1", "text": "thanks!",
+             "gateway": "127.0.0.1", "gate": {"forward": True, "reason": "open"}}
+    _http(base, "POST", rail, event)
+    flags = "/chats/" + _quote(cid) + "/flags"
+    status, body = _http(base, "POST", flags, {"binned": True})
+    assert status == 200 and body["archived"] is True and body["binned_at"], body
+    wg._chats_cache_clear()
+    _status, listing = _http(base, "GET", "/chats")
+    row = next(c for c in listing["chats"] if c["id"] == cid)
+    assert row["list_group"] == "bin" and row["binned_at"] and row["shred_at"], row
+    assert listing["counts"]["bin"] >= 1, listing["counts"]
+    # A person's new message brings it back out of the Bin.
+    _http(base, "POST", rail, dict(event, message_id="b2", text="one more"))
+    doc = wg._CHAT_STATE.get(cid)
+    assert not doc.get("binned_at") and not doc.get("archived"), doc
+    # A group nobody took part in stays binned.
+    gkey = "group:adsbin"
+    gid = "signal:" + gkey
+    gevent = dict(event, chat=gkey, group=True, sender="+41790009999",
+                  sender_name="Shop", message_id="g1", text="Sale!")
+    _http(base, "POST", rail, gevent)
+    _http(base, "POST", "/chats/" + _quote(gid) + "/flags", {"binned": True})
+    wg._chats_cache_clear()
+    _http(base, "POST", rail, dict(gevent, message_id="g2", text="Sale again!"))
+    assert wg._CHAT_STATE.get(gid).get("binned_at"), "an advertiser writing again stays binned"
+    # The Shredder: nothing before the grace period ends, the erase after.
+    wg.CHAT_ERASE_TOKEN = "erase-cap"
+    STATE["deleted"] = []
+    assert wg._bin_shred_due() == [], "not due yet"
+    later = datetime.now(timezone.utc) + timedelta(days=wg.CHAT_BIN_DAYS + 1)
+    assert gid in wg._bin_shred_due(later), "past the grace period: erased"
+    assert not wg._CHAT_STATE.exists(gid)
+    print("PASS test_the_bin")
+
+
 def test_delete_chat(base, wg):
     """Delete erases a chat from the system, and the peer can start over.
 
@@ -3045,6 +3091,7 @@ def main():
         test_instructed_arrival(base, wg)
         test_archive_and_mute(base, wg)
         test_mute_races_an_arrival(base, wg)
+        test_the_bin(base, wg)
         test_delete_chat(base, wg)
         test_store_down_serves_recent_list(base, wg)
         test_write_during_rebuild_is_not_lost(base, wg)
