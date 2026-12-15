@@ -320,6 +320,21 @@ def test_a_session_killed_mid_work_is_still_an_error():
     print("ok: a session killed while still working reports the timeout")
 
 
+def test_a_subagents_text_is_not_salvaged_as_the_answer():
+    """Killed while a dispatched subagent works: its text is not the answer."""
+    sub = _assistant("s1", {"type": "text", "text": "Draft: Dear Anouk, ..."})
+    sub["parent_tool_use_id"] = "toolu_1"
+    out = _stream(_assistant("m1", {"type": "tool_use", "id": "toolu_1",
+                                    "name": "Agent", "input": {}}), sub)
+
+    def fake(cmd, **kw):
+        raise mcp.subprocess.TimeoutExpired(cmd, kw["timeout"], output=out.encode())
+
+    status, text = _with_fake_run(fake)
+    assert status == "error" and "did not answer within" in text, text
+    print("ok: a subagent's text is not taken for the session's answer")
+
+
 def test_ask_ara_returns_the_answer_synchronously():
     real = mcp._run_claude
     mcp._run_claude = lambda prompt: ("done", "The GV is on 29 August.")
@@ -644,6 +659,7 @@ def main():
     test_the_answer_is_read_from_the_result_event()
     test_a_session_killed_after_answering_keeps_its_answer()
     test_a_session_killed_mid_work_is_still_an_error()
+    test_a_subagents_text_is_not_salvaged_as_the_answer()
     test_ask_ara_returns_the_answer_synchronously()
     test_ask_ara_hands_back_a_job_when_slow()
     test_ask_ara_reports_a_failed_session_as_an_error()

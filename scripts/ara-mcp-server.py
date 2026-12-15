@@ -644,10 +644,12 @@ def _final_text(events: list[dict]) -> str:
     The CLI emits one `assistant` event per content block, so blocks are
     grouped by message id. A message that also calls a tool is a progress
     note ("searching the messages…"), not an answer: it yields "".
+    Events of a subagent the session dispatched (`parent_tool_use_id` set)
+    are skipped: their text is the subagent's, not the session's answer.
     """
     last_id, blocks = None, []
     for event in events:
-        if event.get("type") != "assistant":
+        if event.get("type") != "assistant" or event.get("parent_tool_use_id"):
             continue
         message = event.get("message") or {}
         content = message.get("content")
