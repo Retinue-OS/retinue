@@ -139,6 +139,55 @@ def test_flags(gw: Gateway):
     check("the bar's Archive leaves muted alone", status == 200 and body["muted"] is False)
 
 
+def test_bin(gw: Gateway):
+    print("The Bin (issue #505): binned threads, kept until the Shredder")
+    from datetime import datetime, timedelta, timezone
+    cid = gw.open_thread("An offer nobody wants")
+    status, body = gw.call("POST", f"/conversations/{cid}/flags", {"starred": True})
+    status, body = gw.call("POST", f"/conversations/{cid}/flags", {"binned": True})
+    check("binning answers the summary", status == 200 and body.get("archived") is True
+          and bool(body.get("binned_at")), str(body))
+    check("…unstarred: a star is never in the Bin", body.get("starred") is False, str(body))
+    check("…with when it will be shredded", bool(body.get("shred_at")), str(body))
+    check("it is listed in the Bin", gw.summary(cid, "bin=1") is not None)
+    check("…and not on the Shelf", gw.summary(cid, "archived=1") is None)
+    check("…nor in the active list", gw.summary(cid, "") is None)
+
+    gw.call("POST", f"/internal/conversations/{cid}/messages", {"message": "Still on offer"}, agent=True)
+    conv = gw.wg._load_conv(cid)
+    check("an agent's news leaves it in the Bin", conv["archived"] is True and bool(conv.get("binned_at")))
+    status, _ = gw.call("POST", f"/internal/conversations/{cid}/flags", {"binned": False}, agent=True)
+    check("the agent endpoint cannot unbin", status == 400, str(status))
+    gw.call("POST", f"/conversations/{cid}/messages", {"message": "Actually, tell me more"})
+    conv = gw.wg._load_conv(cid)
+    check("the user writing takes it out, onto the Shelf", conv["archived"] is True and not conv.get("binned_at"), str(conv))
+
+    gw.call("POST", f"/conversations/{cid}/flags", {"binned": True})
+    status, body = gw.call("POST", f"/conversations/{cid}/flags", {"binned": False, "archived": False})
+    check("Restore from the Bin", status == 200 and not body.get("binned_at") and body["archived"] is False, str(body))
+    gw.call("POST", f"/conversations/{cid}/flags", {"binned": True})
+    status, body = gw.call("POST", f"/conversations/{cid}/unarchive")
+    check("unarchive also empties binned_at", status == 200 and not body.get("binned_at"), str(body))
+
+    comp = gw.open_thread("A chat's companion")
+    gw.wg._conv_set_flags(comp, kind="companion")
+    status, _ = gw.call("POST", f"/conversations/{comp}/flags", {"binned": True})
+    check("a companion is not binned on its own", status == 409, str(status))
+
+    old = gw.open_thread("Long forgotten")
+    gw.call("POST", f"/conversations/{old}/flags", {"binned": True})
+    fresh = gw.open_thread("Binned just now")
+    gw.call("POST", f"/conversations/{fresh}/flags", {"binned": True})
+    now = datetime.now(timezone.utc)
+    gw.wg._conv_set_flags(old, binned_at=(now - timedelta(days=gw.wg.CHAT_BIN_DAYS + 1)).isoformat())
+    with patch.object(gw.wg, "_binned_projects", lambda: []):
+        erased = gw.wg._bin_shred_due(now=now)
+    check("the Shredder erases a thread past its days", old in erased and fresh not in erased, str(erased))
+    status, _ = gw.call("GET", f"/conversations/{old}")
+    check("…for good: it answers 410", status == 410, str(status))
+    check("…and the fresh one stays", gw.wg._load_conv(fresh) is not None)
+
+
 def test_delete_gates(gw: Gateway):
     print("POST /conversations/<id>/delete — who may")
     cid = gw.open_thread("Keep me unless the user says so")
@@ -295,6 +344,7 @@ def main() -> int:
     gw = Gateway(wg, srv.server_address[1])
     try:
         test_flags(gw)
+        test_bin(gw)
         test_delete_gates(gw)
         test_delete_erases(gw)
     finally:

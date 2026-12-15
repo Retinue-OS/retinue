@@ -332,7 +332,7 @@ const sigChat = (id, extra = {}) => ({
   last: { ts: '2026-11-20T09:00:00Z', direction: 'in', kind: 'text', text: 'hi', sender_name: 'Mara' },
   draft: null, companion: null, messages: `/chats/y/messages`, ...extra,
 });
-function listHtml(list, scope = 'unread') {
+function listHtml(list, scope = 'desk') {
   const el = new List();
   el._full = true;
   el._scope = scope;

@@ -59,6 +59,7 @@ SELECT ?project ?actor ?actorName ?title ?nextAction ?waitingSince WHERE {{
     OPTIONAL {{ ?project kb:waitingSince ?waitingSince }}
     FILTER NOT EXISTS {{ ?project kb:resolved true }}
     FILTER NOT EXISTS {{ ?project kb:paused true }}
+    FILTER NOT EXISTS {{ ?project kb:binnedAt ?binned }}
   }}
   ?actor a kb:AiAgent .
   OPTIONAL {{ ?actor kb:name ?actorName }}

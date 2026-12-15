@@ -55,7 +55,7 @@ follow-up, an action row opens the chat on its messages like any other.
 
 ### The Bin
 
-Nothing triage offers erases (issue #505, step 2). **Bin all** and the
+Nothing triage offers erases (issue #505). **Bin all** and the
 tray's **Bin** put chats in the **Bin**: archived (the mailbox, the
 attention item and the lists follow as for an archive), with `binned_at`,
 and kept whole — messages, media, companion. The Chats page lists them

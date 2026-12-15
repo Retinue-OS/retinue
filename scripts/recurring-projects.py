@@ -136,6 +136,7 @@ SELECT ?project ?g ?recurring ?nextDue ?expectedBy ?title WHERE {
     OPTIONAL { ?project kb:title ?title }
     FILTER NOT EXISTS { ?project kb:status "done" }
     FILTER NOT EXISTS { ?project kb:resolved true }
+    FILTER NOT EXISTS { ?project kb:binnedAt ?binned }
     FILTER (
       (BOUND(?recurring) && LCASE(STR(?recurring)) IN ("monthly", "quarterly")
        && BOUND(?nextDue) && ?nextDue <= "__TODAY__"^^xsd:date)

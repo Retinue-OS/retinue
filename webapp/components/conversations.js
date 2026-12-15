@@ -105,6 +105,10 @@ const THREAD_FLAGS = {
   // Stays archived — it only lets the next message bring the thread back.
   unmute: { muted: false },
   restore: { archived: false, muted: false },
+  // The Bin (issue #505): kept whole and restorable for the grace period,
+  // then shredded. Out of it, back in the list.
+  bin: { binned: true },
+  unbin: { binned: false, archived: false, muted: false },
   star: { starred: true },
   unstar: { starred: false },
 };
@@ -390,6 +394,7 @@ class RetinueConversations extends HTMLElement {
   // the default the dashboard card and agents expect.
   _listUrl() {
     if (this._archivedScope()) return `${LIST_URL}?archived=1&limit=${this._limit}`;
+    if (this._full && this._scope === 'bin') return `${LIST_URL}?bin=1`;
     if (this._full && this._scope === 'edits') return `${LIST_URL}?all=1&kind=edit`;
     if (this._full && this._scope === 'cowork') return `${LIST_URL}?all=1&kind=cowork`;
     return LIST_URL;
@@ -523,7 +528,8 @@ class RetinueConversations extends HTMLElement {
     const flags = typeof action === 'string' ? THREAD_FLAGS[action] : action;
     if (!id || !flags || this._flagging) return;
     const t0 = this._threads.find((t) => t.id === id);
-    const before = t0 ? { archived: !!t0.archived, muted: !!t0.muted } : null;
+    const before = t0 ? { archived: !!t0.archived, muted: !!t0.muted,
+      ...((t0.binned_at || 'binned' in flags) ? { binned: !!t0.binned_at } : {}) } : null;
     this._flagging = true;
     try {
       const res = await fetch(`/conversations/${encodeURIComponent(id)}/flags`, {
@@ -541,7 +547,9 @@ class RetinueConversations extends HTMLElement {
       if (t.muted && t.archived) shelf.muted(key);
       else if (t.archived) shelf.archived(key, true, t.pending ? String(t.pending_since || 'pending') : '');
       const scope = this._full ? this._scope : 'active';
-      const leaves = (scope === 'active' && t.archived) || (scope === 'archived' && !t.archived);
+      const leaves = (scope === 'active' && t.archived)
+        || (scope === 'archived' && (!t.archived || !!t.binned_at))
+        || (scope === 'bin' && !t.binned_at);
       this._threads = leaves
         ? this._threads.filter((x) => x.id !== id)
         : this._threads.map((x) => (x.id === id ? Object.assign({}, x, t) : x));
@@ -549,7 +557,8 @@ class RetinueConversations extends HTMLElement {
       this._listSig = '';
       this._partialUpdate();
       this._changed();
-      const said = { archive: 'Archived', mute: 'Muted', restore: 'Restored' }[action];
+      const said = { archive: 'Archived', mute: 'Muted', restore: 'Restored',
+        bin: 'Moved to the Bin', unbin: 'Restored' }[action];
       if (said && before) {
         offerUndo(`${said} · ${t.title || 'Conversation'}`, () => this._setFlags(id, before));
       }
@@ -584,7 +593,7 @@ class RetinueConversations extends HTMLElement {
         if (btn) {
           btn.classList.remove('confirm');
           const refused = err && err.message === '403';
-          btn.textContent = refused ? 'Delete refused' : 'Retry delete';
+          btn.textContent = refused ? 'Shred refused' : 'Retry shred';
           if (refused) btn.title = 'Deleting is accepted only from the dashboard, through its own address';
         }
       }
@@ -841,14 +850,17 @@ class RetinueConversations extends HTMLElement {
     if (!this._full) return '';
     const tab = (scope, label) =>
       `<button class="filter-tab${this._scope === scope ? ' on' : ''}" data-scope="${scope}">${label}</button>`;
-    return `<div class="filter">${tab('active', 'Active')}${tab('archived', 'Archived')}` +
-      `${tab('edits', 'Edits')}${tab('cowork', 'Cowork')}</div>`;
+    // Desk and Shelf (issue #505): the same words as the Chats page.
+    return `<div class="filter">${tab('active', 'Desk')}${tab('archived', 'Shelf')}` +
+      `${tab('edits', 'Edits')}${tab('cowork', 'Cowork')}${tab('bin', 'Bin')}</div>`;
   }
 
   _emptyHtml() {
     if (this._threads.length) return '';
     const msg = (this._full && this._scope === 'archived')
-      ? 'No archived conversations.'
+      ? 'Nothing on the shelf.'
+      : (this._full && this._scope === 'bin')
+        ? 'The Bin is empty.'
       : (this._full && this._scope === 'edits')
         ? 'No edit commands yet. Dictate or type one on a project page.'
         : (this._full && this._scope === 'cowork')
@@ -909,19 +921,28 @@ class RetinueConversations extends HTMLElement {
       // The full page: the tile slides over its quick action and its tray.
       // A tap reaches the thread through the gesture (it swallows the click
       // a swipe ends in), so the tile carries no data-open of its own.
-      const quick = t.archived ? 'restore' : 'archive';
+      const inBin = !!t.binned_at;
+      const quick = inBin ? 'unbin' : t.archived ? 'restore' : 'archive';
       const act = (label, set, title) =>
         `<button type="button" class="${set}" data-act="${set}" title="${title}">${label}</button>`;
-      const tray = starButtonHtml(!!t.starred, (set) => `data-act="${set}"`) + (t.archived
+      // Bin (issue #505): kept and restorable until the Shredder takes it;
+      // not for a starred thread, nor a chat's companion (it goes with its
+      // chat). Shred — erased for good — is the Bin's alone.
+      const bin = (t.starred || t.kind === 'companion') ? '' : act('Bin', 'bin',
+        `Into the Bin: kept and restorable${t.shred_at ? ` until ${esc(String(t.shred_at).slice(0, 10))}` : ''}, then shredded`);
+      const tray = inBin
+        ? act('Restore', 'unbin', 'Take this thread out of the Bin') +
+          act('Shred', 'delete', 'Erase this thread and its attachments now. What it already did stays done')
+        : starButtonHtml(!!t.starred, (set) => `data-act="${set}"`) + (t.archived
         ? act('Restore', 'restore', 'Put this thread back in the list') +
           (t.muted
             ? act('Unmute', 'unmute', 'Stay archived, but come back when something new arrives')
-            : act('Mute', 'mute', 'Keep it out of the list, even when something new arrives')) +
-          act('Delete', 'delete', 'Erase this thread and its attachments. What it already did stays done')
+            : act('Mute', 'mute', 'Keep it out of the list, even when something new arrives')) + bin
         : act('Archive', 'archive', 'Out of the list until something new arrives') +
-          act('Mute', 'mute', 'Out of the list, and something new does not bring it back'));
+          act('Mute', 'mute', 'Out of the list, and something new does not bring it back') + bin);
+      const QUICK = { archive: 'Archive', restore: 'Restore', unbin: 'Restore' };
       return `<div class="swipe" data-id="${esc(t.id)}" data-quick="${quick}">` +
-        `<div class="quick ${quick}" aria-hidden="true">${quick === 'archive' ? 'Archive' : 'Restore'}</div>` +
+        `<div class="quick ${quick}" aria-hidden="true">${QUICK[quick]}</div>` +
         `<div class="tray">${tray}</div>` +
         `<button type="button" class="tab row${t.unread ? ' unread' : ''}" draggable="false">${inner}</button>` +
         `</div>`;

@@ -267,6 +267,49 @@ def test_projects_query_reads_source_graph_only(wg):
     print("ok: projects query reads the source graph only")
 
 
+def test_project_bin(wg, chambers: Path):
+    """Issue #505: a project is binned and restored through its frontmatter
+    (indexed as kb:binnedAt, off every list and sweep), and shredded by
+    deleting its file — its content stays in the chamber's git history."""
+    set_ = wg._frontmatter_set
+    assert set_("---\nid: a\n---\nBody\n", "binned_at", "2026-12-01T00:00:00Z") == \
+        "---\nid: a\nbinned_at: 2026-12-01T00:00:00Z\n---\nBody\n"
+    assert set_("---\nid: a\nbinned_at: x\n---\nBody\n", "binned_at", None) == "---\nid: a\n---\nBody\n"
+    assert set_("No frontmatter\n", "binned_at", "x") is None
+
+    proj = chambers / "ops" / "projects" / "shed.md"
+    proj.write_text("---\nid: shed\ntitle: Paint the shed\n---\nNotes\n")
+    wg._sparql_bindings = lambda q: [{"g": {"value": "file:ops/projects/shed.md"},
+                                      "title": {"value": "Paint the shed"}}]
+    status, body = wg._project_place("urn:retinue:project:shed", "bin")
+    assert status == 200 and body["binned_at"] and body["shred_at"], (status, body)
+    assert f"binned_at: {body['binned_at']}" in proj.read_text(), proj.read_text()
+    status, body = wg._project_place("urn:retinue:project:shed", "unbin")
+    assert status == 200 and body["binned_at"] is None, body
+    assert "binned_at" not in proj.read_text()
+    status, body = wg._project_place("urn:retinue:project:shed", "shred")
+    assert status == 200 and body == {"id": "urn:retinue:project:shed",
+                                      "shredded": True, "history": True}, body
+    assert not proj.exists()
+    wg._sparql_bindings = lambda q: []
+    status, _ = wg._project_place("urn:retinue:project:ghost", "bin")
+    assert status == 404
+
+    # The store: binned projects are off the list, the Shredder finds them.
+    assert "k:binnedAt" in wg._PROJECTS_SPARQL and "FILTER NOT EXISTS" in wg._PROJECTS_SPARQL
+    wg._sparql_bindings = lambda q: [{"p": {"value": "urn:retinue:project:old"},
+                                      "binned": {"value": "2026-11-01T00:00:00Z"}}]
+    binned = wg._binned_projects()
+    assert binned and binned[0]["id"] == "urn:retinue:project:old" and binned[0]["shred_at"], binned
+    for script in ("agent-self-review.py", "recurring-projects.py"):
+        text = (SCRIPTS_DIR / script).read_text()
+        assert "binnedAt" in text, f"{script} sweeps binned projects"
+    sys.path.insert(0, str(SCRIPTS_DIR))
+    import md2ttl  # noqa: E402
+    assert md2ttl.SCALAR_FIELDS.get("binned_at", (None,))[0] == "binnedAt"
+    print("ok: project Bin (bin, restore, shred, store and sweeps)")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -277,6 +320,7 @@ def main():
         test_conversation_kinds(wg)
         test_engage_prompt_context(wg, chambers)
         test_projects_query_reads_source_graph_only(wg)
+        test_project_bin(wg, chambers)
         test_fetch_projects_owner_binding(tmp)
     print("all web-gateway project tests passed")
 

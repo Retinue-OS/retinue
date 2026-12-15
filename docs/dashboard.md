@@ -1277,8 +1277,11 @@ devices would need to re-enable.
 
 ## Chats: unread, read, archived
 
-The Chats page (`chats.html`) sorts every messenger chat into three groups,
-**Unread · Read · Archived**, and the gateway says which: every chat in
+The Chats page (`chats.html`) shows three tabs (issue #505): the **Desk**
+— unread chats first, then read ones — the **Shelf** (archived) and the
+**Bin** (binned, shredded after `CHAT_BIN_DAYS`; [chat-triage.md](chat-triage.md),
+"The Bin"). Underneath, every chat is in one of four groups, **Unread · Read
+· Archived · Bin**, and the gateway says which: every chat in
 `GET /chats` carries `list_group`, `unread` and `inbound_seq` (the count of
 arrivals the summary includes), and the payload `counts` — chats per group,
 for the tabs. (`group` on a chat is the boolean "a group chat", as before.)
@@ -2549,7 +2552,19 @@ chats' words:
   else — archive, mute, restore and a wake all leave it — and it is no
   attention signal: no importance, no delivery, nothing on the home. Chats
   carry the same flag (`POST /chats/<id>/flags`).
-- **Delete** — the Archived tab's tray, two taps, no Undo
+- **Bin** (`…/flags` `{binned: true}`; issue #505) — the tray's, on the
+  Desk and the Shelf (the Threads page's Active and Archived tabs), never for
+  a starred thread nor a chat's companion (409: it goes with its chat).
+  Binning archives and unstars and stamps `binned_at`; the thread is kept
+  whole under the **Bin** tab (`GET /conversations?bin=1`, each with its
+  `shred_at`), and off the Archived one. An agent filing into it leaves it
+  there; the user writing in it takes it out, onto the Shelf. **Restore**
+  (`{binned: false, archived: false}`, the swipe right there) takes it back.
+  After `CHAT_BIN_DAYS` (default 30; `0` keeps it for good) the Shredder
+  (`_bin_shred_due`, on the attention tick) erases it as **Delete** does.
+  There is no agent path: the agent flags endpoint takes no `binned`, and
+  its un-archive takes a thread out of the Bin whole.
+- **Delete** — the Bin's **Shred**, two taps, no Undo
   (`POST /conversations/<id>/delete`): the thread's messages, attachments,
   attention state and every Claude session it used are erased; a turn still
   running cannot write any of it back. Its idempotency-key bindings are the
@@ -2647,6 +2662,19 @@ visible thread whose engage prompt points Ara at the project file. The link
 runs both ways: such a thread carries an "About: <project>" chip back to the
 project page, and the project page lists the project's threads (open ones
 first, archived folded) so an ongoing discussion is picked up, not restarted.
+
+**A project in the Bin** (issue #505). The page's footer offers **Bin**: a
+project superseded by another, or otherwise of no use any more, would only
+confuse on the Shelf. `POST /projects/place` `{id, action: bin|unbin|shred}`
+— the user's act, same origin and through the reverse proxy only — writes
+`binned_at` into the frontmatter (`kb:binnedAt` in the store) or removes it,
+through the editor's own write and commit. A binned project is off the
+projects card and the attention list and out of both project sweeps
+(`agent-self-review`, `recurring-projects`); its page says since when and
+offers **Restore** and **Shred** (two taps). Shred deletes the file with a
+commit — its content stays in the chamber's git history — and the Shredder
+does the same after `CHAT_BIN_DAYS`. Ara may propose binning a project;
+the press is the user's.
 
 ## The life store page (`/sparql`)
 

@@ -35,6 +35,8 @@ Conversation tabs (dashboard chat threads, distinct from the per-day log):
                                          (thread_index.py), rows built from the
                                          thread files; the files alone when the
                                          store cannot answer.
+  GET  /conversations?bin=1          -> the threads in the Bin (issue #505),
+                                         each with binned_at and shred_at.
   GET  /conversations/<id>            -> full thread {id,title,messages,...}
   POST /conversations                 -> open a new thread (body {message};
                                          optional kind: "chat"|"edit", project:
@@ -47,6 +49,10 @@ Projects (dashboard project pages):
   POST /projects/item                 -> save an edited project file (body
                                          {id, content, base_sha}); 409 + current
                                          content on a concurrent change.
+  POST /projects/place                -> bin, restore or shred a project (body
+                                         {id, action: bin|unbin|shred}; issue
+                                         #505). The user's act: same origin,
+                                         through the reverse proxy only.
   POST /conversations/<id>/messages   -> user reply (body {message}); async reply.
   POST /conversations/<id>/read       -> clear the thread's unread flag.
   GET  /acp  (WebSocket)              -> the ACP endpoint: an outside ACP client
@@ -3137,6 +3143,9 @@ def _conv_summary(conv: dict) -> dict:
         # The user's mark: the thread sorts above the rest of whichever list
         # it is in. Nothing else — not its attention, not its push.
         "starred": bool(conv.get("starred")),
+        # In the Bin since (issue #505), and when the Shredder erases it.
+        "binned_at": conv.get("binned_at") or None,
+        "shred_at": _bin_shred_at(conv.get("binned_at")),
         "pending": bool(conv.get("pending")),
         "pending_since": conv.get("pending_since"),
         "pending_status": conv.get("pending_status"),
@@ -3156,6 +3165,8 @@ def _list_convs(scope: str = "active", kind: str = "chat",
         and the existing API consumers expect.
       - "archived": only archived threads — for the dedicated all-conversations
         view's archive filter.
+      - "bin":      only threads in the Bin (issue #505), which "archived"
+        leaves out.
       - "all":      every thread regardless of archive state.
 
     `kind` filters by thread kind:
@@ -3179,9 +3190,12 @@ def _list_convs(scope: str = "active", kind: str = "chat",
         if conv is None:
             continue
         archived = bool(conv.get("archived"))
+        binned = bool(conv.get("binned_at"))
         if scope == "active" and archived:
             continue
-        if scope == "archived" and not archived:
+        if scope == "archived" and (not archived or binned):
+            continue
+        if scope == "bin" and not binned:
             continue
         conv_kind = conv.get("kind") or "chat"
         if kind != "all" and conv_kind != kind:
@@ -3244,7 +3258,7 @@ def _archived_page(kind: str = "chat", limit: int = ARCHIVED_PAGE_DEFAULT,
                 continue
             seen.add(cid)
             conv = _load_conv(cid)
-            if conv is None or not conv.get("archived"):
+            if conv is None or not conv.get("archived") or conv.get("binned_at"):
                 continue
             if kind != "all" and (conv.get("kind") or "chat") != kind:
                 continue
@@ -4080,7 +4094,13 @@ def _conv_add_message(cid: str, role: str, text: str, *,
             message["arrival"] = True
         conv.setdefault("messages", []).append(message)
         conv["updated"] = now
-        if wake and conv.get("archived") and not conv.get("muted"):
+        if conv.get("binned_at"):
+            # A thread in the Bin (issue #505) stays there whatever an agent
+            # files into it; the user writing in it takes it out — onto the
+            # Shelf, archived as before, no longer due for the Shredder.
+            if role == "user":
+                conv["binned_at"] = None
+        elif wake and conv.get("archived") and not conv.get("muted"):
             conv["archived"] = False
         if unread is not None:
             conv["unread"] = unread
@@ -8828,6 +8848,7 @@ SELECT ?p ?title ?actor ?next ?since ?expected ?status
   }
   FILTER (!BOUND(?paused) || ?paused = false)
   FILTER (!BOUND(?status) || ?status != "done")
+  FILTER NOT EXISTS { GRAPH ?g { ?p k:binnedAt ?binned } }
 } ORDER BY ?title
 """ % _KB
 # The attention properties (importance / sphere / tag / kind, and the wake
@@ -9237,6 +9258,89 @@ def _write_project_file(pid: str, content: str, base_sha: str | None) -> tuple[i
                      name=f"project-commit-{rel.rsplit('/', 1)[-1]}",
                      daemon=True).start()
     return 200, {"ok": True, "sha256": hashlib.sha256(data).hexdigest()}
+
+
+_FM_BLOCK_RE = re.compile(r"\A---\n(.*?)\n---[ \t]*(\n|\Z)", re.DOTALL)
+
+
+def _frontmatter_set(markdown: str, key: str, value: str | None) -> str | None:
+    """``markdown`` with the frontmatter ``key`` set to ``value`` (None
+    removes it); None where the file has no frontmatter block."""
+    m = _FM_BLOCK_RE.match(markdown)
+    if m is None:
+        return None
+    lines = [ln for ln in m.group(1).split("\n")
+             if not re.match(rf"^{re.escape(key)}:", ln)]
+    if value is not None:
+        lines.append(f"{key}: {value}")
+    return "---\n" + "\n".join(lines) + "\n---" + m.group(2) + markdown[m.end():]
+
+
+def _project_place(pid: str, action: str) -> tuple[int, dict]:
+    """Bin, restore or shred one project (issue #505); ``(status, body)``.
+
+    ``bin`` writes ``binned_at`` into its frontmatter (indexed as
+    ``kb:binnedAt``: off every list and sweep), ``unbin`` removes it, both
+    through the editor's own write and commit. ``shred`` deletes the file
+    with a commit — its content stays in the chamber's git history, which
+    the answer says (``history``)."""
+    src = _resolve_project_source(pid)
+    if src is None:
+        return 404, {"error": "unknown project"}
+    rel, full, _title = src
+    try:
+        current = full.read_text(encoding="utf-8")
+    except OSError:
+        return 404, {"error": "project file unreadable"}
+    if action == "shred":
+        chamber = CHAMBERS_DIR / rel.split("/", 1)[0]
+        inner = str(full.relative_to(chamber))
+        try:
+            full.unlink()
+        except OSError as exc:
+            return 500, {"error": f"the project file could not be deleted ({exc})"}
+        def commit() -> None:
+            try:
+                subprocess.run(["git", "-C", str(chamber), "rm", "--cached", "--quiet",
+                                "--ignore-unmatch", inner], check=True, capture_output=True, timeout=60)
+                subprocess.run(["git", "-C", str(chamber), "commit", "-m",
+                                f"chore(projects): shred {inner} via dashboard", "--", inner],
+                               check=True, capture_output=True, timeout=60)
+                subprocess.run(["git", "-C", str(chamber), "push"],
+                               check=True, capture_output=True, timeout=120)
+            except (subprocess.SubprocessError, OSError) as exc:
+                print(f"[web-gateway] project shred commit failed for {rel}: {exc}", flush=True)
+        threading.Thread(target=commit, name="project-shred", daemon=True).start()
+        _attention_projects_cache_invalidate()
+        return 200, {"id": pid, "shredded": True, "history": True}
+    stamp = (datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+             if action == "bin" else None)
+    changed = _frontmatter_set(current, "binned_at", stamp)
+    if changed is None:
+        return 409, {"error": "the project file has no frontmatter"}
+    status, body = _write_project_file(pid, changed, None)
+    if status != 200:
+        return status, body
+    _attention_projects_cache_invalidate()
+    return 200, {"id": pid, "binned_at": stamp, "shred_at": _bin_shred_at(stamp)}
+
+
+_BINNED_PROJECTS_SPARQL = """
+PREFIX k: <%s>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+SELECT ?p ?binned WHERE { GRAPH ?g { ?p rdf:type k:Project ; k:binnedAt ?binned } }
+""" % _KB
+
+
+def _binned_projects() -> list[dict]:
+    """Every project in the Bin: ``[{id, binned_at, shred_at}]``."""
+    out = []
+    for b in _sparql_bindings(_BINNED_PROJECTS_SPARQL):
+        pid = (b.get("p") or {}).get("value") or ""
+        stamp = (b.get("binned") or {}).get("value") or ""
+        if pid:
+            out.append({"id": pid, "binned_at": stamp, "shred_at": _bin_shred_at(stamp)})
+    return out
 
 
 # ── News feed ────────────────────────────────────────────────────────────────
@@ -13618,9 +13722,10 @@ def _chat_bin_returns(chat_id: str) -> bool:
 
 
 def _bin_shred_due(now: datetime | None = None) -> list[str]:
-    """The Shredder: erase every chat whose grace period in the Bin is over
-    (_delete_chat — the same erase as the user's own). Returns the ids
-    erased; one that fails stays binned and is tried on the next tick."""
+    """The Shredder: erase every chat and dashboard thread whose grace
+    period in the Bin is over — a chat by _delete_chat, a thread by the
+    user's own delete (tombstoned, 410 for good). Returns the ids erased; a
+    chat that fails stays binned and is tried on the next tick."""
     if CHAT_BIN_DAYS <= 0:
         return []
     now = now or datetime.now(timezone.utc)
@@ -13634,8 +13739,33 @@ def _bin_shred_due(now: datetime | None = None) -> list[str]:
             print(f"[web-gateway] shredder: {chat_id} stays in the Bin ({error})", flush=True)
             continue
         erased.append(chat_id)
+    for path in CONVERSATIONS_DIR.glob("*.json"):
+        cid = path.stem
+        if not _CONV_ID_RE.fullmatch(cid):
+            continue
+        conv = _load_conv(cid)
+        if conv is None or conv.get("kind") == "companion":
+            continue
+        due = _bin_parse(_bin_shred_at(conv.get("binned_at")))
+        if due is None or due > now:
+            continue
+        _conv_live_clear(cid)
+        _delete_conversation(cid, by_user=True)
+        erased.append(cid)
+    try:
+        binned = _binned_projects()
+    except Exception as exc:  # noqa: BLE001 — the store is down: next tick
+        print(f"[web-gateway] shredder: binned projects unknown ({exc})", flush=True)
+        binned = []
+    for item in binned:
+        due = _bin_parse(item.get("shred_at"))
+        if due is None or due > now:
+            continue
+        status, _body = _project_place(item["id"], "shred")
+        if status == 200:
+            erased.append(item["id"])
     if erased:
-        print(f"[web-gateway] shredder: erased {len(erased)} chat(s) past "
+        print(f"[web-gateway] shredder: erased {len(erased)} chat(s)/thread(s)/project(s) past "
               f"{CHAT_BIN_DAYS:g} days in the Bin", flush=True)
     return erased
 
@@ -20408,6 +20538,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.split("?", 1)[0].rstrip("/") == "/projects/item":
             self._handle_project_write()
             return
+        if self.path.split("?", 1)[0].rstrip("/") == "/projects/place":
+            self._handle_project_place()
+            return
         if self.path.split("?", 1)[0].rstrip("/") == "/news/feedback":
             self._handle_news_feedback()
             return
@@ -24157,6 +24290,34 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send_json(200, {"text": result})
 
+    def _handle_project_place(self) -> None:
+        """Bin, restore or shred a project (body {id, action: bin|unbin|shred};
+        issue #505, _project_place). The user's own act, like a chat's: same
+        origin and through the reverse proxy only."""
+        if not self._user_act_same_origin():
+            return
+        ok, reason = self._request_from_edge("project place")
+        if not ok:
+            self._send_json(403, {"error": "binning or shredding a project is the user's own "
+                                           "action, accepted only from the dashboard",
+                                  "detail": reason})
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            self._send_json(400, {"error": "invalid JSON"})
+            return
+        pid = str(payload.get("id") or "").strip()
+        action = payload.get("action")
+        if not pid or action not in ("bin", "unbin", "shred"):
+            self._send_json(400, {"error": "id and action (bin, unbin or shred) are required"})
+            return
+        try:
+            status, body = _project_place(pid, action)
+        except Exception as exc:  # noqa: BLE001 — life store down
+            self._send_json(502, {"error": "life store unreachable", "detail": str(exc)})
+            return
+        self._send_json(status, body)
+
     def _handle_project_write(self) -> None:
         """Save a project file edited on its dashboard page.
 
@@ -24468,7 +24629,8 @@ class Handler(BaseHTTPRequestHandler):
         /internal/… when the user asks for the thread to stay archived.
         Unarchiving is the list's Restore: back in the list, and `muted`
         cleared with it, so the two ways back in never disagree."""
-        flags = {"archived": archived} if archived else {"archived": False, "muted": False}
+        flags = ({"archived": archived} if archived
+                 else {"archived": False, "muted": False, "binned_at": None})
         conv = _conv_set_flags(cid, **flags)
         if conv is None:
             self._send_conv_missing(cid)
@@ -24493,7 +24655,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "invalid JSON"})
             return
         flags: dict[str, bool] = {}
-        for name in ("archived", "muted", "starred"):
+        for name in ("archived", "muted", "starred", "binned"):
             if name not in payload:
                 continue
             if not isinstance(payload[name], bool):
@@ -24501,8 +24663,25 @@ class Handler(BaseHTTPRequestHandler):
                 return
             flags[name] = payload[name]
         if not flags:
-            self._send_json(400, {"error": "archived, muted and/or starred (boolean) is required"})
+            self._send_json(400, {"error": "archived, muted, starred and/or binned (boolean) is required"})
             return
+        binned = flags.pop("binned", None)
+        if binned is not None:
+            # The Bin (issue #505): binning archives and unstars, keeps the
+            # thread whole, and the Shredder erases it after CHAT_BIN_DAYS;
+            # a chat's companion goes with its chat, never on its own.
+            current = _load_conv(cid)
+            if current is not None and current.get("kind") == "companion" and binned:
+                self._send_json(409, {"error": "a chat's companion thread goes with its chat"})
+                return
+            if binned:
+                flags.update(archived=True, starred=False,
+                             binned_at=(current or {}).get("binned_at")
+                             or datetime.now(timezone.utc).isoformat(timespec="seconds"))
+            else:
+                flags["binned_at"] = None
+        elif flags.get("archived") is False:
+            flags["binned_at"] = None
         conv = _conv_set_flags(cid, **flags)
         if conv is None:
             self._send_conv_missing(cid)
@@ -24581,7 +24760,10 @@ class Handler(BaseHTTPRequestHandler):
         # star is the user's word that they want it in view. Decided under
         # the conversations lock, so a star set at the same instant wins.
         unless_starred = payload.get("unless_starred") is True
-        conv = _conv_set_flags(cid, unless_starred=unless_starred, **dict(flags))
+        # The Bin is the user's (issue #505): an agent cannot bin, and an
+        # un-archive that takes a binned thread out takes it out whole.
+        extra = {"binned_at": None} if flags.get("archived") is False else {}
+        conv = _conv_set_flags(cid, unless_starred=unless_starred, **dict(flags), **extra)
         if conv is None:
             self._send_conv_missing(cid)
             return
@@ -24993,6 +25175,8 @@ class Handler(BaseHTTPRequestHandler):
             params = urllib.parse.parse_qs(conv_query)
             if "all" in params:
                 scope = "all"
+            elif "bin" in params:
+                scope = "bin"
             elif "archived" in params:
                 scope = "archived"
             else:

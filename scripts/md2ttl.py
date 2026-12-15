@@ -66,6 +66,10 @@ SCALAR_FIELDS: dict[str, tuple[str, str | None]] = {
     "next_due": ("nextDue", "date"),
     "status": ("status", None),
     "resolved": ("resolved", "boolean"),
+    # The Bin (issue #505): when the user threw the project out. Hidden from
+    # every list and sweep; the Shredder deletes the file after the grace
+    # period. A plain string: the stamp as written.
+    "binned_at": ("binnedAt", None),
     # The attention model's project properties (docs/attention-model.md): how
     # much it matters, where it belongs, what kind of thing it is, and the
     # lead time before its deadline. Plain strings; the dashboard parses them.

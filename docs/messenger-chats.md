@@ -384,7 +384,10 @@ a chat's flags by its own door (`POST /internal/chats/<id>/flags`,
 
 ### Unread · Read · Archived
 
-Every chat is in exactly one of three groups, on every channel:
+Every chat is in exactly one of these groups, on every channel (and a
+fourth, **Bin**, for a binned chat — [chat-triage.md](chat-triage.md), "The
+Bin"; the page shows Unread and Read together as the *Desk*, Archived as
+the *Shelf*):
 
 - **Unread** — its latest inbound message has neither been replied to nor
   marked read.
@@ -598,14 +601,17 @@ verdict's judgement and without a ring.
   "All chats →", the `layout.js` splitter region) is unused. Pin-to-top, as
   the clients have it, is the `starred` flag the chat state carries (shared
   with the dashboard threads): a starred chat leads whichever list it is in.
-  The page sorts every chat into **Unread · Read · Archived** (see that
-  section above; the *Unread* tab carries the number of unread chats, its
-  rows the count of unread messages). A swipe right marks an unread chat
+  The page sorts every chat into **Unread · Read · Archived · Bin** (see
+  that section above) and shows them under three tabs (issue #505): the
+  **Desk** — unread first, then read; it carries the number of unread
+  chats, its rows the count of unread messages — the **Shelf** (archived)
+  and the **Bin**. A swipe right marks an unread chat
   read, with an Undo; a swipe left uncovers the row's tray (no swipe archives
   a chat by itself). The tray (right-click
-  or the context-menu key) holds star, mark read (*Unread* only),
-  archive and mute — so a keyboard reaches what a swipe does — and on
-  *Archived* star, restore, mute or unmute, and delete. Each chat has its own
+  or the context-menu key) holds star, mark read (unread rows only),
+  archive, mute and Bin — so a keyboard reaches what a swipe does — on
+  the *Shelf* star, restore, mute or unmute, and Bin, and in the *Bin*
+  Restore and Shred (the erase). Each chat has its own
   page/panel, where **Mark as read** sits under the latest inbound message.
 - The **chat pane** renders like a messenger client: bubbles left/right, day
   separators, sender labels in groups, media inline. Outbound bubbles carry

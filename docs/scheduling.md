@@ -225,7 +225,8 @@ human pokes it. The **`agent-self-review`** base job closes that gap.
 It is a scheduler `command` job — so the scheduler spends **no Claude credits**
 to invoke it — that runs `scripts/agent-self-review.py`. The script's gate is a
 plain SPARQL `SELECT` against the life store (also free): unresolved `kb:Project`
-whose `kb:currentActor` is typed `kb:AiAgent`. An **empty result spawns nothing**
+whose `kb:currentActor` is typed `kb:AiAgent` (a project in the Bin, `kb:binnedAt`,
+is never swept — neither here nor by `recurring-projects`). An **empty result spawns nothing**
 — zero credits when no agent owes work. Only on a non-empty result does it start
 a single `claude -p` session, handed the already-fetched tuples so the agent does
 not re-query; the agent then does each next action or opens a dashboard

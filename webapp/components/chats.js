@@ -517,6 +517,17 @@ export function previewHtml(chat) {
 // The three lists of the full page, in tab order.
 export const LIST_GROUPS = ['unread', 'read', 'archived', 'bin'];
 
+// The full page's tabs over those groups (issue #505): the **Desk** holds
+// what is in front of the user — unread first, then read — the **Shelf**
+// what is put away (archived), and the **Bin** what is thrown out. A row
+// keeps its own group: its swipes and its tray are the group's.
+export const TABS = ['desk', 'shelf', 'bin'];
+export const TAB_GROUPS = { desk: ['unread', 'read'], shelf: ['archived'], bin: ['bin'] };
+export const tabOf = (chat) => {
+  const g = listGroup(chat);
+  return g === 'archived' ? 'shelf' : g === 'bin' ? 'bin' : 'desk';
+};
+
 // Which list a chat belongs in by its own flags and count: archived first
 // (an archived chat with unread messages is still archived — muted, or not
 // yet spoken to since), then unread or read by the count. The same rule the
@@ -600,10 +611,10 @@ function accountsByName(shown) {
 class RetinueChats extends RetinueCard {
   connectedCallback() {
     this._full = this.hasAttribute('full');
-    // The full page's tab: unread | read | archived. Held on the element, as
-    // the filter it replaced was — a refresh, a write or a breakpoint flip
-    // keeps it; a fresh page starts on Unread, where what wants attention is.
-    this._scope = 'unread';
+    // The full page's tab: desk | shelf | bin (TABS). Held on the element —
+    // a refresh, a write or a breakpoint flip keeps it; a fresh page starts
+    // on the Desk, where what wants attention is.
+    this._scope = 'desk';
     // A write from here changed a chat's group since the last list was
     // fetched: the payload's own `counts` describe the list before it, so the
     // tabs count the rows instead until the next fetch.
@@ -770,11 +781,11 @@ class RetinueChats extends RetinueCard {
       // A tablist moves with the arrow keys (and Home/End), focus following
       // the selection — the one tab stop the row has (roving tabindex).
       el.addEventListener('keydown', (e) => {
-        const at = LIST_GROUPS.indexOf(el.getAttribute('data-scope'));
-        const to = { ArrowRight: at + 1, ArrowLeft: at - 1, Home: 0, End: LIST_GROUPS.length - 1 }[e.key];
+        const at = TABS.indexOf(el.getAttribute('data-scope'));
+        const to = { ArrowRight: at + 1, ArrowLeft: at - 1, Home: 0, End: TABS.length - 1 }[e.key];
         if (to === undefined) return;
         e.preventDefault();
-        const scope = LIST_GROUPS[(to + LIST_GROUPS.length) % LIST_GROUPS.length];
+        const scope = TABS[(to + TABS.length) % TABS.length];
         this._setScope(scope);
         const tab = this.shadowRoot.querySelector(`[data-scope="${scope}"]`);
         if (tab) tab.focus();
@@ -980,7 +991,7 @@ class RetinueChats extends RetinueCard {
 
   // Switch the full page's tab; the list is already here, so no fetch.
   _setScope(scope) {
-    if (!LIST_GROUPS.includes(scope) || scope === this._scope) return;
+    if (!TABS.includes(scope) || scope === this._scope) return;
     // A selection is one tab's: switching tabs ends it.
     if (this._selecting) this._exitSelect(true, false);
     this._scope = scope;
@@ -1704,10 +1715,10 @@ class RetinueChats extends RetinueCard {
       // The Bin: back out, or shredded now (two taps) — nothing else.
       out.push('unbin', 'delete');
       return out;
-    } else if (this._scope === 'archived') {
+    } else if (this._scope === 'shelf') {
       out.push('restore', all((c) => c.muted) ? 'unmute' : 'mute');
     } else {
-      if (this._scope === 'unread') out.push('read');
+      if (all((c) => listGroup(c) === 'unread')) out.push('read');
       out.push('archive', 'mute');
     }
     out.push(all((c) => c.starred) ? 'unstar' : 'star');
@@ -1894,7 +1905,7 @@ class RetinueChats extends RetinueCard {
     if (this._triage) return this._triageShown();
     const all = (this._data && Array.isArray(this._data.chats) ? this._data.chats : [])
       .filter((c) => !this._pending.has(c.id));
-    return all.filter((c) => listGroup(c) === this._scope && this._passes(c));
+    return all.filter((c) => tabOf(c) === this._scope && this._passes(c));
   }
 
   // Three actions over the same two flags, exactly as a conversation has:
@@ -2272,25 +2283,25 @@ class RetinueChats extends RetinueCard {
   // messages). Starred chats lead whichever list is showing.
   _filterHtml(counts) {
     if (!this._full) return '';
-    const LABELS = { unread: 'Unread', read: 'Read', archived: 'Archived', bin: 'Bin' };
+    const LABELS = { desk: 'Desk', shelf: 'Shelf', bin: 'Bin' };
     const tab = (scope) => {
       const on = this._scope === scope;
-      const n = scope === 'unread' && counts && counts.unread > 0
+      // The Desk says how many chats on it are unread.
+      const n = scope === 'desk' && counts && counts.unread > 0
         ? ` <span class="tab-count">${Number(counts.unread)}</span>` : '';
       return `<button type="button" role="tab" id="chats-tab-${scope}" ` +
         `class="filter-tab${on ? ' on' : ''}" aria-selected="${on}" aria-controls="chats-panel" ` +
         `tabindex="${on ? '0' : '-1'}" data-scope="${scope}">${LABELS[scope]}${n}</button>`;
     };
-    return `<div class="filter" role="tablist" aria-label="Chats">${LIST_GROUPS.map(tab).join('')}</div>`;
+    return `<div class="filter" role="tablist" aria-label="Chats">${TABS.map(tab).join('')}</div>`;
   }
 
   // What an empty tab says. An empty list says one thing on every tab.
   _emptyText(any) {
     if (!any || !this._full) return 'No chats yet.';
     return {
-      unread: 'Nothing unread.',
-      read: 'No read chats.',
-      archived: 'No archived chats.',
+      desk: 'Nothing on the desk.',
+      shelf: 'Nothing on the shelf.',
       bin: 'The Bin is empty.',
     }[this._scope];
   }
@@ -2424,14 +2435,17 @@ class RetinueChats extends RetinueCard {
     // that is not archived. The Archived tab is where archived chats remain
     // reachable — and where Restore puts them back.
     const scope = this._full ? this._scope : '';
-    const inScope = (c) => (scope ? listGroup(c) === scope : !['archived', 'bin'].includes(listGroup(c)));
+    const inScope = (c) => (scope ? tabOf(c) === scope : tabOf(c) === 'desk');
     // The full page's filter narrows the tab; how many chats of it that
     // hides is said under the filter, so none is hidden unsaid.
     const ofTab = all.filter(inScope);
     const kept = this._full ? ofTab.filter((c) => this._passes(c)) : ofTab;
     const hidden = ofTab.length - kept.length;
-    // Starred chats first, each group still by last activity.
-    const chats = starredFirst(kept);
+    // Starred chats first, then (on the Desk) unread before read, each
+    // group still by last activity.
+    const unreadFirst = (list) => [...list.filter((c) => listGroup(c) === 'unread'),
+      ...list.filter((c) => listGroup(c) !== 'unread')];
+    const chats = starredFirst(scope === 'desk' ? unreadFirst(kept) : kept);
     // A selected row that left the tab (a poll, a write) leaves the selection.
     if (this._selecting) {
       const here = new Set(chats.map((c) => c.id));
@@ -2459,7 +2473,8 @@ class RetinueChats extends RetinueCard {
     this._shownIds = shown.map((c) => c.id);
     // Which account a row is, where a name repeats (accountsByName).
     const accountsOf = accountsByName(shown);
-    const rows = shown.map((c) => this._rowHtml(c, scope, accountsOf)).join('');
+    // Each row as its own group: the swipes and the tray are the group's.
+    const rows = shown.map((c) => this._rowHtml(c, scope ? listGroup(c) : '', accountsOf)).join('');
     return `${tabs}${panel(`<ul class="list">${rows}</ul>`)}${this._footHtml()}`;
   }
 

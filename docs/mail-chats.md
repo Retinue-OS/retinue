@@ -1418,11 +1418,12 @@ count is the number of inbound messages later than
 on every chat so no client re-derives it (`group` stays what it was: the
 boolean that says a chat is a group chat).
 
-On the Chats page: three tabs, the *Unread* tab with the number of unread
-chats. **Swipe right marks as read; swipe left only opens the tray**, and
-Archive needs a deliberate tap on it. The tray (Star, Archive, Mute, and on
-Archived: Restore, Delete) also opens by right-click or the context-menu
-key. On the *Archived* tab swipe right restores and swipe left opens the
+On the Chats page: three tabs (issue #505) — the *Desk* (unread, then
+read) with the number of unread chats, the *Shelf* (archived) and the
+*Bin*. **Swipe right marks as read; swipe left only opens the tray**, and
+Archive needs a deliberate tap on it. The tray (Star, Archive, Mute, Bin; on
+the Shelf: Restore, Bin; in the Bin: Restore, Shred) also opens by right-click or the context-menu
+key. On the *Shelf* swipe right restores and swipe left opens the
 tray, as before.
 
 ## The gate (phase 3)

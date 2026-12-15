@@ -341,10 +341,26 @@ await ok('the full page\'s tiles swipe, each with its own state\'s tray', async 
   assert.ok(active.includes('data-quick="archive"') && archived.includes('data-quick="restore"'),
     'a swipe right archives an active thread and restores an archived one');
   const acts = (r) => [...r.matchAll(/data-act="(\w+)"/g)].map((m) => m[1]);
-  assert.deepEqual(acts(active), ['star', 'archive', 'mute']);
-  assert.deepEqual(acts(archived), ['unstar', 'restore', 'unmute', 'delete']);
+  assert.deepEqual(acts(active), ['star', 'archive', 'mute', 'bin']);
+  assert.deepEqual(acts(archived), ['unstar', 'restore', 'unmute'], 'a starred thread is never binned; nothing shreds off the Shelf');
   assert.ok(!active.includes('data-open'), 'a tap reaches the thread through the gesture, not data-open');
   assert.ok(archived.includes('muted'), 'the tile says it is muted');
+  card.disconnectedCallback();
+});
+
+await ok('the Bin (issue #505): Restore and Shred there only; no Bin for a companion', async () => {
+  const C = 'c'.repeat(32);
+  const card = await mount({ full: true, threads: [
+    thread(A, { archived: true, binned_at: '2026-12-01T00:00:00Z', shred_at: '2026-12-31T00:00:00Z' }),
+    thread(B, { kind: 'companion' }), thread(C, { archived: true })] });
+  const html = card._tabsHtml();
+  const rows = html.split('<div class="swipe" ').slice(1);
+  const rowOf = (id) => rows.find((r) => r.includes(id)) || '';
+  const acts = (r) => [...r.matchAll(/data-act="(\w+)"/g)].map((m) => m[1]);
+  assert.deepEqual(acts(rowOf(A)), ['unbin', 'delete'], 'in the Bin: Restore and Shred');
+  assert.ok(rowOf(A).includes('data-quick="unbin"'), 'a swipe right takes it out of the Bin');
+  assert.ok(!acts(rowOf(B)).includes('bin'), 'a companion goes with its chat');
+  assert.deepEqual(acts(rowOf(C)), ['star', 'restore', 'mute', 'bin'], 'the Shelf offers the Bin');
   card.disconnectedCallback();
 });
 

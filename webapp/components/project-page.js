@@ -42,7 +42,8 @@ const REC_SLICE_MS = 250;
 const KEEPALIVE_BYTES = 32 * 1024;
 // Frontmatter keys that are rendered elsewhere (or meaningless to the user)
 // and therefore left out of the meta chips.
-const HIDDEN_FM_KEYS = new Set(['id', 'title']);
+// binned_at: the Bin's banner says it in words (issue #505).
+const HIDDEN_FM_KEYS = new Set(['id', 'title', 'binned_at']);
 // Frontmatter keys shown as a callout above the chips: what the project needs
 // next is the first thing to read on its page.
 const LEAD_FM_KEYS = ['current_next_action', 'next_action'];
@@ -712,9 +713,46 @@ class RetinueProjectPage extends HTMLElement {
       + `<a class="discuss" href="/conversations.html#new?project=${encodeURIComponent(it.id)}&title=${encodeURIComponent(title)}">`
       + `&#x1F4AC; Discuss with Ara</a>`
       + `<span class="path" title="${esc(it.path)}">${esc(it.path)}</span>`
+      + this._placeHtml(fields)
       + `</div>`
       + this._applyHtml()
       + this._commandBarHtml();
+  }
+
+  // The Bin (issue #505), in the footer: Bin a project that has lost its
+  // use; in the Bin, Restore, or Shred (two taps) — which deletes the file
+  // with a commit, so its content stays in the chamber's git history.
+  _placeHtml(fields) {
+    const binned = fields.get('binned_at');
+    if (!binned) {
+      return `<button type="button" class="place" data-place="bin" `
+        + `title="Into the Bin: hidden from every list, restorable, then shredded">Bin</button>`;
+    }
+    const armed = this._shredArmed;
+    return `<span class="binned">In the Bin since ${esc(String(binned).slice(0, 10))}</span>`
+      + `<button type="button" class="place" data-place="unbin" title="Take it out of the Bin">Restore</button>`
+      + `<button type="button" class="place danger${armed ? ' confirm' : ''}" data-place="shred" `
+      + `title="Deletes the file with a commit; its content stays in the chamber's git history">`
+      + `${armed ? 'Shred? Stays in git history' : 'Shred'}</button>`;
+  }
+
+  async _place(action) {
+    if (action === 'shred' && !this._shredArmed) {
+      this._shredArmed = true;
+      this.render();
+      return;
+    }
+    this._shredArmed = false;
+    let res;
+    try {
+      res = await fetch('/projects/place', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: this._id, action }),
+      });
+    } catch (_e) { return; }
+    if (!res.ok) { this.render(); return; }
+    if (action === 'shred') { this._goBack(); return; }
+    await this.load();
   }
 
   _metaHtml(fields) {
@@ -846,6 +884,8 @@ class RetinueProjectPage extends HTMLElement {
     on('[data-save]', () => this._save());
     on('[data-dismiss]', () => this._dismissApply());
     on('[data-mic]', () => this._startRecording());
+    root.querySelectorAll('[data-place]').forEach((el) =>
+      el.addEventListener('click', () => this._place(el.getAttribute('data-place'))));
     root.querySelectorAll('details[data-list]').forEach((d) => {
       d.addEventListener('toggle', () => {
         if (d.open) this._openLists.add(d.dataset.list);
@@ -1015,6 +1055,12 @@ const CSS = `
             border-radius: 12px; padding: 12px;
             font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
             font-size: .86rem; line-height: 1.5; }
+
+  .foot .place { margin-left: 8px; background: none; border: 1px solid var(--line, #334); color: inherit;
+    border-radius: 6px; padding: 2px 8px; font: inherit; font-size: .85em; cursor: pointer; }
+  .foot .place.danger { color: #ff8a80; }
+  .foot .place.confirm { background: #b3261e; color: #fff; border-color: #b3261e; }
+  .foot .binned { margin-left: 8px; font-size: .85em; color: #ffb74d; }
 `;
 
 customElements.define('retinue-project-page', RetinueProjectPage);
