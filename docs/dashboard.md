@@ -1280,8 +1280,19 @@ devices would need to re-enable.
 The Chats page (`chats.html`) shows three tabs (issue #505): the **Desk**
 — unread chats first, then read ones — the **Shelf** (archived) and the
 **Bin** (binned, shredded after `CHAT_BIN_DAYS`; [chat-triage.md](chat-triage.md),
-"The Bin"). Underneath, every chat is in one of four groups, **Unread · Read
-· Archived · Bin**, and the gateway says which: every chat in
+"The Bin"). **Whose turn** decides between Desk and Shelf for a read chat:
+one whose newest message is the user's own waits on the other side
+(`waiting`, with `waiting_since`) and is on the Shelf, its row saying since
+when. Under the composer, while the user's message is the newest, the chat
+page offers **Expect an answer within 1 · 4 · 7 days** (`POST
+/chats/<id>/expect {days|null}` sets the chat's `expect_by`; the user's act,
+same origin). An answer ends the wait — it is unread, on the Desk — and
+clears the date, and so does a new message of the user's; a date that passes
+with no answer brings the chat back to the Desk, the row saying none came
+(`no_answer`). `waiting` is a word beside `list_group`, which stays `read`;
+the payload's `waiting` counts them. Not yet: such chats on the home list's
+*Waiting on others*. Underneath, every chat is in one of four groups,
+**Unread · Read · Archived · Bin**, and the gateway says which: every chat in
 `GET /chats` carries `list_group`, `unread` and `inbound_seq` (the count of
 arrivals the summary includes), and the payload `counts` — chats per group,
 for the tabs. (`group` on a chat is the boolean "a group chat", as before.)

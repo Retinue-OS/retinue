@@ -624,6 +624,27 @@ await ok('a send that failed brings the button back', async () => {
   assert.ok(el._thread.layout().includes('ROW'), 'the button is back');
 });
 
+// ── Whose turn (issue #505) ──────────────────────────────────────────────────
+await ok('expect an answer within: offered while the user\'s message is the newest; set, shown, cleared', async () => {
+  const OUT = [...BASE, msg('m6', 'out', '2026-11-20T09:05:00Z', { author: 'user' })];
+  const el = await open({ unread: 0 }, OUT);
+  let h = el._expectHtml();
+  assert.ok(/data-expect-days="1">1 day</.test(h) && /data-expect-days="4">4 days</.test(h) && /data-expect-days="7">7 days</.test(h), h);
+  el._refreshExpect = () => {};
+  const setting = el._setExpect(4);
+  const post = take((w) => w.method === 'POST', 'the expect');
+  assert.ok(post.url.endsWith('/expect') && post.body.days === 4, JSON.stringify(post));
+  const by = new Date(Date.now() + 4 * 86400000).toISOString();
+  post.answer({ id: ID, expect_by: by, list_group: 'read' });
+  await setting;
+  h = el._expectHtml();
+  assert.ok(h.includes('Answer expected by') && h.includes('data-expect-days=""'), h);
+  el._chat.expect_by = new Date(Date.now() - 1000).toISOString();
+  assert.ok(el._expectHtml().includes('your turn again'), 'overdue: the user\'s turn');
+  const inbound = await open({ unread: 0 }, BASE);
+  assert.ok(/data-expect hidden/.test(inbound._expectHtml()), 'their message is the newest: nothing to expect');
+});
+
 // ── The companion side panel (issue #505) ───────────────────────────────────
 await ok('the companion panel: one open conversation; the cross closes it to a summary above; a click opens one again', async () => {
   const A = 'a'.repeat(32), B = 'b'.repeat(32);

@@ -485,6 +485,26 @@ await ok('a refresh that left before a write is dropped when it answers', async 
   assert.deepEqual(rowIds(html(el)), ['u2', 'u3', 'r1', 'u1'], 'the stale list does not put the row back among the unread');
 });
 
+
+await ok('whose turn (issue #505): a read chat waiting on the other side is on the Shelf, saying since when; an answer overdue is back on the Desk', async () => {
+  const later = new Date(Date.now() + 3 * 86400000).toISOString();
+  const past = new Date(Date.now() - 3600000).toISOString();
+  const el = await mount(payload([
+    chat('w1', { unread: 0, list_group: 'read', waiting: true, waiting_since: '2026-11-19T09:00:00Z', expect_by: later,
+      last: { ts: '2026-11-19T09:00:00Z', direction: 'out', text: 'see you' } }),
+    chat('w2', { unread: 0, list_group: 'read', waiting: false, no_answer: true, expect_by: past,
+      last: { ts: '2026-11-18T09:00:00Z', direction: 'out', text: 'any news?' } }),
+    // A payload from before the flag: the row's own last message says it.
+    chat('w3', { unread: 0, list_group: 'read', last: { ts: '2026-11-17T09:00:00Z', direction: 'out', text: 'ok' } }),
+    chat('r9', { unread: 0, list_group: 'read', last: { ts: '2026-11-16T09:00:00Z', direction: 'in', text: 'thanks' } }),
+  ]));
+  assert.deepEqual(rowIds(html(el)), ['w2', 'r9'], 'the Desk: the overdue one and the chat whose last word is theirs');
+  assert.ok(liOf(html(el), 'w2').includes('class="turn no-answer"'), 'it says no answer came');
+  tab(el, 'shelf');
+  assert.deepEqual(rowIds(html(el)), ['w1', 'w3']);
+  assert.ok(/class="turn waiting">Waiting since [^<]+ · answer expected by /.test(liOf(html(el), 'w1')), liOf(html(el), 'w1'));
+});
+
 // ── Every action on every tab; Delete in two taps; Spam for mail ─────────────
 const mailChat = (id, extra = {}) => chat(id, {
   channel: 'email', account: 'me@example.org', name: 'M' + id, participants: [], ...extra });

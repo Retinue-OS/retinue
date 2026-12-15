@@ -2617,6 +2617,59 @@ def test_archive_and_mute(base, wg):
     print("PASS test_archive_and_mute")
 
 
+def test_whose_turn(base, wg):
+    """Issue #505: a read chat whose newest message is the user's waits on
+    the other side (`waiting`, the Shelf) — a word beside `list_group`,
+    which stays `read`; an expected answer that did not come by its date
+    puts it back on the Desk (`no_answer`); an arrival clears what was
+    expected; the user sets or clears the date with POST /chats/<id>/expect."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    soon = (now + timedelta(days=2)).isoformat()
+    past = (now - timedelta(hours=1)).isoformat()
+    w = wg._chat_waiting
+    assert w("read", True) and w("read", True, soon)
+    assert not w("read", True, past), "no answer in time: the user's turn"
+    assert not w("unread", True) and not w("read", False) and not w("archived", True)
+    f = wg._chat_waiting_fields
+    last = {"direction": "out", "ts": "2026-12-01T10:00:00Z"}
+    assert f({"expect_by": soon}, "read", last) == \
+        {"waiting": True, "waiting_since": "2026-12-01T10:00:00Z", "expect_by": soon, "no_answer": False}
+    late = f({"expect_by": past}, "read", last)
+    assert late["waiting"] is False and late["no_answer"] is True, late
+    assert f({"expect_by": past}, "read", {"direction": "in"}) == \
+        {"waiting": False, "waiting_since": None, "expect_by": None, "no_answer": False}
+
+    rail = "/internal/chats/inbound"
+    key = "+41790007777"
+    cid = "signal:" + key
+    event = {"direction": "in", "channel": "signal", "chat": key, "sender": key,
+             "sender_name": "Someone", "message_id": "t1", "text": "hi",
+             "gateway": "127.0.0.1", "gate": {"forward": True, "reason": "open"}}
+    _http(base, "POST", rail, event)
+    expect = "/chats/" + _quote(cid) + "/expect"
+    for bad in ({"days": 0}, {"days": True}, {"days": 400}, {}):
+        status, _ = _http(base, "POST", expect, bad)
+        assert status == 400, (bad, status)
+    status, body = _http(base, "POST", expect, {"days": 4})
+    assert status == 200 and body["expect_by"], body
+    due = datetime.fromisoformat(body["expect_by"].replace("Z", "+00:00"))
+    assert timedelta(days=3, hours=23) < due - now < timedelta(days=4, hours=1), due
+    assert wg._CHAT_STATE.get(cid)["expect_by"] == body["expect_by"]
+    status, body = _http(base, "POST", expect, {"days": None})
+    assert status == 200 and body["expect_by"] is None, body
+    _http(base, "POST", expect, {"days": 1})
+    status, _ = _http(base, "POST", expect, {"days": 1}, headers={"Sec-Fetch-Site": "cross-site"})
+    assert status == 403, "the user's act, same origin"
+    _http(base, "POST", rail, dict(event, message_id="t2", text="answer"))
+    assert wg._CHAT_STATE.get(cid)["expect_by"] is None, "an answer meets what was expected"
+    wg._chats_cache_clear()
+    _status, listing = _http(base, "GET", "/chats")
+    assert isinstance(listing.get("waiting"), int), "the Shelf's share of the read chats"
+    assert set(listing["counts"]) == {"unread", "read", "archived", "bin"}, listing["counts"]
+    print("PASS test_whose_turn")
+
+
 def test_the_bin(base, wg):
     """Issue #505: Bin is a flag, not an erase. A binned chat is listed in
     the Bin with when the Shredder takes it; an arrival brings a person's
@@ -3092,6 +3145,7 @@ def main():
         test_archive_and_mute(base, wg)
         test_mute_races_an_arrival(base, wg)
         test_the_bin(base, wg)
+        test_whose_turn(base, wg)
         test_delete_chat(base, wg)
         test_store_down_serves_recent_list(base, wg)
         test_write_during_rebuild_is_not_lost(base, wg)

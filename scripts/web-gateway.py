@@ -431,6 +431,10 @@ Messenger chats (the deterministic chat mirror; see scripts/chat_state.py):
                                          only reconciled (nothing read; the
                                          draft cleared only where it still
                                          holds that press's words).
+  POST /chats/<id>/expect             -> body {days: 1..365 | null}: expect an
+                                         answer to the user's own last message
+                                         within that many days (issue #505);
+                                         {id, expect_by, list_group}.
   POST /chats/<id>/companion/close    -> the side panel's cross (issue #505):
                                          the open companion is closed to its
                                          summary line (or goes, if empty);
@@ -9493,6 +9497,9 @@ _CHAT_REPLY_PREVIEW_RE = re.compile(r"^/chats/([^/]+)/reply-preview/?$")
 _CHAT_PENDING_DISMISS_RE = re.compile(r"^/chats/([^/]+)/pending/([A-Za-z0-9_-]{1,64})/dismiss/?$")
 _CHAT_COMPANION_RE = re.compile(r"^/chats/([^/]+)/companion/?$")
 _CHAT_COMPANION_PLACE_RE = re.compile(r"^/chats/([^/]+)/companion/(close|open)/?$")
+_CHAT_EXPECT_RE = re.compile(r"^/chats/([^/]+)/expect/?$")
+# How many days an "expect an answer within" may name (issue #505).
+CHAT_EXPECT_MAX_DAYS = 365
 _CHAT_CONTACT_RE = re.compile(r"^/chats/([^/]+)/contact/?$")
 _CONTACT_RE = re.compile(r"^/contacts/([^/]+)/?$")
 _INTERNAL_CHAT_DRAFT_RE = re.compile(r"^/internal/chats/([^/]+)/draft/?$")
@@ -10756,12 +10763,42 @@ def _chat_list_group(archived: bool, unread: int, binned: bool = False) -> str:
     """Which of the Chats page's groups a chat is in. The Bin wins (issue
     #505), then archived: a chat the user put out of the way stays there
     whatever it holds — which, arrivals un-archiving every chat but a muted
-    one, means a muted chat."""
+    one, means a muted chat. Whose turn a read chat is (_chat_waiting) is a
+    word beside the group, not a group: `read` stays what it says."""
     if binned:
         return "bin"
     if archived:
         return "archived"
     return "unread" if unread > 0 else "read"
+
+
+def _chat_waiting(group: str, last_out: bool, expect_by=None, now: datetime | None = None) -> bool:
+    """Whose turn (issue #505): a read chat whose newest message is the
+    user's own (``last_out``) waits on the other side — shown on the Shelf —
+    until an answer comes (it is unread then) or an answer expected by
+    ``expect_by`` did not come in time (the user's turn again, on the Desk,
+    the row saying no answer came)."""
+    if group != "read" or not last_out:
+        return False
+    due = _bin_parse(expect_by)
+    return due is None or due > (now or datetime.now(timezone.utc))
+
+
+def _chat_waiting_fields(doc: dict, group: str, last: dict | None) -> dict:
+    """The row's word on whose turn it is: ``waiting`` (the Shelf),
+    ``waiting_since`` (the user's own last message, while it waits),
+    ``expect_by`` and ``no_answer`` (the answer it expected did not come in
+    time — back on the Desk)."""
+    last = last or {}
+    out_last = last.get("direction") == "out"
+    expect = doc.get("expect_by") or None
+    waiting = _chat_waiting(group, out_last, expect)
+    return {
+        "waiting": waiting,
+        "waiting_since": (last.get("ts") or None) if waiting else None,
+        "expect_by": expect if out_last else None,
+        "no_answer": bool(out_last and expect and group == "read" and not waiting),
+    }
 
 
 def _unread_after_reads(skeleton: dict, unread: dict) -> dict:
@@ -11467,19 +11504,25 @@ def _chats_payload() -> dict:
         summary["protected"] = _chat_protected(summary)
         # `in_focus`: the mode in force admits it (null: not known). Asked
         # of the finished row, which is what the attention item is built of.
+        summary.update(_chat_waiting_fields(doc, summary["list_group"], last))
         summary["in_focus"] = _chat_in_focus(summary, doc, focus_mode, focus_profile)
         chats.append(summary)
     chats.sort(key=lambda c: c["active"], reverse=True)
     _schedule_chat_name_backfill(nameless)
     _schedule_pending_sync()
     counts = {"unread": 0, "read": 0, "archived": 0, "bin": 0}
+    waiting = 0
     for chat in chats:
         counts[chat["list_group"]] += 1
+        waiting += bool(chat.get("waiting"))
     return {
         "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "chats": chats,
         # Chats per group, for the page's tabs.
         "counts": counts,
+        # Of the read ones, how many wait on the other side (issue #505): the
+        # Desk is unread + read − waiting, the Shelf archived + waiting.
+        "waiting": waiting,
         # The focus mode in force, as the filter names it ("Focused on
         # customers") — null where it could not be read. `admits_all`: the
         # mode holds nothing back (focus off), so filtering by it is moot.
@@ -17303,6 +17346,7 @@ def _chat_messages_payload(chat_id: str, before: str | None = None) -> dict:
             _mail_last(summary["last"], sender=newest.get("sender"),
                        sender_name=newest.get("sender_name"),
                        removed=bool(newest.get("removed")), book=book)
+        summary.update(_chat_waiting_fields(doc, summary["list_group"], summary.get("last")))
     summary["inbound_seq"] = shown_seq
     return {
         "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -20600,6 +20644,10 @@ class Handler(BaseHTTPRequestHandler):
         if chat_send_match:
             self._handle_chat_send(chat_send_match.group(1))
             return
+        expect_match = _CHAT_EXPECT_RE.match(self.path)
+        if expect_match:
+            self._handle_chat_expect(expect_match.group(1))
+            return
         companion_place = _CHAT_COMPANION_PLACE_RE.match(self.path)
         if companion_place:
             self._handle_chat_companion_place(companion_place.group(1), companion_place.group(2))
@@ -22286,6 +22334,39 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send_json(201 if created else 200, {"id": cid})
 
+    def _handle_chat_expect(self, raw_id: str) -> None:
+        """Expect an answer within N days (issue #505): body {days} (1 to
+        CHAT_EXPECT_MAX_DAYS) sets the chat's ``expect_by`` that many days
+        from now; {days: null} clears it. While the user's own message is the
+        newest, the chat waits on the Shelf; once ``expect_by`` passes with no
+        answer, it is back on the Desk, the row saying none came. A reply
+        ends the wait whatever was expected. The user's act, same origin.
+        Answers {id, expect_by, list_group}."""
+        if not self._user_act_same_origin():
+            return
+        chat_id = self._chat_id_or_404(raw_id)
+        if chat_id is None:
+            return
+        payload = self._read_json_body()
+        if payload is None or "days" not in payload:
+            self._send_json(400, {"error": "days (a number of days, or null) is required"})
+            return
+        days = payload.get("days")
+        if days is not None and (isinstance(days, bool) or not isinstance(days, (int, float))
+                                 or not 0 < days <= CHAT_EXPECT_MAX_DAYS):
+            self._send_json(400, {"error": f"days must be 1 to {CHAT_EXPECT_MAX_DAYS}, or null"})
+            return
+        when = None if days is None else (datetime.now(timezone.utc) + timedelta(days=days)) \
+            .isoformat(timespec="seconds").replace("+00:00", "Z")
+        doc = _CHAT_STATE.set_expect_by(chat_id, when)
+        _chats_cache_invalidate()
+        try:
+            summary = _chat_summary(chat_id)
+        except Exception:  # noqa: BLE001 — the write stands; the list says the rest
+            summary = None
+        self._send_json(200, {"id": chat_id, "expect_by": doc.get("expect_by"),
+                              "list_group": (summary or {}).get("list_group")})
+
     def _handle_chat_companion_place(self, raw_id: str, action: str) -> None:
         """The companion side panel (issue #505). ``close`` (the open
         conversation's cross): it collapses to its summary at the head of
@@ -22654,6 +22735,9 @@ class Handler(BaseHTTPRequestHandler):
         # its read covers what had landed at the press and no more
         # (``seen``); the mailbox's read below is scoped by that cover.
         _CHAT_STATE.advance_last_read(chat_id, ts, everything=True, seen=seen)
+        # Whose turn (issue #505): a new message of the user's is a new wait;
+        # by when an answer is expected is asked of it afresh.
+        _CHAT_STATE.set_expect_by(chat_id, None)
         # The reply is what the chat waited for: its attention item is handled.
         _attention_mark(f"chat:{chat_id}", "done", "replied")
         # And the mailbox follows the chat: a reply reads the thread there

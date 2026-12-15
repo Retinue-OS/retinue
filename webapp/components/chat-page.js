@@ -1494,6 +1494,8 @@ class RetinueChatPage extends HTMLElement {
       // be on its way", then what it did and flagged — updates its own line
       // in place; a send since then retires it (_instructedFresh).
       if (doc.chat) this._chat.instructed = doc.chat.instructed || null;
+      if (doc.chat) this._chat.expect_by = doc.chat.expect_by || null;
+      this._refreshExpect();
       if (doc.chat && Array.isArray(doc.chat.companions_closed) && !this._placing) {
         const next = doc.chat.companions_closed.filter((c) => c && typeof c === 'object' && c.id);
         if (JSON.stringify(next) !== JSON.stringify(this._closed)) {
@@ -4589,6 +4591,7 @@ class RetinueChatPage extends HTMLElement {
       `<div class="extras">` +
       `<div class="chips" role="toolbar" aria-label="Quick patterns">${chips}</div>` +
       this._instructedHtml() +
+      this._expectHtml() +
       `</div>` +
       `<div class="note" data-note role="status" hidden></div>` +
       draftTag +
@@ -5101,6 +5104,7 @@ class RetinueChatPage extends HTMLElement {
     // and bring that pane forward — a chip is a companion turn, nothing more.
     root.querySelectorAll('[data-quick]').forEach((el) =>
       el.addEventListener('click', () => this._quickPattern(el.getAttribute('data-quick'))));
+    this._wireExpect();
     // Preview removes live outside the input row, so they stay tappable even
     // while a recording or dictation job holds the row.
     root.querySelectorAll('[data-rmimg]').forEach((el) =>
@@ -5139,6 +5143,68 @@ class RetinueChatPage extends HTMLElement {
     const since = ins.finished || ins.since;
     if (!since) return true;
     return !this._messages.some((m) => m && m.direction === 'out' && tsAfter(m.ts, since));
+  }
+
+  // Whose turn (issue #505): while the user's own message is the newest one,
+  // the chat waits on the other side, on the Shelf. "Expect an answer
+  // within" sets by when: past it with no answer, the chat is back on the
+  // Desk. Shown only while the user's message is the newest and nothing is
+  // unread; a reply ends the wait whatever was expected.
+  _expectHtml() {
+    const c = this._chat || {};
+    const msgs = this._messages || [];
+    const last = msgs.length ? msgs[msgs.length - 1] : null;
+    if (!last || last.direction !== 'out' || Number(c.unread) > 0) {
+      return '<div class="expect" data-expect hidden></div>';
+    }
+    const by = c.expect_by ? new Date(c.expect_by) : null;
+    if (by && !Number.isNaN(by.getTime())) {
+      const date = by.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+      const over = by.getTime() <= Date.now();
+      return `<div class="expect${over ? ' over' : ''}" data-expect role="status">` +
+        (over ? `No answer by ${esc(date)} &mdash; your turn again. ` : `Answer expected by ${esc(date)}. `) +
+        `<button type="button" class="linkbtn" data-expect-days="">${over ? 'Stop waiting' : 'Not expected'}</button></div>`;
+    }
+    return `<div class="expect" data-expect>Expect an answer within ` +
+      [1, 4, 7].map((d) => `<button type="button" class="linkbtn" data-expect-days="${d}">${d} day${d > 1 ? 's' : ''}</button>`)
+        .join(' &middot; ') + `</div>`;
+  }
+
+  _wireExpect() {
+    const root = this.shadowRoot;
+    if (!root) return;
+    root.querySelectorAll('[data-expect-days]').forEach((b) => b.addEventListener('click', () => {
+      const v = b.getAttribute('data-expect-days');
+      this._setExpect(v ? Number(v) : null);
+    }));
+  }
+
+  async _setExpect(days) {
+    try {
+      const res = await fetch(`/chats/${encodeURIComponent(this._id)}/expect`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ days }),
+      });
+      const doc = await res.json().catch(() => ({}));
+      if (!res.ok) { this._showNote(doc.error || 'Could not set the expected answer.', 'chat'); return; }
+      if (this._chat) {
+        this._chat.expect_by = doc.expect_by || null;
+        if (doc.list_group) this._chat.list_group = doc.list_group;
+      }
+      this._refreshExpect();
+    } catch (_err) {
+      this._showNote('Offline: the expected answer was not set.', 'chat');
+    }
+  }
+
+  _refreshExpect() {
+    const el = this.shadowRoot && this.shadowRoot.querySelector('[data-expect]');
+    if (!el) return;
+    const tpl = document.createElement('template');
+    tpl.innerHTML = this._expectHtml();
+    const next = tpl.content.firstElementChild;
+    if (next.outerHTML === el.outerHTML) return;
+    el.replaceWith(next);
+    this._wireExpect();
   }
 
   _refreshInstructed() {
@@ -6162,6 +6228,10 @@ class RetinueChatPage extends HTMLElement {
         this._showNote(`Sent &mdash; but the mail server refused ${esc(refused.join(', '))}.`, 'chat', LONG_NOTE_MS);
       }
     }
+    // Whose turn: the user's message is the newest now — offer by when an
+    // answer is expected (a new message of theirs sets no date by itself).
+    if (this._chat) this._chat.expect_by = null;
+    this._refreshExpect();
   }
 
   // A reply pressed here has read the chat — writing it was reading what it
@@ -6985,6 +7055,11 @@ const CSS = `
            -webkit-tap-highlight-color: transparent; }
   .qchip:hover { border-color: var(--accent, #6ea8fe); color: var(--accent, #6ea8fe); }
   .note { color: var(--muted, #8b93a3); font-size: .76rem; font-style: italic; margin-bottom: 8px; }
+  .expect { font-size: .76rem; color: var(--muted, #8b93a3); margin-top: 6px; padding: 2px 10px; }
+  .expect[hidden] { display: none; }
+  .expect.over { color: var(--outbound, #f0b45e); }
+  .expect .linkbtn { background: none; border: 0; padding: 2px 0; font: inherit; color: var(--accent, #6ea8fe);
+                     cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
   .instructed { font-size: .76rem; color: var(--muted, #8b93a3); margin-top: 8px; padding: 4px 10px;
                 border-left: 2px solid var(--accent, #6ea8fe); line-height: 1.4; }
   .instructed .ins-head { color: var(--fg, #e7ebf2); font-weight: 600; }

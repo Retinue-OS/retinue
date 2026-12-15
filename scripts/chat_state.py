@@ -855,6 +855,12 @@ class ChatStateStore:
             # open one. Clicking one swaps it with the open `companion`; see
             # `swap_companion`.
             "companions_closed": [],
+            # Whose turn (issue #505): when the user expects an answer to
+            # their own last message by, as a UTC stamp — set with "expect an
+            # answer within N days" after a send; None for no such date. The
+            # chat waits on the Shelf until then; past it with no answer, it
+            # is back on the Desk. An arrival clears it (count_arrival).
+            "expect_by": None,
             # The attention model's block for this chat (scripts/attention.py,
             # `item_from_doc`): importance, deadline, lead, sphere, tags, kind
             # and the delivery state. Written by the web-gateway when an
@@ -1433,6 +1439,14 @@ class ChatStateStore:
             self._write(doc)
             return doc
 
+    def set_expect_by(self, chat_id: str, when: str | None) -> dict:
+        """Set — or clear, with None — when an answer is expected by."""
+        with self._lock:
+            doc = self._read(chat_id)
+            doc["expect_by"] = when or None
+            self._write(doc)
+            return doc
+
     def drop_closed_companion(self, chat_id: str, conv_id: str) -> dict:
         """Forget a closed companion (its thread is gone)."""
         with self._lock:
@@ -1817,6 +1831,8 @@ class ChatStateStore:
             if (iso_z(now) < stamp <= iso_z(now + READ_SKEW_SECONDS)
                     and stamp > (doc.get("inbound_ahead") or "")):
                 doc["inbound_ahead"] = stamp
+            # An answer came: whatever was expected of it is met (issue #505).
+            doc["expect_by"] = None
             self._write(doc)
             return doc, had_unread, True
 

@@ -523,8 +523,27 @@ export const LIST_GROUPS = ['unread', 'read', 'archived', 'bin'];
 // keeps its own group: its swipes and its tray are the group's.
 export const TABS = ['desk', 'shelf', 'bin'];
 export const TAB_GROUPS = { desk: ['unread', 'read'], shelf: ['archived'], bin: ['bin'] };
+// Whose turn (issue #505), on the row: a chat waiting on the other side says
+// since when, and by when an answer is expected; one whose expected answer
+// did not come says so, back on the Desk.
+const shortDate = (iso) => {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+};
+export function turnHtml(c) {
+  if (isWaiting(c) && c.waiting_since) {
+    const by = c.expect_by ? ` · answer expected by ${esc(shortDate(c.expect_by))}` : '';
+    return `<span class="turn waiting">Waiting since ${esc(shortDate(c.waiting_since))}${by}</span>`;
+  }
+  if (c.no_answer && c.expect_by) {
+    return `<span class="turn no-answer">No answer since you wrote · expected by ${esc(shortDate(c.expect_by))}</span>`;
+  }
+  return '';
+}
+
 export const tabOf = (chat) => {
   const g = listGroup(chat);
+  if (g === 'read' && isWaiting(chat)) return 'shelf';
   return g === 'archived' ? 'shelf' : g === 'bin' ? 'bin' : 'desk';
 };
 
@@ -538,6 +557,17 @@ export function deriveListGroup(chat) {
   if (c.binned_at) return 'bin';
   if (c.archived) return 'archived';
   return Number(c.unread) > 0 ? 'unread' : 'read';
+}
+
+// Whose turn (issue #505): a read chat whose newest message is the user's
+// own waits on the other side, on the Shelf — the server's `waiting`, or,
+// from a payload before it, the row's own last message. An answer expected
+// by a date that has passed makes it the user's turn again (the Desk).
+export function isWaiting(chat) {
+  const c = chat || {};
+  if (typeof c.waiting === 'boolean') return c.waiting;
+  return (c.last || {}).direction === 'out' && Number(c.unread) === 0
+    && !(c.expect_by && Date.parse(c.expect_by) <= Date.now());
 }
 
 // The list a chat is shown in: the server's word where it gave one.
@@ -2134,6 +2164,10 @@ class RetinueChats extends RetinueCard {
       .prev .pv-draft { color: var(--accent, #6ea8fe); font-style: italic; }
       .prev .pv-removed { font-style: italic; }
       .prev .pv-pending { color: var(--outbound, #f0b45e); }
+      /* Whose turn (issue #505): a line under the preview. */
+      .turn { grid-column: 2 / 4; font-size: .74rem; color: var(--muted, #8b93a3); min-width: 0;
+              overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .turn.no-answer { color: var(--outbound, #f0b45e); }
       /* A mail thread's participants, between its subject and the preview:
          the row grows a third line, and the avatar spans all three. */
       .row.has-people { grid-template-rows: auto auto auto; }
@@ -2419,6 +2453,7 @@ class RetinueChats extends RetinueCard {
       (people ? `<span class="ppl" title="${esc(people)}">${esc(people)}</span>` : '') +
       `<span class="prev">${prev}</span>` +
       badge +
+      turnHtml(c) +
       (opts.note || '') +
       '</a></li>';
   }
