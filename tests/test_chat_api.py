@@ -2670,6 +2670,51 @@ def test_whose_turn(base, wg):
     print("PASS test_whose_turn")
 
 
+def test_threads_are_chats_with_ara(base, wg):
+    """Issue #505, step 4b: a dashboard thread (kind chat) is a row of the
+    Chats page — channel "ara", id "ara:<thread id>", linking to its page —
+    with the same places; its row's flags, read and delete are the
+    thread's own. Edit and companion threads are hidden; and only GET /chats
+    lists them — triage and the attention list read the messengers alone."""
+    status, opened = _http(base, "POST", "/internal/conversations",
+                           {"title": "Cancel the gym", "message": "Shall I cancel it?"},
+                           headers={"X-Conversation-Backend-Token": "agent-token"})
+    assert status == 201, (status, opened)
+    tid = opened["id"]
+    edit = wg._new_conv("user", "web", "Edit", "user", "rename", kind="edit")["id"]
+    _status, listing = _http(base, "GET", "/chats")
+    row = next((c for c in listing["chats"] if c["id"] == "ara:" + tid), None)
+    assert row is not None, [c["id"] for c in listing["chats"]]
+    assert row["channel"] == "ara" and row["name"] == "Cancel the gym", row
+    assert row["href"] == f"/conversations.html#conversation-{tid}", row
+    assert row["list_group"] == "unread" and row["unread"] == 1, row
+    assert not any(c["id"] == "ara:" + edit for c in listing["chats"]), "an edit thread is hidden"
+    assert sum(listing["counts"].values()) == len(listing["chats"]), listing["counts"]
+    assert not any(c["channel"] == "ara" for c in wg._chats_payload()["chats"]), \
+        "triage and the attention list do not see them"
+
+    cid = _quote("ara:" + tid)
+    status, body = _http(base, "POST", f"/chats/{cid}/read", {"seen": 0})
+    assert status == 200 and body["unread"] == 0 and body["list_group"] == "read", body
+    assert wg._load_conv(tid)["unread"] is False
+    status, body = _http(base, "POST", f"/chats/{cid}/flags", {"archived": True})
+    assert status == 200 and body["archived"] is True, body
+    assert wg._load_conv(tid)["archived"] is True
+    status, body = _http(base, "POST", f"/chats/{cid}/flags", {"binned": True})
+    assert status == 200 and body["binned_at"], body
+    _status, listing = _http(base, "GET", "/chats")
+    row = next(c for c in listing["chats"] if c["id"] == "ara:" + tid)
+    assert row["list_group"] == "bin" and row["shred_at"], row
+    status, body = _http(base, "POST", f"/chats/{cid}/delete")
+    assert status == 200 and body.get("deleted") is True, (status, body)
+    assert wg._load_conv(tid) is None
+    assert wg._ara_chat_rewrite("/chats/" + _quote("ara:" + "x" * 32) + "/flags") == \
+        ("/chats/" + _quote("ara:" + "x" * 32) + "/flags", None), "not a thread id: not rewritten"
+    assert wg._ara_chat_rewrite("/chats/" + _quote("ara:" + tid) + "/draft")[1] is None, \
+        "only flags, read and delete are the thread's"
+    print("PASS test_threads_are_chats_with_ara")
+
+
 def test_the_bin(base, wg):
     """Issue #505: Bin is a flag, not an erase. A binned chat is listed in
     the Bin with when the Shredder takes it; an arrival brings a person's
@@ -3146,6 +3191,7 @@ def main():
         test_mute_races_an_arrival(base, wg)
         test_the_bin(base, wg)
         test_whose_turn(base, wg)
+        test_threads_are_chats_with_ara(base, wg)
         test_delete_chat(base, wg)
         test_store_down_serves_recent_list(base, wg)
         test_write_during_rebuild_is_not_lost(base, wg)

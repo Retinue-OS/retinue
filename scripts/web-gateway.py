@@ -1623,6 +1623,9 @@ CHAT_BIN_DAYS = max(0.0, float(os.environ.get("CHAT_BIN_DAYS", "30") or 0))
 # binning it ("cancel the subscription" — "done, mail sent"); after that, news
 # on the subject is a new thread, never a message nobody will see in the Bin
 # (_conv_bin_closed). 0 closes a binned thread to agents at once.
+# Dashboard threads as chats with Ara on the Chats page (issue #505, step 4b).
+ARA_CHATS_IN_LIST = (os.environ.get("ARA_CHATS_IN_LIST", "1").strip().lower()
+                     not in ("0", "false", "no", "off"))
 THREAD_BIN_OPEN_HOURS = max(0.0, float(os.environ.get("THREAD_BIN_OPEN_HOURS", "6") or 0))
 CHAT_DELETE_TOMBSTONE_SECONDS = float(
     os.environ.get("CHAT_DELETE_TOMBSTONE_SECONDS", str(CHAT_LIST_STALE_SECONDS + 300)))
@@ -11534,6 +11537,116 @@ def _chats_payload() -> dict:
     }
 
 
+# ── Threads as chats with Ara (issue #505, step 4b) ──────────────────────────
+# A dashboard thread of kind `chat` — what the Threads page lists — is also a
+# row of the Chats page: channel "ara", id "ara:<thread id>", with the same
+# places (Desk, Shelf, Bin), swipes and tray as a messenger chat. Nothing
+# moves: the thread stays a thread file, the row links to its page, and a
+# write to /chats/ara:<id>/(flags|read|delete) is the thread's own
+# (_ara_chat_rewrite). Edit, cowork and companion threads are hidden — no row.
+ARA_CHANNEL = "ara"
+
+
+def _ara_chat_id(cid: str) -> str:
+    return f"{ARA_CHANNEL}:{cid}"
+
+
+def _ara_thread_of(chat_id: str) -> str | None:
+    """The thread a chat id of the "ara" channel names, or None."""
+    prefix = ARA_CHANNEL + ":"
+    if not (chat_id or "").startswith(prefix):
+        return None
+    cid = chat_id[len(prefix):]
+    return cid if _CONV_ID_RE.fullmatch(cid) else None
+
+
+def _ara_chat_rows() -> list[dict]:
+    """Every visible thread (kind `chat`) as a ChatSummary-shaped row."""
+    rows = []
+    for t in _list_convs("all", kind="chat"):
+        conv_unread = bool(t.get("unread"))
+        binned = bool(t.get("binned_at"))
+        group = _chat_list_group(bool(t.get("archived")), 1 if conv_unread else 0, binned)
+        # Whose turn: the user wrote last and Ara owes the answer — her turn
+        # is running (pending) — or Ara answered and nothing is new: read.
+        waiting = group == "read" and bool(t.get("pending"))
+        ts = t.get("updated") or t.get("created") or ""
+        rows.append({
+            "id": _ara_chat_id(t["id"]),
+            "channel": ARA_CHANNEL,
+            "account": None,
+            "key": t["id"],
+            "name": t.get("title") or "Conversation with Ara",
+            "group": False,
+            "unread": 1 if conv_unread else 0,
+            "inbound_seq": 0,
+            "list_group": group,
+            "last_read": None,
+            "archived": bool(t.get("archived")),
+            "muted": bool(t.get("muted")),
+            "starred": bool(t.get("starred")),
+            "binned_at": t.get("binned_at"),
+            "shred_at": t.get("shred_at"),
+            "contact": None,
+            "unknown_sender": False,
+            "last": {"ts": ts, "direction": "in", "kind": "text",
+                     "text": t.get("last_preview") or "", "sender_name": "Ara"},
+            "pending": 0,
+            "draft": None,
+            "companion": None,
+            "companions_closed": [],
+            "instructed": None,
+            "messages": None,
+            "href": f"/conversations.html#conversation-{t['id']}",
+            "thread": t["id"],
+            "project": t.get("project"),
+            "project_title": t.get("project_title"),
+            "active": _utc_stamp(ts) or ts,
+            "participated": True,
+            "in_contacts": False,
+            "protected": True,
+            "waiting": waiting,
+            "waiting_since": ts if waiting else None,
+            "expect_by": None,
+            "no_answer": False,
+            "in_focus": True,
+        })
+    return rows
+
+
+def _chats_page_payload() -> dict:
+    """GET /chats: the messengers' chats (_chats_payload) and, beside them,
+    the conversations with Ara (_ara_chat_rows) — added here only, so what
+    else reads the chat list (triage, the attention list, which has threads
+    as items of their own) sees the messengers' chats alone."""
+    body = _chats_payload()
+    if not ARA_CHATS_IN_LIST:
+        return body
+    try:
+        rows = _ara_chat_rows()
+    except Exception as exc:  # noqa: BLE001 — the messengers' list stands without them
+        print(f"[web-gateway] chat list: threads not listed ({exc})", flush=True)
+        return body
+    chats = sorted([*body["chats"], *rows], key=lambda c: c["active"], reverse=True)
+    counts = dict(body.get("counts") or {})
+    for row in rows:
+        counts[row["list_group"]] = counts.get(row["list_group"], 0) + 1
+    return {**body, "chats": chats, "counts": counts,
+            "waiting": int(body.get("waiting") or 0) + sum(1 for r in rows if r["waiting"])}
+
+
+def _ara_chat_rewrite(path: str) -> tuple[str, str | None]:
+    """``(path, thread id)``: a write to /chats/ara:<id>/(flags|read|delete)
+    as the thread's own /conversations/<id>/… ; any other path unchanged."""
+    m = re.match(r"^/chats/([^/]+)/(flags|read|delete)/?$", path)
+    if not m:
+        return path, None
+    cid = _ara_thread_of(urllib.parse.unquote(m.group(1)))
+    if cid is None:
+        return path, None
+    return f"/conversations/{cid}/{m.group(2)}", cid
+
+
 def _chat_summary(chat_id: str) -> dict | None:
     """One chat's ChatSummary, from the already-merged list view."""
     for chat in _chats_payload()["chats"]:
@@ -20541,6 +20654,23 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self._serve_inbox():
             return
+        # A chat with Ara (issue #505) is a dashboard thread: its row's writes
+        # are the thread's own.
+        rewritten, ara_thread = _ara_chat_rewrite(self.path.split("?", 1)[0])
+        if ara_thread is not None:
+            if rewritten.endswith("/read"):
+                conv = _conv_set_flags(ara_thread, unread=False,
+                                       read_at=datetime.now(timezone.utc).isoformat())
+                if conv is None:
+                    self._send_conv_missing(ara_thread)
+                    return
+                _chats_cache_invalidate()
+                self._send_json(200, {"id": _ara_chat_id(ara_thread), "last_read": conv.get("read_at"),
+                                      "unread": 0, "list_group": _chat_list_group(
+                                          bool(conv.get("archived")), 0, bool(conv.get("binned_at")))})
+                return
+            self.path = rewritten
+            _chats_cache_invalidate()
         if self.path.split("?", 1)[0].rstrip("/") == "/internal/apps/reminders/fire":
             self._handle_internal_reminder_fire()
             return
@@ -21233,7 +21363,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_chats_list(self) -> None:
         try:
-            self._send_json(200, _chats_payload())
+            self._send_json(200, _chats_page_payload())
         except Exception as exc:  # store down — honest 502, like /projects
             self._send_json(502, {"error": "life store unreachable",
                                   "detail": str(exc)})

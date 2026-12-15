@@ -346,7 +346,15 @@ export const CHANNELS = {
   telegram: { label: 'Telegram', mark: 'T', color: '#2aabee' },
   sms: { label: 'SMS', mark: 'M', color: '#8e7cc3' },
   email: { label: 'E-mail', mark: '@', color: '#d0603f' },
+  // A conversation with Ara — a dashboard thread, listed among the chats
+  // (issue #505). Its row opens the thread's own page.
+  ara: { label: 'Ara', mark: 'A', color: '#6ea8fe' },
 };
+
+// Whether a row is a conversation with Ara rather than a messenger chat.
+export function isAra(chat) {
+  return !!chat && chat.channel === 'ara';
+}
 
 // Whether a chat is a mail thread: its name is a subject, its peer a person
 // who is not the chat, and an outbound message "from the device" was sent
@@ -2437,7 +2445,7 @@ class RetinueChats extends RetinueCard {
       `<a class="row${unread ? ' has-unread' : ''}${people ? ' has-people' : ''}"` +
       (this._full ? ' draggable="false" ' : ' ') +
       (this._selecting ? `aria-pressed="${picked}" ` : '') +
-      `href="${opts.href || `/chat.html?id=${encodeURIComponent(c.id)}`}">` +
+      `href="${opts.href || (isAra(c) && c.href) || `/chat.html?id=${encodeURIComponent(c.id)}`}">` +
       (this._selecting
         ? `<span class="sel-mark${picked ? ' on' : ''}" aria-hidden="true">${picked ? '&#10003;' : ''}</span>`
         : `${avatarHtml(c)}`) +

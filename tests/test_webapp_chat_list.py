@@ -505,6 +505,19 @@ await ok('whose turn (issue #505): a read chat waiting on the other side is on t
   assert.ok(/class="turn waiting">Waiting since [^<]+ · answer expected by /.test(liOf(html(el), 'w1')), liOf(html(el), 'w1'));
 });
 
+
+await ok('a conversation with Ara is a chat row (issue #505): its mark, its link to the thread, no Spam', async () => {
+  const T = 'c'.repeat(32);
+  const el = await mount(payload([
+    chat('ara:' + T, { channel: 'ara', name: 'Cancel the gym', unread: 1, list_group: 'unread', href: `/conversations.html#conversation-${T}`,
+      last: { ts: '2026-11-22T09:00:00Z', direction: 'in', text: 'Shall I cancel it?' } }),
+  ]));
+  const li = liOf(html(el), 'ara:' + T);
+  assert.ok(li.includes(`href="/conversations.html#conversation-${T}"`), li);
+  assert.ok(li.includes('title="Ara"'), 'the Ara mark');
+  assert.deepEqual(trayOf(html(el), 'ara:' + T), ['star', 'read', 'archive', 'mute', 'bin']);
+});
+
 // ── Every action on every tab; Delete in two taps; Spam for mail ─────────────
 const mailChat = (id, extra = {}) => chat(id, {
   channel: 'email', account: 'me@example.org', name: 'M' + id, participants: [], ...extra });

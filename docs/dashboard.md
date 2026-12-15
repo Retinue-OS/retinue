@@ -1291,7 +1291,21 @@ clears the date, and so does a new message of the user's; a date that passes
 with no answer brings the chat back to the Desk, the row saying none came
 (`no_answer`). `waiting` is a word beside `list_group`, which stays `read`;
 the payload's `waiting` counts them. Not yet: such chats on the home list's
-*Waiting on others*. Underneath, every chat is in one of four groups,
+*Waiting on others*.
+
+**Conversations with Ara are chats** (issue #505, step 4b, first part).
+`GET /chats` lists every dashboard thread of kind `chat` beside the
+messengers' chats: channel `ara` (the mark *A*), id `ara:<thread id>`, its
+title as the name, `href` to its page, and the same places — Desk (unread,
+then read), Shelf (archived; and waiting while Ara's turn runs), Bin — with
+the same swipes and tray. Nothing moves: the thread stays a thread, and
+`POST /chats/ara:<id>/flags|read|delete` is the thread's own flags, read and
+delete. Edit, cowork and companion threads are hidden, as they are from the
+Threads page. They are added in the GET handler only
+(`_chats_page_payload`): triage and the attention list, which has threads as
+items of its own, read the messengers' chats alone. `ARA_CHATS_IN_LIST=0`
+leaves them out. Still to come: the thread page as a chat page with the same
+companion panel, and the Threads page folded into the Chats page. Underneath, every chat is in one of four groups,
 **Unread · Read · Archived · Bin**, and the gateway says which: every chat in
 `GET /chats` carries `list_group`, `unread` and `inbound_seq` (the count of
 arrivals the summary includes), and the payload `counts` — chats per group,
