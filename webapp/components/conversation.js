@@ -53,6 +53,10 @@
 //   shelf-leave       leaving this thread while Ara's turn is running puts it
 //                     on the shelf by itself (thread keys only — a chat page
 //                     does that for its own chat).
+//   about             a button in the bar that asks the host (event
+//                     `retinue-about`) to show or hide a side panel of
+//                     conversations about this one (issue #505);
+//                     `about-open` marks it pressed while that shows.
 //   minimize          a minimize button in the bar: the thread goes on the
 //                     shelf where it is, and the host gets `retinue-back`.
 //   continuous        open in continuous conversation (components/continuous.js):
@@ -1908,6 +1912,17 @@ class RetinueConversation extends HTMLElement {
         `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" ` +
         `stroke-linecap="round" aria-hidden="true"><path d="M6 17h12"/></svg></button>`
       : '';
+    // The host's side panel of conversations about this one (attribute
+    // `about`, issue #505): the button asks the host (`retinue-about`) to
+    // show or hide it; `about-open` says it is showing.
+    const aboutBtn = this.hasAttribute('about')
+      ? `<button class="iconbtn${this.hasAttribute('about-open') ? ' on' : ''}" data-about ` +
+        `aria-pressed="${this.hasAttribute('about-open')}" ` +
+        `title="Ask Ara about this conversation, beside it" aria-label="About this conversation">` +
+        `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" ` +
+        `stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h11v8H8l-4 3z"/>` +
+        `<path d="M15 9h5v8l-3-2h-6v-2"/></svg></button>`
+      : '';
     // Archive and Minimize act on the thread as a whole, so they are kept
     // apart from its settings: on a phone they stay on the title row, where
     // they cannot be pushed off the edge by a long model name (see the CSS).
@@ -1915,7 +1930,7 @@ class RetinueConversation extends HTMLElement {
     // meet them right after the title they belong to.
     return `<div class="thread-bar">${back}` +
       `${starBtn}<span class="bar-title" data-title>${esc(t.title || 'Conversation')}</span>` +
-      `<span class="bar-thread" role="group" aria-label="Conversation">${archiveBtn}${minBtn}</span>` +
+      `<span class="bar-thread" role="group" aria-label="Conversation">${archiveBtn}${aboutBtn}${minBtn}</span>` +
       `<span class="bar-actions" role="group" aria-label="Conversation settings">` +
       `<span data-picker>${this._modelPickerHtml()}</span>` +
       `${attentionBtn}${this._contBtnHtml()}${autoBtn}</span></div>`;
@@ -3795,6 +3810,16 @@ class RetinueConversation extends HTMLElement {
     if (arch) arch.addEventListener('click', () => this._archive(true));
     const unarch = root.querySelector('[data-unarchive]');
     if (unarch) unarch.addEventListener('click', () => this._archive(false));
+    const about = root.querySelector('[data-about]');
+    if (about) {
+      about.addEventListener('click', () => {
+        const open = !this.hasAttribute('about-open');
+        this.toggleAttribute('about-open', open);
+        about.classList.toggle('on', open);
+        about.setAttribute('aria-pressed', String(open));
+        this._emit('retinue-about', { id: this._id, open });
+      });
+    }
     const min = root.querySelector('[data-minimize]');
     if (min) min.addEventListener('click', () => this._minimize());
     // Copy buttons, chips and speak buttons: delegated on the thread container,

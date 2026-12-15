@@ -1304,8 +1304,24 @@ delete. Edit, cowork and companion threads are hidden, as they are from the
 Threads page. They are added in the GET handler only
 (`_chats_page_payload`): triage and the attention list, which has threads as
 items of its own, read the messengers' chats alone. `ARA_CHATS_IN_LIST=0`
-leaves them out. Still to come: the thread page as a chat page with the same
-companion panel, and the Threads page folded into the Chats page. Underneath, every chat is in one of four groups,
+leaves them out.
+
+**Conversations about a conversation** (step 4b, second part). A thread has
+companions too, as a chat has: side conversations with Ara about it — "why
+did you propose that?", "why did that take so long?". On the Threads page
+the thread bar's **About this** button shows or hides them beside the thread
+(a second column on a wide screen, the lower part of the page on a phone;
+remembered on the device). The panel is `<retinue-companions>`
+(`components/companions.js`) and works like the chat page's: one open
+conversation, the cross that closes it to its summary line, the list above.
+The thread holds them as a chat's state does (`companion`,
+`companions_closed`); a companion names its thread as `parent`, and its
+turns carry a note with that thread's newest messages and where its turns
+are logged. `GET /conversations/<id>/companion` reads the panel, `POST`
+mints the open one, `…/close` and `…/open {id}` work it (the user's act,
+same origin). One level only; deleting the thread, by hand or by the
+Shredder, deletes them. The Threads page itself stays for now, beside the
+Ara rows on the Chats page. Underneath, every chat is in one of four groups,
 **Unread · Read · Archived · Bin**, and the gateway says which: every chat in
 `GET /chats` carries `list_group`, `unread` and `inbound_seq` (the count of
 arrivals the summary includes), and the payload `counts` — chats per group,

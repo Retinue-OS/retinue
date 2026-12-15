@@ -73,7 +73,8 @@ globalThis.history = {
   back() { location.hash = ''; fire('popstate'); },
 };
 globalThis.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
-globalThis.localStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+const _ls = new Map();
+globalThis.localStorage = { getItem: (k) => (_ls.has(k) ? _ls.get(k) : null), setItem: (k, v) => _ls.set(k, String(v)), removeItem: (k) => _ls.delete(k) };
 Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'node', mediaDevices: null }, configurable: true });
 globalThis.CustomEvent = class { constructor(t, i = {}) { this.type = t; this.detail = i.detail; this.bubbles = !!i.bubbles; } };
 
@@ -362,6 +363,26 @@ await ok('the Bin (issue #505): Restore and Shred there only; no Bin for a compa
   assert.ok(!acts(rowOf(B)).includes('bin'), 'a companion goes with its chat');
   assert.deepEqual(acts(rowOf(C)), ['star', 'restore', 'mute', 'bin'], 'the Shelf offers the Bin');
   card.disconnectedCallback();
+});
+
+
+await ok('the full page\'s thread carries "About this"; the panel shows beside it, remembered on the device', async () => {
+  const card = await mount({ full: true });
+  card._active = A;
+  localStorage.removeItem && localStorage.removeItem('retinue.threads.about');
+  let html = card._threadView();
+  assert.ok(/<retinue-conversation conversation-id="a+" [^>]*\babout\b/.test(html), html);
+  assert.ok(!html.includes('<retinue-companions'), 'hidden until asked for');
+  localStorage.setItem('retinue.threads.about', '1');
+  html = card._threadView();
+  assert.ok(html.includes(`<retinue-companions class="about-panel" parent="${A}">`), html);
+  assert.ok(/\babout-open\b/.test(html) && html.includes('thread-wrap with-about'));
+  localStorage.setItem('retinue.threads.about', '0');
+  const card2 = await mount({ full: false });
+  card2._active = A;
+  assert.ok(!/\babout\b/.test(card2._threadView().replace('thread-wrap', '')), 'the dashboard card offers none');
+  card.disconnectedCallback();
+  card2.disconnectedCallback();
 });
 
 console.log(`${passed} checks passed`);

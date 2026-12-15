@@ -77,6 +77,7 @@ import { shelf } from './shelf-store.js';
 import { SwipeRows, SWIPE_CSS, STAR_MARK, offerUndo, starButtonHtml } from './swipe-rows.js';
 import { modeEntries, pickWakeThread, setContinuous } from './continuous.js';
 import { claimShellEvents, inShell } from './shell.js';
+import './companions.js';
 
 const LIST_URL = '/conversations';
 // Views are addressable by location hash, so opening a thread or the composer
@@ -186,6 +187,7 @@ class RetinueConversations extends HTMLElement {
     if (!this._listening) {
       this._listening = true;
       this.addEventListener('retinue-back', () => this._openList());
+      this.addEventListener('retinue-about', (e) => this._setAboutOpen(!!(e.detail && e.detail.open)));
       this.addEventListener('retinue-created', (e) => this._onCreated(e.detail || {}));
       this.addEventListener('retinue-archived', (e) => this._onArchived(e.detail || {}));
       this.addEventListener('retinue-sent', () => this._changed());
@@ -267,7 +269,7 @@ class RetinueConversations extends HTMLElement {
   // otherwise the conversation opens in the mode and waits for a tap.
   _wake(mic) {
     const id = pickWakeThread(modeEntries(), Date.now());
-    const open = this.shadowRoot && this.shadowRoot.querySelector('retinue-conversation');
+    const open = this.shadowRoot && this.shadowRoot.querySelector('.content > retinue-conversation, .thread-wrap > retinue-conversation');
     if (id) {
       setContinuous(id, true);
       if (this._active === id && open) { if (mic) open.listen(); else open.render(); return; }
@@ -807,8 +809,35 @@ class RetinueConversations extends HTMLElement {
       ? (this._listenNextMic ? ' continuous listen' : ' continuous') : '';
     this._listenNext = null;
     this._listenNextMic = false;
-    return `<retinue-conversation conversation-id="${esc(this._active)}" shelf shelf-leave minimize${listen}>` +
-      `</retinue-conversation>`;
+    // On the full page, conversations about this one can sit beside it
+    // (issue #505): the bar's "About this" shows or hides that panel, which
+    // stays shown, per device, until hidden again.
+    const about = this._full ? ` about${this._aboutOpen() ? ' about-open' : ''}` : '';
+    const panel = this._full && this._aboutOpen()
+      ? `<retinue-companions class="about-panel" parent="${esc(this._active)}"></retinue-companions>` : '';
+    return `<div class="thread-wrap${panel ? ' with-about' : ''}">` +
+      `<retinue-conversation conversation-id="${esc(this._active)}" shelf shelf-leave minimize${about}${listen}>` +
+      `</retinue-conversation>${panel}</div>`;
+  }
+
+  _aboutOpen() {
+    try { return localStorage.getItem('retinue.threads.about') === '1'; } catch (_e) { return false; }
+  }
+
+  _setAboutOpen(open) {
+    try { localStorage.setItem('retinue.threads.about', open ? '1' : '0'); } catch (_e) { /* private mode */ }
+    const wrap = this.shadowRoot && this.shadowRoot.querySelector('.thread-wrap');
+    if (!wrap) return;
+    const have = wrap.querySelector('retinue-companions');
+    if (open && !have) {
+      const el = document.createElement('retinue-companions');
+      el.className = 'about-panel';
+      el.setAttribute('parent', this._active);
+      wrap.appendChild(el);
+    } else if (!open && have) {
+      have.remove();
+    }
+    wrap.classList.toggle('with-about', open);
   }
 
   // The new-thread composer: the same element with no thread yet. Coming from
@@ -989,6 +1018,18 @@ const CSS = `
   .content { flex: 1; min-height: 0; display: flex; flex-direction: column; }
   /* The open conversation fills the card; it lays itself out inside. */
   retinue-conversation { flex: 1; min-height: 0; }
+  /* The open thread, and beside it the conversations about it (issue #505):
+     a second column on a wide screen; on a phone the panel takes the lower
+     part of the page under the thread. */
+  .thread-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; }
+  .thread-wrap > retinue-conversation { flex: 1 1 auto; min-height: 0; }
+  .about-panel { flex: 0 0 45%; min-height: 0; border-top: 1px solid var(--line, rgba(231, 235, 242, .08));
+                 padding-top: 8px; }
+  @media (min-width: 900px) {
+    .thread-wrap.with-about { flex-direction: row; }
+    .about-panel { flex: 0 0 clamp(300px, 32vw, 440px); border-top: 0; padding-top: 0;
+                   border-left: 1px solid var(--line, rgba(231, 235, 242, .08)); padding-left: 10px; }
+  }
 
   /* ── List view ─────────────────────────────────────────────────────────── */
   /* On phones the PAGE is the scroller (see styles.css), so .tabs must NOT be

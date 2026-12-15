@@ -431,6 +431,10 @@ Messenger chats (the deterministic chat mirror; see scripts/chat_state.py):
                                          only reconciled (nothing read; the
                                          draft cleared only where it still
                                          holds that press's words).
+  GET  /conversations/<id>/companion  -> a thread's side panel (issue #505):
+                                         {companion, companions_closed}.
+  POST /conversations/<id>/companion  -> mint its open companion {id}; with
+                                         /close or /open {id}: as on a chat.
   POST /chats/<id>/expect             -> body {days: 1..365 | null}: expect an
                                          answer to the user's own last message
                                          within that many days (issue #505);
@@ -1785,6 +1789,9 @@ _CONV_ARCHIVE_RE = re.compile(r"^/conversations/([0-9a-f]{32})/archive/?$")
 _CONV_UNARCHIVE_RE = re.compile(r"^/conversations/([0-9a-f]{32})/unarchive/?$")
 _CONV_FLAGS_RE = re.compile(r"^/conversations/([0-9a-f]{32})/flags/?$")
 _CONV_DELETE_RE = re.compile(r"^/conversations/([0-9a-f]{32})/delete/?$")
+# A conversation's companions (issue #505): GET the panel, POST to mint the
+# open one, …/close and …/open {id} as on a chat.
+_CONV_COMPANION_RE = re.compile(r"^/conversations/([0-9a-f]{32})/companion(?:/(close|open))?/?$")
 _CONV_MODEL_RE = re.compile(r"^/conversations/([0-9a-f]{32})/model/?$")
 _CONV_PERMISSION_RE = re.compile(r"^/conversations/([0-9a-f]{32})/permission/?$")
 _CONV_SHELL_OUTCOME_RE = re.compile(
@@ -3919,6 +3926,7 @@ def _new_conv(initiator: str, owner: str, title: str | None,
               agent: str | None = None,
               context: str | None = None,
               chat: str | None = None,
+              parent: str | None = None,
               via_edge: bool = False,
               shell_health_sync_id: str | None = None) -> dict:
     now = datetime.now(timezone.utc).isoformat()
@@ -3967,6 +3975,9 @@ def _new_conv(initiator: str, owner: str, title: str | None,
             conv["project_title"] = project_title
     if chat:
         conv["chat"] = chat
+    if parent:
+        # A conversation's companion (issue #505): the thread it is about.
+        conv["parent"] = parent
     # Persist a validated model choice on the thread; None (the default) is left
     # unset so existing threads keep behaving exactly as before.
     valid_model = _valid_model_id(model)
@@ -5139,6 +5150,110 @@ def _conv_has_exchange(conv: dict | None) -> bool:
     return any(m.get("role") in ("user", "assistant") for m in msgs) or len(msgs) > 1
 
 
+# A conversation with Ara has companions too (issue #505, step 4b): the place
+# for a meta question about it — "why did you propose that?", "why did that
+# take so long?" — beside it rather than in it. The thread holds them as a
+# chat's state does (`companion`, `companions_closed`); a companion names its
+# thread as `parent`.
+THREAD_COMPANION_TAIL = int(os.environ.get("THREAD_COMPANION_TAIL", "30"))
+THREAD_COMPANION_BYTES = int(os.environ.get("THREAD_COMPANION_BYTES", "24000"))
+
+
+def _conv_parent_note(conv: dict) -> str:
+    """Context for a thread's companion: the conversation it is about, its
+    newest messages with their times, and where its turns' traces are —
+    what a question about how it went needs and the transcript of the
+    companion itself does not carry."""
+    pid = str(conv.get("parent") or "")
+    parent = _load_conv(pid) if _CONV_ID_RE.fullmatch(pid) else None
+    if parent is None:
+        return ("\n\n[Context: this is a side conversation about another "
+                "conversation with the user, which is gone.]\n\n" + COMPANION_SUMMARY_NOTE)
+    messages = parent.get("messages") or []
+    shown = messages[-THREAD_COMPANION_TAIL:]
+    lines = []
+    for m in shown:
+        text = " ".join(str(m.get("text") or "").split())
+        lines.append(f"  {m.get('ts') or ''} {_CONV_ROLE_LABEL.get(m.get('role'), m.get('role'))}: {text}")
+    block = "\n".join(lines)
+    raw = block.encode("utf-8")
+    if len(raw) > THREAD_COMPANION_BYTES:
+        block = "[…older part cut]\n" + raw[-THREAD_COMPANION_BYTES:].decode("utf-8", "ignore")
+    head = (f"This is a side conversation with the user about another conversation "
+            f"of yours with them, \"{_prompt_escape(parent.get('title') or '', quote=False)}\" "
+            f"(thread {pid}). The user asks here about that conversation itself — why "
+            "you proposed something, why something took as long as it did, what you "
+            "did — so answer about it, honestly, from the record. Its "
+            f"{len(shown)} most recent messages, oldest first, with their times"
+            + (" (a cap: older ones exist)" if len(messages) > len(shown) else "") + ":")
+    where = ("Its turns are logged under "
+             f"{CONVERSATION_DIR}/ (the conversation log, by thread id {pid}); "
+             "the memory store and the life store hold what was filed or decided. "
+             "Do not continue that conversation's task here unless the user asks: "
+             "a change to it belongs in that thread.")
+    return ("\n\n[Context: " + head + "\n<thread_messages>\n" + block +
+            "\n</thread_messages>\n\n" + where + "\n\n" + COMPANION_SUMMARY_NOTE + "]")
+
+
+def _delete_thread_with_companions(cid: str, conv: dict) -> None:
+    """The user's delete of a thread (tombstoned, 410 for good), and of the
+    companions about it, which go with it."""
+    _delete_conversation(cid, by_user=True)
+    for comp in [conv.get("companion"), *(conv.get("companions_closed") or [])]:
+        if comp and _CONV_ID_RE.fullmatch(str(comp)):
+            _delete_conversation(str(comp))
+
+
+def _thread_companion(pid: str) -> tuple[str, bool]:
+    """The open companion of thread ``pid``, created on first ask:
+    ``(id, created)``. Raises LookupError for a thread that is not there or
+    is itself a companion (one level only)."""
+    with _companion_lock:
+        with _conversations_lock:
+            parent = _load_conv(pid)
+        if parent is None or (parent.get("kind") or "chat") == "companion":
+            raise LookupError("no such conversation")
+        existing = parent.get("companion")
+        if existing and _load_conv(str(existing)) is not None:
+            return str(existing), False
+        title = parent.get("title") or "conversation"
+        conv = _new_conv("user", DEFAULT_SESSION_KEY, f"About: {title}", "agent",
+                         "Ask me here about that conversation — why I proposed something, "
+                         "what took how long, what I did. It stays beside it.",
+                         kind="companion", parent=pid)
+        _conv_set_flags(pid, companion=conv["id"])
+        return conv["id"], True
+
+
+def _thread_companion_place(pid: str, target: str | None) -> tuple[int, dict]:
+    """The thread's side panel: close its open companion (``target`` None)
+    or open a closed one; the same rules as a chat's
+    (_handle_chat_companion_place)."""
+    with _companion_lock:
+        with _conversations_lock:
+            parent = _load_conv(pid)
+        if parent is None:
+            return 404, {"error": "no such conversation"}
+        closed = list(parent.get("companions_closed") or [])
+        if target is not None:
+            if target not in closed:
+                return 409, {"error": "not a closed companion of this conversation"}
+            if _load_conv(target) is None:
+                _conv_set_flags(pid, companions_closed=[c for c in closed if c != target])
+                return 409, {"error": "that conversation is gone"}
+        was = parent.get("companion")
+        was_conv = _load_conv(str(was)) if was else None
+        keep = _conv_has_exchange(was_conv)
+        closed = [c for c in closed if c not in (target, was)]
+        if was and was != target and keep:
+            closed.insert(0, was)
+        doc = _conv_set_flags(pid, companion=target or None, companions_closed=closed) or {}
+        if was_conv is not None and not keep:
+            _delete_conversation(str(was))
+    return 200, {"companion": doc.get("companion"),
+                 "companions_closed": _chat_companions_closed(doc)}
+
+
 def _chat_companions_closed(doc: dict) -> list[dict]:
     """The chat's closed companions, most recently closed first, as the side
     panel lists them: ``[{id, summary, updated, unread}]``; threads that are
@@ -5184,7 +5299,7 @@ def _conv_chat_note(conv: dict) -> str:
     and by nothing else."""
     chat_id = conv.get("chat")
     if not chat_id:
-        return ""
+        return _conv_parent_note(conv) if conv.get("parent") else ""
     parts = chat_state_mod.split_chat_id(chat_id)
     channel, key = parts if parts else ("", chat_id)
     doc = _CHAT_STATE.get(chat_id)
@@ -14004,7 +14119,7 @@ def _bin_shred_due(now: datetime | None = None) -> list[str]:
         if due is None or due > now:
             continue
         _conv_live_clear(cid)
-        _delete_conversation(cid, by_user=True)
+        _delete_thread_with_companions(cid, conv)
         erased.append(cid)
     try:
         binned = _binned_projects()
@@ -20863,6 +20978,10 @@ class Handler(BaseHTTPRequestHandler):
         if unarchive_match:
             self._handle_conversation_archive(unarchive_match.group(1), False)
             return
+        conv_comp = _CONV_COMPANION_RE.match(self.path)
+        if conv_comp:
+            self._handle_conversation_companion(conv_comp.group(1), conv_comp.group(2))
+            return
         conv_flags_match = _CONV_FLAGS_RE.match(self.path)
         if conv_flags_match:
             self._handle_conversation_flags(conv_flags_match.group(1))
@@ -25003,6 +25122,30 @@ class Handler(BaseHTTPRequestHandler):
         _conv_archive_attention(cid, conv, archived)
         self._send_json(200, _conv_summary(conv))
 
+    def _handle_conversation_companion(self, pid: str, action: str | None) -> None:
+        """A conversation's companions (issue #505): no action mints (or
+        returns) the open one — {id}, 201 when made; ``close`` and ``open``
+        {id} work the side panel as on a chat. The user's act, same origin."""
+        if not self._user_act_same_origin():
+            return
+        if action is None:
+            try:
+                cid, created = _thread_companion(pid)
+            except LookupError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            self._send_json(201 if created else 200, {"id": cid})
+            return
+        target = None
+        if action == "open":
+            payload = self._read_json_body()
+            target = str((payload or {}).get("id") or "")
+            if not _CONV_ID_RE.fullmatch(target):
+                self._send_json(400, {"error": "id (a closed companion of this conversation) is required"})
+                return
+        status, body = _thread_companion_place(pid, target)
+        self._send_json(status, body)
+
     def _handle_conversation_flags(self, cid: str) -> None:
         """The user sets a thread's `archived` / `muted` / `starred` flags —
         the Threads page's swipe and its tray (body {archived?, muted?,
@@ -25093,7 +25236,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(409, {"error": "a chat's companion thread is deleted with its chat"})
             return
         _conv_live_clear(cid)   # a question its running turn asked dies with it
-        _delete_conversation(cid, by_user=True)
+        _delete_thread_with_companions(cid, conv)
         print(f"[web-gateway] deleted thread {cid} at the user's request", flush=True)
         self._send_json(200, {"deleted": True, "id": cid})
 
@@ -25690,6 +25833,15 @@ class Handler(BaseHTTPRequestHandler):
             inline = "inline" in urllib.parse.parse_qs(conv_query)
             self._serve_conversation_attachment(att_match.group(1), att_match.group(2),
                                                 inline=inline)
+            return
+        comp_get = _CONV_COMPANION_RE.match(conv_path)
+        if comp_get and comp_get.group(2) is None:
+            parent = _load_conv(comp_get.group(1))
+            if parent is None:
+                self._send_conv_missing(comp_get.group(1))
+            else:
+                self._send_json(200, {"companion": parent.get("companion"),
+                                      "companions_closed": _chat_companions_closed(parent)})
             return
         conv_match = _CONV_GET_RE.match(conv_path)
         if conv_match:

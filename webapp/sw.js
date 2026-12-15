@@ -54,6 +54,7 @@ const SHELL_ASSETS = [
   '/components/dictate-field.js',
   '/components/conversation.js',
   '/components/conversations.js',
+  '/components/companions.js',
   '/components/projects.js',
   '/components/project-page.js',
   '/components/chats.js',

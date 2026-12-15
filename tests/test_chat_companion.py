@@ -445,6 +445,51 @@ def test_summary_is_taken_off_the_reply(wg):
     print("PASS test_summary_is_taken_off_the_reply")
 
 
+class _ConvPlace(_Place):
+    pass
+
+
+def test_thread_companions(wg):
+    """Issue #505, step 4b: a conversation with Ara has companions of its own
+    — side conversations about it. Minted on the first question, closed and
+    opened like a chat's; their note shows the thread they are about; a
+    deleted thread takes them with it; one level only."""
+    parent = wg._new_conv("user", "web", "Gym cancellation", "user", "Cancel my gym membership.")
+    wg._conv_add_message(parent["id"], "assistant", "Done — I sent the cancellation mail.")
+    pid = parent["id"]
+    cid, created = wg._thread_companion(pid)
+    assert created and wg._load_conv(cid)["parent"] == pid and wg._load_conv(cid)["kind"] == "companion"
+    assert wg._thread_companion(pid) == (cid, False)
+    note = wg._conv_chat_note(wg._load_conv(cid))
+    assert "Gym cancellation" in note and "Done — I sent the cancellation mail." in note, note
+    assert "[[summary:" in note and pid in note
+    try:
+        wg._thread_companion(cid)
+        raise AssertionError("a companion of a companion")
+    except LookupError:
+        pass
+
+    wg._conv_add_message(cid, "user", "Why did that take two hours?")
+    status, body = wg._thread_companion_place(pid, None)
+    assert status == 200 and body["companion"] is None, body
+    assert [c["id"] for c in body["companions_closed"]] == [cid]
+    assert body["companions_closed"][0]["summary"] == "Why did that take two hours?"
+    second, _ = wg._thread_companion(pid)
+    status, body = wg._thread_companion_place(pid, cid)
+    assert body["companion"] == cid and body["companions_closed"] == [], "the empty one goes"
+    assert wg._load_conv(second) is None
+    status, _ = wg._thread_companion_place(pid, "f" * 32)
+    assert status == 409
+
+    h = _Place(wg, {})
+    wg.Handler._handle_conversation_companion(h, pid, None)
+    assert h.sent == (200, {"id": cid}), h.sent
+
+    wg._delete_thread_with_companions(pid, wg._load_conv(pid))
+    assert wg._load_conv(pid) is None and wg._load_conv(cid) is None, "they go with it"
+    print("PASS test_thread_companions")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         wg = _load_gateway(Path(tmp))
@@ -462,6 +507,7 @@ def main():
         test_companion_activity_orders_the_list(wg)
         test_side_panel_close_and_open(wg)
         test_summary_is_taken_off_the_reply(wg)
+        test_thread_companions(wg)
     print("all companion-thread tests passed")
 
 
