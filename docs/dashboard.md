@@ -2557,13 +2557,21 @@ chats' words:
   a starred thread nor a chat's companion (409: it goes with its chat).
   Binning archives and unstars and stamps `binned_at`; the thread is kept
   whole under the **Bin** tab (`GET /conversations?bin=1`, each with its
-  `shred_at`), and off the Archived one. An agent filing into it leaves it
-  there; the user writing in it takes it out, onto the Shelf. **Restore**
+  `shred_at`), and off the Archived one. For `THREAD_BIN_OPEN_HOURS`
+  (default 6) an agent may still write into it — the reply to what the user
+  asked just before binning it ("cancel the subscription" — "done, mail
+  sent") — and the thread stays in the Bin. After that the thread is closed
+  to agents: an append, a flag change or a keyed open answers **409**
+  `{closed: true}` and writes nothing (`conversation-push.py` exits 4, the
+  monitors' notifier treats it as deleted), so news on the subject — the
+  mail saying the cancellation did not go through — arrives in a new thread
+  rather than unseen in the Bin. The user writing in it takes it out, onto
+  the Shelf. **Restore**
   (`{binned: false, archived: false}`, the swipe right there) takes it back.
   After `CHAT_BIN_DAYS` (default 30; `0` keeps it for good) the Shredder
   (`_bin_shred_due`, on the attention tick) erases it as **Delete** does.
   There is no agent path: the agent flags endpoint takes no `binned`, and
-  its un-archive takes a thread out of the Bin whole.
+  refuses to un-archive a binned thread (409 `closed`).
 - **Delete** — the Bin's **Shred**, two taps, no Undo
   (`POST /conversations/<id>/delete`): the thread's messages, attachments,
   attention state and every Claude session it used are erased; a turn still

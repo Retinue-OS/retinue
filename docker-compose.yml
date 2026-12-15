@@ -289,6 +289,10 @@ services:
       # by the Shredder this long after it was binned; 0 keeps binned chats
       # for good (docs/chat-triage.md, "The Bin").
       - CHAT_BIN_DAYS
+      # How long (hours, default 6) an agent may still write into a dashboard
+      # thread the user binned — the reply to what they asked just before;
+      # after that, news is a new thread (docs/dashboard.md, "Bin").
+      - THREAD_BIN_OPEN_HOURS
       # The chat surface's ownership of inbound messages: "1" (the default)
       # has the chat take every arrival — the user sees it there, pushed, for
       # no model turn, and the gateway marks it delivered — and run a companion

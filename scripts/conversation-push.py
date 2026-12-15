@@ -46,7 +46,10 @@ only on the user's word. There is no way to delete a thread from here: that is
 the user's act, on the dashboard. A thread the user deleted answers 410 to
 every append, flag change or keyed open — reported below, exit status 0,
 nothing written. It is their answer on the subject: do not reopen it in a new
-thread on your own.
+thread on your own. A thread the user put in the Bin takes your messages for
+six hours (THREAD_BIN_OPEN_HOURS) — the reply to what they asked before
+binning it; after that every append, flag change or keyed open answers 409
+`closed`, exit status 4, nothing written: news on its subject is a new thread.
 
 Redact one of the user's own messages — on their request, typically the one in
 which they dictated a password you then typed (shell-type.py --sensitive). The
@@ -502,6 +505,15 @@ def main() -> int:
                       "written. That is their answer on the subject: do not reopen "
                       "it in a new thread.", file=sys.stderr)
                 return 0
+            if exc.code == 409 and '"closed": true' in detail:
+                # The user binned the thread a while ago (issue #505): nothing
+                # was written. Not their answer on the subject, as a delete
+                # is — but anything new is a thread of its own.
+                print(detail)
+                print("conversation-push: the user binned this thread — nothing was "
+                      "written. Open a new thread (without --thread) if this is news "
+                      "they should see.", file=sys.stderr)
+                return 4
             print(f"conversation-push: HTTP {exc.code}: {detail}", file=sys.stderr)
             return 1
         except (urllib.error.URLError, OSError) as exc:

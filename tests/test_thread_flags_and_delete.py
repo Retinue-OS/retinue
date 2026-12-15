@@ -153,14 +153,39 @@ def test_bin(gw: Gateway):
     check("…and not on the Shelf", gw.summary(cid, "archived=1") is None)
     check("…nor in the active list", gw.summary(cid, "") is None)
 
-    gw.call("POST", f"/internal/conversations/{cid}/messages", {"message": "Still on offer"}, agent=True)
+    status, _ = gw.call("POST", f"/internal/conversations/{cid}/messages", {"message": "Cancelled, mail sent"}, agent=True)
     conv = gw.wg._load_conv(cid)
-    check("an agent's news leaves it in the Bin", conv["archived"] is True and bool(conv.get("binned_at")))
+    check("right after binning, an agent's reply still lands", status == 201, str(status))
+    check("…and leaves it in the Bin", conv["archived"] is True and bool(conv.get("binned_at")))
     status, _ = gw.call("POST", f"/internal/conversations/{cid}/flags", {"binned": False}, agent=True)
     check("the agent endpoint cannot unbin", status == 400, str(status))
+    status, body = gw.call("POST", f"/internal/conversations/{cid}/flags", {"archived": False}, agent=True)
+    check("…nor un-archive a binned thread", status == 409 and body.get("closed") is True, f"{status} {body}")
+
+    from datetime import timedelta as _td
+    long_ago = (datetime.now(timezone.utc) - _td(hours=gw.wg.THREAD_BIN_OPEN_HOURS, minutes=1)).isoformat()
+    gw.wg._conv_set_flags(cid, binned_at=long_ago)
+    before = len((gw.wg._load_conv(cid) or {}).get("messages") or [])
+    status, body = gw.call("POST", f"/internal/conversations/{cid}/messages",
+                           {"message": "The cancellation was refused"}, agent=True)
+    check(f"after {gw.wg.THREAD_BIN_OPEN_HOURS:g} h an agent's message is refused",
+          status == 409 and body.get("closed") is True, f"{status} {body}")
+    check("…and nothing was written", len(gw.wg._load_conv(cid)["messages"]) == before)
+    key = "test:closed-bin-key"
+    kid = gw.open_thread("Keyed and binned", key=key)
+    gw.call("POST", f"/conversations/{kid}/flags", {"binned": True})
+    gw.wg._conv_set_flags(kid, binned_at=long_ago)
+    status, body = gw.call("POST", "/internal/conversations", {"message": "Something new", "key": key}, agent=True)
+    check("a keyed open folding into it is refused too", status == 409 and body.get("closed") is True, f"{status} {body}")
+    notify = _load("conversation_notify_bin_test", "conversation_notify.py")
+    notifier = notify.ConversationNotifier(base_url=gw.base + "/internal/conversations",
+                                           token=TOKEN, log_prefix="[test]")
+    check("the monitors' notifier hears a closed thread as gone", notifier.append(cid, "x") == notify.DELETED)
     gw.call("POST", f"/conversations/{cid}/messages", {"message": "Actually, tell me more"})
     conv = gw.wg._load_conv(cid)
     check("the user writing takes it out, onto the Shelf", conv["archived"] is True and not conv.get("binned_at"), str(conv))
+    status, _ = gw.call("POST", f"/internal/conversations/{cid}/messages", {"message": "Here is more"}, agent=True)
+    check("…and open to agents again", status == 201, str(status))
 
     gw.call("POST", f"/conversations/{cid}/flags", {"binned": True})
     status, body = gw.call("POST", f"/conversations/{cid}/flags", {"binned": False, "archived": False})
@@ -273,7 +298,7 @@ def test_delete_erases(gw: Gateway):
     check("…and a live one as delivered", notifier.append(live, "Still down.") is True)
 
 
-def _run_push(mod, argv, error=None, response=None):
+def _run_push(mod, argv, error=None, response=None, body=None):
     captured = {}
 
     def fake_urlopen(req, timeout=None):
@@ -281,7 +306,7 @@ def _run_push(mod, argv, error=None, response=None):
         captured["payload"] = json.loads(req.data.decode("utf-8"))
         if error is not None:
             raise urllib.error.HTTPError(req.full_url, error, "Gone", {},
-                                         BytesIO(b'{"error": "the user deleted this conversation"}'))
+                                         BytesIO(body or b'{"error": "the user deleted this conversation"}'))
 
         class R:
             def __enter__(self):
@@ -322,6 +347,10 @@ def test_conversation_push():
     code, _, err = _run_push(mod, ["--thread", thread, "News for you"], error=410)
     check("a deleted thread is not a failure", code == 0, str(code))
     check("…and says so", "deleted this thread" in err and "do not reopen" in err, err)
+    code, _, err = _run_push(mod, ["--thread", thread, "News"], error=409,
+                             body=b'{"error": "binned", "closed": true}')
+    check("a thread binned long ago: exit 4", code == 4, str(code))
+    check("…saying to open a new thread", "binned this thread" in err and "new thread" in err, err)
     code, _, err = _run_push(mod, ["--thread", thread, "News"], error=500)
     check("a real error still fails", code == 1, str(code))
 

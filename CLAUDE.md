@@ -369,6 +369,8 @@ license to skip the skill. Three standing rules:
   <id> --archive --mute` — what the list's own Mute does. `muted` is the only
   decidable signal of that intent. A thread the user **deleted** answers 410:
   their answer on the subject — never reopen it in a new thread on your own.
+  A thread the user **binned** takes your reply for six hours, then answers
+  409 `closed` (exit 4): anything new on its subject goes in a new thread.
   The star (`--star`) is theirs too: set or clear it only on their word, and
   never archive a starred thread on your own initiative.
   A **chat** (a messenger or mail thread) the user tells you to archive is

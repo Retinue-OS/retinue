@@ -37,6 +37,9 @@ Conversation tabs (dashboard chat threads, distinct from the per-day log):
                                          store cannot answer.
   GET  /conversations?bin=1          -> the threads in the Bin (issue #505),
                                          each with binned_at and shred_at.
+                                         THREAD_BIN_OPEN_HOURS (6) after
+                                         binning, an agent's message to one
+                                         answers 409 {closed: true}.
   GET  /conversations/<id>            -> full thread {id,title,messages,...}
   POST /conversations                 -> open a new thread (body {message};
                                          optional kind: "chat"|"edit", project:
@@ -1605,6 +1608,12 @@ CHAT_ERASE_TOKEN = os.environ.get("CHAT_ERASE_TOKEN", "").strip()
 # The Bin's grace period (issue #505): a chat binned this many days ago is
 # erased by the Shredder (_bin_shred_due). 0 keeps binned chats for good.
 CHAT_BIN_DAYS = max(0.0, float(os.environ.get("CHAT_BIN_DAYS", "30") or 0))
+# How long after binning a dashboard thread an agent may still write into it
+# (issue #505): long enough for the reply to what the user asked just before
+# binning it ("cancel the subscription" — "done, mail sent"); after that, news
+# on the subject is a new thread, never a message nobody will see in the Bin
+# (_conv_bin_closed). 0 closes a binned thread to agents at once.
+THREAD_BIN_OPEN_HOURS = max(0.0, float(os.environ.get("THREAD_BIN_OPEN_HOURS", "6") or 0))
 CHAT_DELETE_TOMBSTONE_SECONDS = float(
     os.environ.get("CHAT_DELETE_TOMBSTONE_SECONDS", str(CHAT_LIST_STALE_SECONDS + 300)))
 # The whole of one list rebuild — heads, records, unread counts, several
@@ -13701,6 +13710,17 @@ def _bin_parse(value) -> datetime | None:
     return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
 
 
+def _conv_bin_closed(conv: dict | None, now: datetime | None = None) -> bool:
+    """Whether a binned thread is closed to agents' messages: binned more
+    than THREAD_BIN_OPEN_HOURS ago. The user's own writing is never closed
+    (it takes the thread out of the Bin)."""
+    when = _bin_parse((conv or {}).get("binned_at"))
+    if when is None:
+        return False
+    now = now or datetime.now(timezone.utc)
+    return now - when >= timedelta(hours=THREAD_BIN_OPEN_HOURS)
+
+
 def _bin_shred_at(binned_at) -> str | None:
     """When the Shredder erases a chat binned at ``binned_at`` — None for a
     chat not in the Bin, or with CHAT_BIN_DAYS 0 (kept for good)."""
@@ -24760,10 +24780,13 @@ class Handler(BaseHTTPRequestHandler):
         # star is the user's word that they want it in view. Decided under
         # the conversations lock, so a star set at the same instant wins.
         unless_starred = payload.get("unless_starred") is True
-        # The Bin is the user's (issue #505): an agent cannot bin, and an
-        # un-archive that takes a binned thread out takes it out whole.
-        extra = {"binned_at": None} if flags.get("archived") is False else {}
-        conv = _conv_set_flags(cid, unless_starred=unless_starred, **dict(flags), **extra)
+        # The Bin is the user's (issue #505): an agent can neither bin a
+        # thread nor take one out — an un-archive of a binned thread is
+        # refused like a message to it after THREAD_BIN_OPEN_HOURS.
+        if flags.get("archived") is False and (_load_conv(cid) or {}).get("binned_at"):
+            self._send_conv_binned(cid)
+            return
+        conv = _conv_set_flags(cid, unless_starred=unless_starred, **dict(flags))
         if conv is None:
             self._send_conv_missing(cid)
             return
@@ -24824,6 +24847,15 @@ class Handler(BaseHTTPRequestHandler):
                                   "id": cid, "deleted": True, "deleted_at": deleted_at})
         else:
             self._send_json(404, {"error": "not found"})
+
+    def _send_conv_binned(self, cid: str) -> None:
+        """The answer to an agent writing into a thread the user binned more
+        than THREAD_BIN_OPEN_HOURS ago (issue #505): 409 ``closed``. Nothing
+        was written — a message there would never be seen; news on the
+        subject goes into a new thread."""
+        self._send_json(409, {"error": "the user binned this conversation; open a new thread "
+                                       "for anything new on its subject",
+                              "id": cid, "binned": True, "closed": True})
 
     def _agent_conversation_payload(self) -> dict | None:
         """Authorize an agent conversation call and return its JSON body.
@@ -24929,6 +24961,9 @@ class Handler(BaseHTTPRequestHandler):
                 # about is dismissed, and a repeat must not raise it again.
                 self._send_conv_missing(gone)
                 return
+            if existing is not None and _conv_bin_closed(_load_conv(existing)):
+                self._send_conv_binned(existing)
+                return
             if existing is not None:
                 # Word-for-word what the thread already holds: a redelivery,
                 # absorbed here without a model call. Anything else has to be
@@ -24944,6 +24979,9 @@ class Handler(BaseHTTPRequestHandler):
         if key:
             with _conv_keys_lock:
                 existing = _conv_for_key(key)
+                if existing is not None and _conv_bin_closed(_load_conv(existing)):
+                    self._send_conv_binned(existing)
+                    return
                 if existing is not None:
                     self._send_json(200, self._reuse_thread(
                         existing, key, message, payload, context, agent, quiet))
@@ -25054,6 +25092,9 @@ class Handler(BaseHTTPRequestHandler):
         target = _load_conv(cid)
         if target is None:
             self._send_conv_missing(cid)
+            return
+        if _conv_bin_closed(target):
+            self._send_conv_binned(cid)
             return
         if message:
             message = _lint_presentation(message,
