@@ -2800,10 +2800,15 @@ marks, so a new field cannot forget it.
 ### The dictation vocabulary
 
 The words an ASR model mangles are the proper nouns — people, practices,
-medications — and they are in the **life store** already, so that is where they
-are fetched from: one lean `VALUES`-bounded query for
-`vcard:Individual`/`schema:Person` names, then organisations, then drugs and
-therapies. Asking the store rather than one chamber's files is the point — a
+medications, the software and projects the user works on — and they are in the
+**life store** already, so that is where they are fetched from: one lean
+`VALUES`-bounded query for `vcard:Individual`/`schema:Person` names, then
+organisations, then drugs and therapies, then software
+(`schema:SoftwareApplication` and its web/mobile subclasses,
+`schema:SoftwareSourceCode`, `doap:Project`). A coined product name is the
+worst case for Whisper, which has never heard it; describing the product with
+one of these classes and a `schema:name` (or `doap:name`) in any chamber is
+all it takes to teach dictation the word. Asking the store rather than one chamber's files is the point — a
 doctor in a care-provider list or a drug in a medication plan is as visible as a
 contact entry. The result is cached for five minutes, capped at 200 names
 (`DICTATION_NAME_LIMIT`), and **fail-open**: an unreachable store costs the
