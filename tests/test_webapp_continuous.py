@@ -32,7 +32,7 @@ import {
   voiceTimeouts, setVoiceTimeouts, DEFAULT_SILENCE_MS, DEFAULT_NO_SPEECH_MS, DEFAULT_MAX_TAKE_MS,
   endedByAra, noteAraOff, ARA_OFF_SKEW_MS,
   takeCue, TAKE_CUES, TAKE_WARN_BEFORE_MS,
-  keepThrough, TAIL_KEEP_MS,
+  keepThrough, TAIL_KEEP_MS, SLICE_LAG_FACTOR,
 } from './continuous.mjs';
 
 // ── A scripted localStorage ──────────────────────────────────────────────────
@@ -86,6 +86,26 @@ ok('keepThrough drops the slices that hold only the closing pause', () => {
   // No slice that late yet: everything stays.
   assert.equal(keepThrough([250, 500, 750], 600), 3);
   assert.equal(keepThrough([], 600), 0);
+});
+
+ok('keepThrough cuts nothing when slices came late or coalesced', () => {
+  const opts = { sliceMs: 250, startedAt: 0 };
+  // Regular delivery: cut as usual.
+  const regular = [];
+  for (let t = 250; t <= 5500; t += 250) regular.push(t);
+  assert.equal(regular[keepThrough(regular, 2950, undefined, opts) - 1], 3750);
+  // A busy page: one slice a second late before the cut — whole take.
+  const late = regular.filter((t) => t !== 2500 && t !== 2750 && t !== 3000);
+  assert.equal(keepThrough(late, 2950, undefined, opts), late.length);
+  // A late first slice (the gap from the recorder's start counts too).
+  const slow = regular.slice(3);
+  assert.equal(keepThrough(slow, 2950, undefined, opts), slow.length);
+  // A gap only after the cut does not matter: nothing past it is kept anyway.
+  const after = regular.filter((t) => t !== 4500 && t !== 4750);
+  assert.equal(after[keepThrough(after, 2950, undefined, opts) - 1], 3750);
+  // Exactly SLICE_LAG_FACTOR timeslices apart still counts as regular.
+  const edge = [250, 250 + 250 * SLICE_LAG_FACTOR, 1000, 1250, 1500];
+  assert.equal(keepThrough(edge, 600, undefined, opts), 4);
 });
 
 ok('speech then a pause of silenceMs ends the take', () => {

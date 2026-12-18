@@ -1233,6 +1233,7 @@ class RetinueConversation extends HTMLElement {
     this._recState = 'idle'; // idle | acquiring | recording
     this._recChunks = [];
     this._recStamps = [];     // each slice's arrival time (Date.now), in order
+    this._recStartedAt = null; // when the recorder started (Date.now)
     this._recLastVoiceAt = null; // the detector's last voiced frame, on a pause end
     this._mediaRecorder = null;
     this._recStream = null;
@@ -2830,6 +2831,7 @@ class RetinueConversation extends HTMLElement {
       // In slices, so what has been said is already in hand should the page
       // be left before the recorder can flush (see _handOffRecording).
       mr.start(REC_SLICE_MS);
+      this._recStartedAt = Date.now();
       this._recState = 'recording';
       this._recKey = key;
       this._attachError = '';
@@ -2935,7 +2937,8 @@ class RetinueConversation extends HTMLElement {
     // (continuous.js, "Trailing silence"). The first slice stays whole — it
     // carries the container's header.
     const all = this._recChunks || [];
-    const keep = Math.max(1, keepThrough(this._recStamps || [], this._recLastVoiceAt));
+    const keep = Math.max(1, keepThrough(this._recStamps || [], this._recLastVoiceAt, undefined,
+      { sliceMs: REC_SLICE_MS, startedAt: this._recStartedAt }));
     const chunks = all.slice(0, keep);
     this._recChunks = [];
     this._recStamps = [];

@@ -2876,7 +2876,10 @@ that ends on a pause after speech is transcribed and sent, on the same path
 as ➤ — without that pause: the recorder's slices that arrived more than
 `TAIL_KEEP_MS` (600 ms) after the last voiced frame are left out of the upload
 (`keepThrough`), since trailing silence is where Whisper makes text up (a
-subtitle-style line, or an echo of the last words). Takes ended any other way
+subtitle-style line, or an echo of the last words). The cut is skipped (the take
+uploads whole) when the recorder delivered its slices irregularly — a gap
+over two timeslices before the cut — since a late slice holds older audio
+than its arrival time says, and cutting by it could clip the last word. Takes ended any other way
 upload whole; the loop waits for the answer, and repeats. Every other end goes to the
 draft for review, never out — and the two are told apart by ear: a soft
 low gong once a take's send went through (one whose send turns back, its
