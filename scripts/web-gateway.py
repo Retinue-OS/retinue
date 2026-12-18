@@ -1627,9 +1627,6 @@ CHAT_BIN_DAYS = max(0.0, float(os.environ.get("CHAT_BIN_DAYS", "30") or 0))
 # binning it ("cancel the subscription" — "done, mail sent"); after that, news
 # on the subject is a new thread, never a message nobody will see in the Bin
 # (_conv_bin_closed). 0 closes a binned thread to agents at once.
-# Dashboard threads as chats with Ara on the Chats page (issue #505, step 4b).
-ARA_CHATS_IN_LIST = (os.environ.get("ARA_CHATS_IN_LIST", "1").strip().lower()
-                     not in ("0", "false", "no", "off"))
 THREAD_BIN_OPEN_HOURS = max(0.0, float(os.environ.get("THREAD_BIN_OPEN_HOURS", "6") or 0))
 CHAT_DELETE_TOMBSTONE_SECONDS = float(
     os.environ.get("CHAT_DELETE_TOMBSTONE_SECONDS", str(CHAT_LIST_STALE_SECONDS + 300)))
@@ -11735,8 +11732,6 @@ def _chats_page_payload() -> dict:
     else reads the chat list (triage, the attention list, which has threads
     as items of their own) sees the messengers' chats alone."""
     body = _chats_payload()
-    if not ARA_CHATS_IN_LIST:
-        return body
     try:
         rows = _ara_chat_rows()
     except Exception as exc:  # noqa: BLE001 — the messengers' list stands without them

@@ -1303,8 +1303,7 @@ the same swipes and tray. Nothing moves: the thread stays a thread, and
 delete. Edit, cowork and companion threads are hidden, as they are from the
 Threads page. They are added in the GET handler only
 (`_chats_page_payload`): triage and the attention list, which has threads as
-items of its own, read the messengers' chats alone. `ARA_CHATS_IN_LIST=0`
-leaves them out.
+items of its own, read the messengers' chats alone.
 
 **Conversations about a conversation** (step 4b, second part). A thread has
 companions too, as a chat has: side conversations with Ara about it — "why

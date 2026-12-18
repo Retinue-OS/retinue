@@ -293,9 +293,6 @@ services:
       # thread the user binned — the reply to what they asked just before;
       # after that, news is a new thread (docs/dashboard.md, "Bin").
       - THREAD_BIN_OPEN_HOURS
-      # List the dashboard's threads among the chats as conversations with Ara
-      # (default on; 0 leaves them to the Threads page alone — issue #505).
-      - ARA_CHATS_IN_LIST
       # The chat surface's ownership of inbound messages: "1" (the default)
       # has the chat take every arrival — the user sees it there, pushed, for
       # no model turn, and the gateway marks it delivered — and run a companion
