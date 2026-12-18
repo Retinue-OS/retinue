@@ -345,6 +345,13 @@ transport hands a message over exactly once, so its gateway *is* the backlog
 (next section). A mailbox can be asked again, so the mail gateway mirrors it
 and the mailbox stays the backlog.
 
+**Before the gate: the user's rules.** A message a rule catches ("everything
+from X goes to the Shelf / the Bin", [chat-rules.md](chat-rules.md)) is put
+in its place by the chats rail before anything this gate decides takes
+effect: no push, no attention arrival, no turn, a VIP's and an instructed
+sender's included, and the handover is accepted. A starred chat is never
+taken by a rule.
+
 ### E-mail — the mail gateway
 
 For every new mail in the INBOX that is not backfill, the mail gateway runs
