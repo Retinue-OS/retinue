@@ -138,7 +138,7 @@ The same gateway also backs the conversation-tabs card with a small JSON API
 - `GET  /conversations?archived=1`    — list of archived threads (every one).
 - `GET  /conversations?archived=1&limit=N&offset=M` — one page of them, starred
   first, then newest: `{conversations, has_more, next_offset, source}`. What
-  the Threads page's Archived tab asks for (its "Load more" widens the window);
+  the thread list's Archived tab asks for (its "Load more" widens the window);
   ordered by the life store's thread summaries — see `docs/dashboard.md`.
 - `GET  /conversations?all=1`         — list of all threads.
 - `GET  /conversations/<id>`          — one thread with its messages.
@@ -163,7 +163,7 @@ The same gateway also backs the conversation-tabs card with a small JSON API
 - `POST /conversations/<id>/archive`  — archive a thread (drop from active list).
 - `POST /conversations/<id>/unarchive`— restore an archived thread (and clear
   `muted`, as the list's Restore does).
-- `POST /conversations/<id>/flags`    — the Threads page's swipe and tray:
+- `POST /conversations/<id>/flags`    — the thread list's swipe and tray (now the Conversations page's, through `/chats/ara:<id>/flags`):
   `{archived?, muted?, starred?}` (booleans, at least one); answers the
   thread's summary.
 - `POST /conversations/<id>/delete`   — erase a thread for good (no body);
@@ -178,9 +178,12 @@ persistent `/root` volume (`/root/.retinue/conversations`); the
 `/tmp/web-tab-conversations` default is only for ad-hoc runs.
 
 On the home the element is a `viewer` only — threads open from the attention
-list's rows. *Threads* in the navigation row leads to `conversations.html`, a
-dedicated page that lists every thread with an Active/Archived/Edits/Cowork
-filter (the same `retinue-conversations` element with the `full` attribute).
+list's rows. The list of threads is the Conversations page (`chats.html`,
+below; issue #505): `conversations.html` opens one thread full page
+(`#conversation-<id>`, with its *About this* panel) or the composer (`#new`)
+— the same `retinue-conversations` element with `full` and `list-href` —
+and, without a thread in its address, goes to `chats.html` in place; it
+still lists the hidden kinds by address (`?list=edits`, `?list=cowork`).
 Its tiles swipe with the chats page's rows' gesture — one implementation,
 `components/swipe-rows.js`, so the two lists cannot drift apart; the chats
 page opts into selection by long press, which threads do not (the module
@@ -272,28 +275,40 @@ the gateway's chat API (SPARQL over the message ledgers plus a live overlay;
 the endpoints and their rationale live in `scripts/web-gateway.py`'s module
 docstring). Pieces:
 
-- `components/chats.js` — the list, with `full` the whole `chats.html` page
-  (the dashboard no longer carries a Chats card; the element's card mode, a
-  capped glance at every chat that is not archived, is unused): avatar,
-  channel mark, last-message preview and unread badge, ordered by last
-  activity, in three tabs — **Unread · Read · Archived** — by each chat's
-  `list_group` (below). The *Unread* tab carries the number of unread chats;
-  each row keeps its badge with the number of unread messages, since one new
-  message and twelve read differently. Rows swipe
+- `components/chats.js` — the list, with `full` the whole `chats.html` page,
+  the **Conversations** page (the dashboard no longer carries a Chats card;
+  the element's card mode, a capped glance at every chat on the Desk, is
+  unused): avatar, channel mark, last-message preview and unread badge, for
+  messenger chats, mail threads and conversations with Ara. One list: the
+  **Desk** always, the **Shelf** mixed in (subdued) while its checkbox is on
+  (`retinue.chats.shelf`), the **Bin** a view of its own. The Desk is always
+  sorted into sections from `GET /chats/triage` — Starred · Needs you ·
+  Proposed for the Shelf (*Shelve all*) · Proposed for the Bin (*Bin all*) ·
+  New arrivals · With Ara — and holds still while it is read: new and
+  re-sorted rows wait behind a pill (*N new · show*), rows taken away
+  elsewhere grey out, section actions send the ids on screen
+  (docs/dashboard.md, "Conversations"; the pure functions `deskPlacement`,
+  `holdStill`, `mergeLayout` are exported for the tests). Search covers the
+  Desk and the Shelf (the Bin with *Search the Bin*); *Rules* mounts
+  `<retinue-chat-rules>` from `components/chat-rules.js` on demand. The
+  Desk checkbox carries the number of unread chats; each row keeps its badge
+  with the number of unread messages. Rows swipe
   (`components/swipe-rows.js`, shared with the threads page: pointer events,
   so touch, pen and mouse drag alike):
 
-  | Tab | Swipe right | Swipe left |
+  | Row | Swipe right | Swipe left |
   |---|---|---|
-  | Unread | mark read at once | uncover the tray |
-  | Read | nothing (the row does not move) | uncover the tray |
-  | Archived | restore at once | uncover the tray |
+  | unread | mark read at once | uncover the tray |
+  | read | nothing (the row does not move) | uncover the tray |
+  | shelved | restore at once | uncover the tray |
+  | binned | out of the Bin at once | uncover the tray |
 
-  The tray offers the same actions on every tab and every channel — **Star**,
-  on *Unread* **Mark read**, **Archive** (out of the list until it speaks
+  The tray offers the same actions on every row and every channel — **Star**,
+  on an unread row **Mark read**, **Archive** (out of the list until it speaks
   again) and **Mute** (out of the list, and the next message does not bring
-  it back), on *Archived* **Restore** and **Mute** / **Unmute** (stays
-  archived) in their place, then **Spam** and **Delete**. Spam is the one
+  it back), on a shelved row **Restore** and **Mute** / **Unmute** (stays
+  archived) in their place, then **Spam** and **Bin**; in the Bin
+  **Restore** and **Shred**. Spam is the one
   exception: mail threads only (`POST /chats/<id>/spam`: the mailbox moves the
   thread's inbound mails to its Junk folder, then the chat is muted and
   archived; a messenger chat has no junk folder and is muted instead). A
@@ -314,11 +329,11 @@ docstring). Pieces:
   Delete and Spam a Retry in its opened tray; a 503 on Delete reads "Delete
   not set up").
 
-  **The filter**: under the tabs a radio group of four — the focus mode in
+  **The filter**: under the search a radio group of four — the focus mode in
   force (by its `focus.label`; disabled while `focus` is null or
-  `admits_all`), *Participated*, *Contacts*, *All* — narrows the tab by the
+  `admits_all`), *Participated*, *Contacts*, *All* — narrows the list by the
   summary's `in_focus` / `participated` / `in_contacts` (a value that is not
-  `false` passes), says how many chats of the tab it hides with *Show all*,
+  `false` passes), says how many conversations it hides with *Show all*,
   and is kept in localStorage (`retinue.chats.filter`). Changing it ends a
   selection.
 
@@ -326,10 +341,11 @@ docstring). Pieces:
   selection mode with that row selected — the long press no longer opens
   the tray. A tap (Space on a focused row) toggles a row, Shift-click on a
   wide screen selects a range, and a bar counts the selection and offers the
-  tab's actions for all of it: Mark read, Archive, Mute, Restore / Unmute,
-  Star / Unstar, Spam (only when every selected chat is a mail thread) and
-  Delete. Esc, Cancel, the back gesture and a tab switch end the mode; a row
-  that leaves the tab leaves the selection. One request per chat, four at a
+  rows' tray actions for all of it: Mark read, Archive, Mute, Restore /
+  Unmute, Star / Unstar, Spam (only when every selected chat is a mail
+  thread) and Bin — in the Bin Restore and Shred. Esc, Cancel, the back
+  gesture and a switch of view, Shelf or filter end the mode; a row that
+  leaves the screen leaves the selection. One request per chat, four at a
   time (no bulk endpoint), and one Undo for the batch ("Archived 7 · Undo")
   that writes every chat's previous state back; failures are counted
   ("Archived 5 of 7 — 2 failed") and each failed row says why. A bulk Delete
@@ -346,38 +362,24 @@ docstring). Pieces:
   and where a message has landed that the list has not fetched yet (it
   refreshes every 15 s) the server marks nothing — the row slides back and
   the list is fetched again, showing what came in;
-  a starred chat leads whichever list it is in. The tabs are a tablist
-  (arrow keys move between them); the choice holds across refreshes and
-  writes, and a fresh page opens on *Unread*. The list refreshes on an
-  ambient cadence and keeps its last rendered state over a failed fetch.
+  a starred chat leads the Desk (its own section). The Shelf choice and the
+  view hold across refreshes and writes, and a fresh page opens on the
+  Desk. The list refreshes on an ambient cadence and keeps its last
+  rendered state over a failed fetch.
 
-  **Triage** (beside the tabs; [docs/chat-triage.md](../docs/chat-triage.md))
-  opens a view of the chats sorted three ways: *Action suggested* (*— see Ara* where follow-ups run),
-  *No action — proposed archive* (with **Archive all**, one Undo for the
-  section) and *No action — proposed delete* (with **Delete all**, two taps,
-  no Undo; armed for the rows it was armed over — a poll that changes them
-  disarms it), then *Not sorted* (an unread chat with no word yet, one whose
-  sorting failed, one spoken in since it was sorted). Opening the view is the
-  press: `POST /chats/triage {}` sorts the unread chats that have no fresh
-  word, and **Sort again** posts `{again: true}`. Every row is the list's own
-  row — it opens the chat, swipes and has the tray as on its tab — with the
-  sorting's one-line note under it, and on an action chat — where follow-ups
-  are switched on (`CHAT_TRIAGE_FOLLOWUPS`, off by default) — Ara's note from her
-  follow-up in the chat's companion ("Ara is looking at it…" until it lands);
-  an action row with such a note opens the chat on Ara's pane
-  (`chat.html?id=…&pane=ara`), any other on its messages.
-  **Feedback on the sorting** (a box under the status line) saves a note in
-  the user's words for every run from now on and sorts everything again
-  (`POST /chats/triage {feedback}`); saved notes are listed, each with ✕
-  (`POST /chats/triage/notes {remove}`).
-  The view lives at `chats.html#triage`: back from a chat opened in it (or a
-  reload) restores it from `GET /chats/triage`, sorting nothing anew.
-  The view polls `GET /chats/triage` while a run sorts or a note is on its
-  way, and is a history entry (back closes it). A section's heading closes
-  and opens it (`retinue.chats.triage.closed` in localStorage); a closed
-  section shows its count only. Multi-select works inside it over the rows
-  of the open sections, each section offering *Select all* in place of its
-  own button while selecting. A chat archived or deleted leaves the view.
+  **Triage** (beside the places; [docs/chat-triage.md](../docs/chat-triage.md))
+  runs a sorting now (`POST /chats/triage {}`); there is no separate view —
+  the Desk shows the sorting, and a `#triage` link lands on it. The
+  **Sorting** disclosure holds the run's status (or the sweep's
+  `sweep.running` / `last_at` / `next_at`), **Sort again** (`{again:
+  true}`) and **Feedback on the sorting** (`POST /chats/triage {feedback}`;
+  saved notes listed, each with ✕, `POST /chats/triage/notes {remove}`).
+  The page polls `GET /chats/triage` while a run sorts or a note is on its
+  way. A section's heading closes and opens it
+  (`retinue.chats.triage.closed` in localStorage); a closed section shows
+  its count only (Starred also a dot while something in it is new).
+  Multi-select runs over the rows of the open sections, each section
+  offering *Select all* in place of its own button while selecting.
 - `chat.html?id=<chat id>` (`components/chat-page.js`) — one chat: bubbles
   with day separators and a "new" waterline (before the first message that
   was unread when the chat was opened — the last `unread` inbound messages of
@@ -863,7 +865,7 @@ The API, as the components consume it:
   `messages` is the URL of the chat's message document — the client follows
   it and never constructs message URLs. `archived` and `muted` carry the
   dashboard-conversation semantics verbatim: an archived chat leaves the
-  Unread and Read tabs (the Archived tab keeps it reachable),
+  Desk (the Shelf keeps it reachable),
   and a new inbound message **un-archives** an archived chat unless it is
   muted — the server's rule, applied on the notify rail. `muted` silences
   that chat's Web Push and keeps an archived chat archived; setting it also

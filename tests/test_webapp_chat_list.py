@@ -177,7 +177,22 @@ const chat = (id, extra = {}) => ({
 // A fresh copy each time: the element writes into the rows it was given.
 const payload = (chats, counts) => JSON.parse(JSON.stringify(
   { generated: '2026-11-20T10:00:00Z', ...(counts ? { counts } : {}), chats }));
-const rowIds = (html) => [...html.matchAll(/<li class="swipe[^"]*" data-id="([^"]*)"/g)].map((m) => m[1]);
+const allRowIds = (html) => [...html.matchAll(/<li class="swipe[^"]*" data-id="([^"]*)"/g)].map((m) => m[1]);
+// The page is one list (issue #505): the Desk in sections, the Shelf's rows
+// in a section of their own behind the checkbox, the Bin a view. `tab()`
+// looks at one place, and `rowIds` reads the rows of the place looked at.
+let viewing = 'desk';
+const sectionHtml = (html, sec) => {
+  const start = html.indexOf(`<section class="tri-sec ${sec}`);
+  if (start < 0) return '';
+  return html.slice(start, html.indexOf('</section>', start));
+};
+const rowIds = (html) => {
+  if (viewing === 'shelf') return allRowIds(sectionHtml(html, 'shelf'));
+  if (viewing === 'bin' || html.includes('class="found"')) return allRowIds(html);
+  const shelf = sectionHtml(html, 'shelf');
+  return allRowIds(shelf ? html.replace(shelf, '') : html);
+};
 const rowAttrs = (html, id) => {
   const m = new RegExp(`<li class="swipe[^"]*" data-id="${id}"([^>]*)>`).exec(html);
   assert.ok(m, `row ${id} rendered`);
@@ -197,22 +212,32 @@ const trayOf = (html, id) => {
   return [...tray.matchAll(/data-set="([^"]*)"/g)].map((m) => m[1]);
 };
 
-async function mount(doc) {
+const takeSorting = () => take((w) => w.method === 'GET' && w.url === '/chats/triage', 'GET /chats/triage');
+async function mount(doc, sorting = { enabled: true, entries: {} }) {
   wire.length = 0;
+  viewing = 'desk';
+  stored.delete('retinue.chats.shelf');
   const el = new List();
   el.setAttribute('full', '');
-  el.setAttribute('heading', 'Chats');
+  el.setAttribute('heading', 'Conversations');
   el.connectedCallback();
   clearInterval(el._timer);  // the test drives every refresh itself
   takeList().answer(doc);
   // What ＋ offers is asked once with the first list; nothing, here
   // (tests/test_webapp_mail_writing.py covers ＋).
   take((w) => w.method === 'GET' && w.url === '/chats/compose', 'GET /chats/compose').answer({ channels: [] });
+  // The stored sorting, asked beside the list: the Desk waits for it.
+  takeSorting().answer(JSON.parse(JSON.stringify(sorting)));
   await settle();
   return el;
 }
 const html = (el) => el.shadowRoot.innerHTML;
-const tab = (el, scope) => el._setScope(scope);
+const tab = (el, place) => {
+  viewing = place;
+  if (place === 'bin') { el._setScope('bin'); return; }
+  el._setScope('desk');
+  if (el._shelfOn !== (place === 'shelf')) el._setShelf(place === 'shelf');
+};
 
 let passed = 0;
 async function ok(name, fn) { await fn(); passed += 1; console.log('  ok  ' + name); }
@@ -242,22 +267,20 @@ await ok('the unread badge stays on the row, in words as well as the pill', asyn
   assert.ok(html(el).includes('unread muted-chat'), 'a muted archived chat keeps a quiet badge');
 });
 
-await ok('the tabs are a tablist; the Desk carries the number of unread chats', async () => {
-  const el = await mount(payload(LIST, { unread: 7, read: 1, archived: 1 }));
+await ok('one list: Desk always on, Shelf a checkbox, the Bin a view; the Desk carries the number of unread chats', async () => {
+  const el = await mount(payload(LIST, { unread: 7, read: 1, archived: 1, bin: 2 }));
   const h = html(el);
-  assert.ok(h.includes('role="tablist"'), h);
-  const tabs = [...h.matchAll(/<button type="button" role="tab"[^>]*data-scope="([a-z]+)">([^<]*)(?:<span class="tab-count">(\d+)<\/span>)?/g)]
-    .map((m) => [m[1], m[2].trim(), m[3] || '']);
-  assert.deepEqual(tabs, [['desk', 'Desk', '7'], ['shelf', 'Shelf', ''], ['bin', 'Bin', '']],
-    'the payload\'s counts while the list is as fetched');
-  assert.ok(/aria-selected="true"[^>]*tabindex="0" data-scope="desk"/.test(h), 'the selected tab is the tab stop');
-  assert.ok(/aria-selected="false"[^>]*tabindex="-1" data-scope="shelf"/.test(h));
-  assert.ok(h.includes('role="tabpanel" id="chats-panel" aria-labelledby="chats-tab-desk"'), h);
+  assert.ok(!h.includes('role="tablist"'), 'no tabs any more');
+  assert.ok(h.includes('<input type="checkbox" checked disabled aria-label="Desk (always shown)"> Desk'), h);
+  assert.ok(/Desk <span class="tab-count" title="7 unread">7<\/span>/.test(h), 'the payload\'s counts while the list is as fetched');
+  assert.ok(h.includes('<input type="checkbox" data-shelf-box> Shelf'), 'the Shelf checkbox, off');
+  assert.ok(/data-scope="bin"[^>]*>Bin <span class="bin-count">2<\/span>/.test(h), 'the way to the Bin, with its count');
+  assert.ok(h.includes('<div data-panel id="chats-panel">'), h);
 });
 
-await ok('without counts the tabs count the rows; no unread chat, no number', async () => {
+await ok('without counts the rows are counted; no unread chat, no number', async () => {
   const el = await mount(payload(LIST));
-  assert.ok(html(el).includes('<span class="tab-count">3</span>'));
+  assert.ok(html(el).includes('<span class="tab-count" title="3 unread">3</span>'));
   const none = await mount(payload([chat('r1'), chat('r2')]));
   assert.ok(!html(none).includes('<span class="tab-count">'), html(none));
 });
@@ -290,19 +313,23 @@ await ok('the reference document follows the contract', async () => {
   assert.deepEqual(doc.counts, n);
 });
 
-await ok('each tab has its own empty line; an empty list says one thing', async () => {
+await ok('each place has its own empty line; an empty list says one thing', async () => {
   const el = await mount(payload([chat('a1', { archived: true, list_group: 'archived' })]));
-  assert.ok(html(el).includes('<p class="muted">Nothing on the desk.</p>'), html(el));
-  const one = await mount(payload([chat('u1', { unread: 1 })]));
+  assert.ok(html(el).includes('<p class="muted">Nothing on the Desk.</p>'), html(el));
+  const one = await mount(payload([chat('b1', { archived: true, list_group: 'archived' })]));
   tab(one, 'shelf');
-  assert.ok(html(one).includes('<p class="muted">Nothing on the shelf.</p>'));
-  tab(one, 'bin');
-  assert.ok(html(one).includes('<p class="muted">The Bin is empty.</p>'));
+  assert.ok(!html(one).includes('<p class="muted">'), 'the Shelf\'s row is shown');
+  const none0 = await mount(payload([]));
+  tab(none0, 'shelf');
+  assert.ok(html(none0).includes('<p class="muted">No conversations yet.</p>'));
+  const u = await mount(payload([chat('u1', { unread: 1 })]));
+  tab(u, 'bin');
+  assert.ok(html(u).includes('<p class="muted">The Bin is empty.</p>'));
   const none = await mount(payload([]));
-  assert.ok(html(none).includes('<p class="muted">No chats yet.</p>'));
+  assert.ok(html(none).includes('<p class="muted">No conversations yet.</p>'));
 });
 
-await ok('the tab choice holds across a refresh', async () => {
+await ok('the Shelf choice and the view hold across a refresh', async () => {
   const el = await mount(payload(LIST, COUNTS));
   tab(el, 'desk');
   el.load();
@@ -310,10 +337,19 @@ await ok('the tab choice holds across a refresh', async () => {
   await settle();
   tab(el, 'shelf');
   el.load();
+  takeSorting().answer({ entries: {} });
   takeList().answer(payload(LIST));
   await settle();
-  assert.equal(el._scope, 'shelf');
+  assert.equal(el._shelfOn, true);
+  assert.equal(stored.get('retinue.chats.shelf'), '1', 'remembered on this device');
   assert.deepEqual(rowIds(html(el)), ['a1']);
+  assert.ok(liOf(html(el), 'a1').startsWith('<li class="swipe shelved'), 'a shelved row is subdued');
+  tab(el, 'bin');
+  el.load();
+  takeSorting().answer({ entries: {} });
+  takeList().answer(payload(LIST));
+  await settle();
+  assert.equal(el._scope, 'bin');
 });
 
 await ok('swipes per row: unread right=read, read nothing, shelved right=restore; no left swipe commits (it opens the tray)', async () => {
@@ -341,7 +377,7 @@ await ok('swipe right on an unread row marks read: POST {seen}, the row moves be
   post.answer({ id: 'u1', last_read: '2026-11-20T09:00:00Z', previous: '2026-11-18T00:00:00Z', unread: 0, list_group: 'read' });
   await settle();
   assert.deepEqual(rowIds(html(el)), ['u2', 'u3', 'r1', 'u1'], 'below the unread ones at once, still on the Desk');
-  assert.ok(html(el).includes('<span class="tab-count">2</span>'), 'and the tab counts it');
+  assert.ok(html(el).includes('<span class="tab-count" title="2 unread">2</span>'), 'and the Desk counts it');
   assert.ok(toast && toast.text.includes('Marked read · Nu1'), 'Undo is offered');
   toast.undo();
   const undo = take((w) => w.method === 'POST', 'the undo');
@@ -969,21 +1005,23 @@ await ok('the filter: four choices, the mode by its name; each narrows the tab a
   h = html(el);
   assert.deepEqual(rowIds(h), ['f1', 'f4']);
   assert.ok(optOf(h, 'mode').includes('aria-checked="true"'));
-  assert.ok(/2 chats hidden by the filter/.test(h), h);
+  assert.ok(/2 conversations hidden by the filter/.test(h), h);
   assert.ok(/class="cf-clear" data-chat-filter="all"/.test(h));
   assert.equal(stored.get('retinue.chats.filter'), 'mode', 'remembered on this device');
 
   el._setFilter('participated');
   assert.deepEqual(rowIds(html(el)), ['f1', 'f2', 'f4']);
-  assert.ok(/1 chat hidden by the filter/.test(html(el)));
+  assert.ok(/1 conversation hidden by the filter/.test(html(el)));
   el._setFilter('contacts');
   assert.deepEqual(rowIds(html(el)), ['f1', 'f3', 'f4']);
-  // The filter narrows whichever tab shows; an emptied tab says why.
+  // The filter narrows the Shelf's rows too; an emptied list says why.
   tab(el, 'shelf');
   assert.deepEqual(rowIds(html(el)), []);
-  assert.ok(html(el).includes('No chat here matches the filter.'));
   el._setFilter('all');
   assert.deepEqual(rowIds(html(el)), ['f5']);
+  const only = await mount(withFocus(FILTERED.filter((c) => c.id === 'f2'), FOCUS));
+  only._setFilter('contacts');
+  assert.ok(html(only).includes('Nothing here matches the filter.'), html(only));
   stored.delete('retinue.chats.filter');
 });
 

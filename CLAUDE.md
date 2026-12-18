@@ -297,7 +297,7 @@ taken back before approval with `--retract <id>` on any push CLI
 (`mail-push.py`'s own queue; `email_client.py retract` for an e-mail draft) —
 never left for the user to deny.
 **Inbound needs no session by default**: every message, a mail included, lands
-in its chat (Chats page: Desk · Shelf · Bin), and a model turn works it —
+in its chat (the Conversations page: Desk · Shelf · Bin), and a model turn works it —
 in that chat's companion — only for a VIP or an instructed sender. There is no
 e-mail triage (no INBOX pass, no omnibus, no status store); the `triage` skill
 is only the fallback for a messenger message the chat rail could not take.

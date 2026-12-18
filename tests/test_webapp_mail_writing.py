@@ -2615,6 +2615,7 @@ async function mountList(offers, chats = [listChat('email:~me@example.org:r1')])
   el.connectedCallback();
   clearInterval(el._timer);
   const compose = take((w) => w.url === '/chats/compose', 'GET /chats/compose');
+  take((w) => w.url === '/chats/triage', 'GET /chats/triage').answer({ entries: {} });
   take((w) => w.url === '/chats', 'GET /chats').answer({ chats: clone(chats) });
   await settle();
   if (offers instanceof Error) compose.answer({}, 502);
@@ -2627,15 +2628,18 @@ async function mountList(offers, chats = [listChat('email:~me@example.org:r1')])
 await ok('＋ is there when the server offers something to start, and opens the sheet', async () => {
   const el = await mountList({ channels: [{ channel: 'email', label: 'E-mail', accounts: [ACCT, 'work@example.com'] }] });
   const h = el.shadowRoot.innerHTML;
-  assert.ok(h.includes('<div class="list-head"><div class="filter" role="tablist"'), h.slice(0, 300));
+  assert.ok(h.includes('<div class="list-head"><div class="places"'), h.slice(0, 300));
   assert.ok(h.includes('class="new-btn" data-new aria-expanded="false" aria-controls="chats-new" ' +
     'title="Start a new conversation" aria-label="Start a new conversation">&#65291;</button>'), h);
   assert.ok(h.includes('id="chats-new" data-new-menu hidden>'));
-  assert.ok(h.includes('<button type="button" class="new-item" data-new-offer="0">New e-mail</button>'));
+  // A new conversation with Ara comes first, then what the gateways offer.
+  assert.ok(h.includes('data-new-menu hidden><a class="new-item" href="/conversations.html#new" data-new-ara>' +
+    'New conversation with Ara</a><button type="button" class="new-item" data-new-offer="0">New e-mail</button>'), h);
   // A refresh is not rendered under the open menu.
   el._newOpen = true;
   el._sig = '';
   el.load();
+  take((w) => w.url === '/chats/triage', 'GET /chats/triage').answer({ entries: {} });
   take((w) => w.url === '/chats', 'GET /chats').answer({ chats: [] });
   await settle();
   assert.ok(el.shadowRoot.innerHTML.includes('data-new-offer'), 'the menu is not rebuilt away');
@@ -2678,12 +2682,12 @@ await ok('the mailboxes on offer are asked for again as the ＋ is opened', asyn
   assert.equal(el._compose.length, 1);
 });
 
-await ok('no ＋ without an offer; a gateway without the endpoint is not asked again', async () => {
+await ok('without an offer ＋ starts a conversation with Ara alone; a gateway without the endpoint is not asked again', async () => {
   let el = await mountList({ channels: [] });
-  assert.ok(!el.shadowRoot.innerHTML.includes('data-new'));
-  // The tabs share their row with Triage alone (docs/chat-triage.md).
-  assert.ok(/<div class="list-head"><div class="filter"[^]*data-triage="open"[^>]*>Triage<\/button><\/div>/
-    .test(el.shadowRoot.innerHTML), 'the tabs and Triage, no ＋');
+  assert.ok(el.shadowRoot.innerHTML.includes('data-new-ara'), 'a conversation with Ara can always be started');
+  assert.ok(!el.shadowRoot.innerHTML.includes('data-new-offer'));
+  assert.ok(/<div class="list-head"><div class="places"[^]*data-triage="run"[^>]*>Triage<\/button>[^]*data-rules/
+    .test(el.shadowRoot.innerHTML), 'the places, Triage and Rules');
   el = await mountList(404);
   assert.deepEqual(el._compose, []);
   el.load();

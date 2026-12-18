@@ -17,34 +17,41 @@ higher-tier look only at the chats that need the user.
 
 ## What the user sees
 
-The Chats page carries a **Triage** button beside its tabs. Pressing it opens
-the triage view and starts a run:
+There is no separate triage view (issue #505): the Conversations page's
+**Desk is always shown sorted** by the stored sorting (`GET /chats/triage`,
+asked with every refresh of the list; opening the page starts nothing) —
+[dashboard.md](dashboard.md), "Conversations". The **Triage** button beside
+the Desk/Shelf checkboxes starts a run now; the small **Sorting**
+disclosure says how it went and holds *Sort again* and the feedback. The
+sorting's words map onto the Desk's sections:
 
 | Section | What it holds | Section action |
 |---|---|---|
-| **Action suggested** (*— see Ara* where follow-ups run) | the user should do or decide something | — (a row with Ara's note opens the chat on her pane) |
-| **No action — proposed archive** | nothing to do, worth keeping | **Archive all** (one Undo for the section) |
-| **No action — proposed for the Bin** | nothing to do, nothing to keep | **Bin all** (one Undo for the section; nothing is erased — see *The Bin* below) |
-| **Not sorted** | an unread chat with no word yet, a failed sorting, or a message newer than the sorting | — (the next press sorts them) |
+| **Starred** | starred chats: outside the sorting, never proposed | — |
+| **Needs you** (*— see Ara* where follow-ups run) | `action`: the user should do or decide something; also an answer-by that passed with no answer, and an unread conversation with Ara | — (a row with Ara's note opens the chat on her pane) |
+| **Proposed for the Shelf** | `archive`: nothing to do, worth keeping | **Shelve all** (one Undo for the section) |
+| **Proposed for the Bin** | `delete`: nothing to do, nothing to keep | **Bin all** (one Undo for the section; nothing is erased — see *The Bin* below) |
+| **New arrivals** | a Desk chat with no fresh word: none yet, a failed sorting, a message newer than the sorting, or one the user wrote in since | — (the next sorting takes them) |
+| **With Ara** | a read conversation with Ara: never sorted | — |
 
-**A section's heading closes and opens it**, and the view remembers which are
-closed on this device — close *Action suggested* and *proposed archive* once
-and the view opens on the Bin proposals. A closed section keeps its count and
-shows neither its rows nor its section action: nothing is archived or binned
-that is not on screen.
+**A section's heading closes and opens it**, remembered on this device. A
+closed section keeps its count and shows neither its rows nor its section
+action: nothing is shelved or binned that is not on screen. Section actions
+act on the rows on screen — the list holds still while it is read, and rows
+that arrived or were re-sorted since wait behind the pill, so the button
+says when it leaves some out (*Bin 14 shown — 2 new not included*).
 
-**Multi-select works here as on the tabs**: a long press on a row, or
+**Multi-select works across the sections**: a long press on a row, or
 *Select*, starts it, and the bar acts on what is selected — whatever the
-sorting proposed for it, so rows of *proposed archive* can be binned
+sorting proposed for it, so rows proposed for the Shelf can be binned
 together. While selecting, each open section offers
 **Select all** (*Select none* once all are) in place of its own action, so
 the bar is the only thing that acts; a Shift-click range and the selection
 itself run over the rows of the open sections only. Binning what the sorting
-proposed to archive teaches it nothing — that is what the feedback is for.
+proposed to shelve teaches it nothing — that is what the feedback is for.
 
-Every row is the Chats list's own row: tapping opens the chat, the swipes and
-the tray (mark read, archive, mute, spam, bin) do what they do on the
-chat's tab. Under the row stands the sorting's one-line note ("Invoice from
+Every row is the list's own row: tapping opens the chat, the swipes and
+the tray (mark read, archive, mute, spam, bin) do what they always do. Under the row stands the sorting's one-line note ("Invoice from
 the plumber, CHF 320, due 30 Nov — pay it."). Where follow-ups are switched
 on (`CHAT_TRIAGE_FOLLOWUPS`, off by default: *The follow-up* below), an action
 chat also gets Ara's own note once her follow-up lands — *Ara is looking at
@@ -75,17 +82,15 @@ it at once with the existing erase (`POST /chats/<id>/delete`).
 - Binning is the user's act: an arrival turn's `--bin` is refused like its
   mute (`_turn_flags`).
 
-The lists are there as soon as the fast pass has answered — a minute or two
+The sections fill as soon as the fast pass has answered — a minute or two
 for several dozen chats — while Ara's notes are still being written; the
-status line says how many are still on their way. A chat archived or binned
-leaves the view; back (or *‹ Chats*) returns to the tabs.
+Sorting disclosure says how many are still on their way. A chat shelved or
+binned from here leaves its section at once.
 
-The view is in the URL (`chats.html#triage`): a chat opened from it and
-left again with back lands on the view as it was — the last run's lists,
-fetched with `GET /chats/triage`, with nothing sorted anew — and so does a
-reload. Only the Triage button and *Sort again* start a run. Opened cold on
-`#triage` (a link), closing the view drops the hash in place rather than
-leaving the app.
+Leaving the page for a chat and coming back shows the Desk as the stored
+sorting has it, with nothing sorted anew; only the Triage button and *Sort
+again* start a run. An old `chats.html#triage` link lands on the Desk, the
+hash dropped in place.
 
 Triage never acts on a chat by itself. Archive and delete are the user's
 presses; the follow-up turn is told to send nothing, change no flag and queue
@@ -95,8 +100,8 @@ nothing.
 
 **Only on the press** — there is no schedule, and an arrival never starts a
 sorting (an arrival turn that runs anyway leaves its own word: *Arrival
-turns* below). Opening
-the view is the press: `POST /chats/triage {}` sorts every chat on the
+turns* below). The
+Triage button is the press: `POST /chats/triage {}` sorts every chat on the
 *Unread* tab that has no fresh word — a chat sorted before and not spoken in
 since (same `inbound_seq`, and no message of the user's own newer than the
 sorting) is not sorted again, so pressing twice spends nothing the second
@@ -176,7 +181,7 @@ in the draft where one is wanted — and nothing else: no send, no flag, no
 calendar entry, nothing queued; such steps are offered as chips. The turn
 carries no user-turn proof and may not type on a paired device (it is an
 arrival-style turn, `_conv_worker(arrival=…)`), and it pushes nothing: the
-triage view shows it. Its own reply — handed back by the worker that stored it, never read off
+Desk shows it. Its own reply — handed back by the worker that stored it, never read off
 the thread, where another turn may have answered since — is copied, as
 words, onto the triage entry
 (600 characters; the full note is in the companion).
@@ -266,7 +271,7 @@ chat-verdict.py --chat <id> --triage <action|archive|delete> --triage-note "<one
 
 ### Feedback
 
-Under the status line the view has **Feedback on the sorting**: a field for
+Inside the Sorting disclosure, under its status line, is **Feedback on the sorting**: a field for
 what the sorting got wrong, in the user's own words ("Mails from my bank
 are never to be deleted", "a school newsletter is action"), and the notes
 saved so far, each with ✕ to take it back. **Save and sort again** keeps the
@@ -306,8 +311,7 @@ follow-up writes only onto the entry of its own run.
   and chats with a newer `inbound_seq` are not in a bucket; nor is a chat
   whose newest message is the user's own, sent after the sorting — the
   action it suggested was most likely taken, and no message came in to
-  change `inbound_seq`: still unread, it shows as not sorted, read, it
-  leaves the view).
+  change `inbound_seq`: it shows under *New arrivals*, saying why).
 - `POST /chats/triage` (body `{again?, feedback?}`; `feedback` saves a note
   and implies `again`, `400` for one empty or over 400 characters) → `202 {started: true, total,
   skipped, …payload}` for a run started (`total` 0: nothing new to sort),
@@ -335,20 +339,20 @@ follow-up writes only onto the entry of its own run.
 
 ## Not built
 
-- **Showing Ara's suggestions outside the view.** A chat where Ara wrote
-  something — a triage follow-up, an instructed turn's flags — is marked in
-  the Chats list only by a staged draft's preview. Surfacing her note on
+- **Showing Ara's suggestions off the Desk.** A chat where Ara wrote
+  something — a triage follow-up, an instructed turn's flags — is marked on
+  the Shelf only by a staged draft's preview. Surfacing her note on
   the list and on the home's attention row, for archived chats too, is the
   next design ([dashboard.md](dashboard.md), the instruction line).
 - Moving a row to another section by hand, and learning from it (feedback
   is said in words, not by moving rows).
 - Triage of the *Read* tab.
-- The list's filter (mode / participated / contacts) inside the view: triage
-  shows every chat it sorted.
 
 ## Tests
 
 `tests/test_chat_triage.py` (prompt, answer, store, run),
 `tests/test_chat_triage_gateway.py` (the endpoints over the real handler:
 scope, spawn flags, follow-up model and companion, freshness, `again`, the
-cross-site and off refusals), `tests/test_webapp_chat_triage.py` (the view).
+cross-site and off refusals), `tests/test_webapp_chat_triage.py` (the Desk's
+sorted sections), `tests/test_webapp_conversations_page.py` (placement,
+holding still, the snapshot actions).
