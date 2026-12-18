@@ -591,7 +591,7 @@ verdict's judgement and without a ring.
 
 ## The chat surface (UI)
 
-- The **Chats page** (`chats.html`, a tab of the navigation row) is the
+- The **Conversations page** (`chats.html`, a tab of the navigation row) is the
   messenger home screen: every chat of every channel, ordered by last
   activity, with avatar, channel glyph, last-message preview (a staged draft
   outranks it) and an unread badge (how many messages have arrived since the

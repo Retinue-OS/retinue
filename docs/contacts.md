@@ -345,7 +345,7 @@ that turn's verdict. When a message arrives from a person with an instruction:
 3. **The turn's verdict sets attention through the attention model.** It ends
    with `scripts/chat-verdict.py --chat <id> --importance <0–5> --triage
    <action|archive|delete> --triage-note … [--due …] [--action …] [--flag …]`
-   (the triage word is how the Chats page's Triage lists the chat, so the
+   (the triage word is how the Conversations page's Triage lists the chat, so the
    next press does not judge it again: docs/chat-triage.md, "Arrival
    turns"). Importance and deadline are all it sets for attention; whether
    the message then rings now, waits for the digest or is only listed is the

@@ -378,7 +378,7 @@ license to skip the skill. Three standing rules:
   A **chat** (a messenger or mail thread) the user tells you to archive is
   archived the same way, with `scripts/chat-flags.py --chat <id> --archive
   --mute`; its `--star` is theirs too. Binning and shredding a chat are the
-  user's own presses on the Chats page (its Bin keeps a chat for
+  user's own presses on the Conversations page (its Bin keeps a chat for
   `CHAT_BIN_DAYS`, then shreds it) — never yours.
 - Threads of kind `edit` (project command bar) get the change applied to the
   project file plus a one-sentence confirmation.
@@ -534,7 +534,7 @@ variable a session needs is named in `RETINUE_SESSION_ENV_EXTRA`
 | editing `.refresh.json`/`.schedule.json`/`.inbox.json`, project wake semantics | `docs/scheduling.md` |
 | unfamiliar messaging accounts, send policies, gateway config | `docs/messaging.md` |
 | who gets a model turn on arrival (the delivery gate, group flags), mail threads as chats | `docs/triage-delivery-gate.md`, `docs/mail-chats.md` |
-| the Chats page's Triage button (sorting, Ara's follow-ups) | `docs/chat-triage.md` |
+| the Conversations page's sorting: the Triage button, the scheduled sweep, instruction timing | `docs/chat-triage.md` |
 | rules: "bin/shelve everything from X", their arrival hook and CLI | `docs/chat-rules.md` |
 | contacts: the address book, its vocabulary, a chamber's `contacts` entry | `docs/contacts.md` |
 | webapp/gateway changes, attachments, push, voice input | `docs/dashboard.md` |
