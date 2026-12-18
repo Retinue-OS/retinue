@@ -763,6 +763,67 @@ await ok('a take ended on a pause uploads no audio from the closing pause', asyn
   assert.equal(el._recLastVoiceAt, null, 'reset for the next take');
 });
 
+// ── Through the real recorder path: getUserMedia → MediaRecorder slices →
+// the detector's end → the upload ────────────────────────────────────────────
+class FakeRecorder {
+  constructor(stream) { this.stream = stream; this.state = 'inactive'; this.mimeType = 'audio/webm'; this._l = {}; }
+  addEventListener(t, fn) { (this._l[t] = this._l[t] || []).push(fn); }
+  emit(t, e = {}) { (this._l[t] || []).forEach((fn) => fn(e)); }
+  start() { this.state = 'recording'; FakeRecorder.last = this; }
+  stop() { this.state = 'inactive'; setTimeout(() => this.emit('stop'), 0); }
+  slice(body) { this.emit('dataavailable', { data: new Blob([body], { type: 'audio/webm' }) }); }
+}
+const fakeStream = { getTracks: () => [{ stop() {} }] };
+
+// Opens a take the way the mic button does, outside the loop's own meter:
+// the test feeds the detector's events in itself, at times it controls.
+async function openTake() {
+  globalThis.MediaRecorder = FakeRecorder;
+  navigator.mediaDevices = { getUserMedia: async () => fakeStream };
+  el._contOn = () => false;
+  // The live waveform draws on animation frames, which Node has not.
+  el._wave.start = () => {};
+  el._wave.stop = () => {};
+  await el._startRecording();
+  assert.equal(el._recState, 'recording', el._attachError);
+  return FakeRecorder.last;
+}
+// Each slice arrives at the clock time given.
+const realNow = Date.now;
+function sliceAt(mr, t, body) { Date.now = () => t; try { mr.slice(body); } finally { Date.now = realNow; } }
+
+await ok('recorder slices and the detector\'s pause end cut the upload after the voice', async () => {
+  transcript = 'Eins, zwei, drei';
+  const mr = await openTake();
+  el._contRec = true;
+  for (let t = 250; t <= 5500; t += 250) sliceAt(mr, t, 's' + t);
+  el._onVad({ type: 'end', reason: 'silence', lastVoiceAt: 2950 }, mr);
+  await until(() => postAnswer, 'the take went on the wire');
+  postAnswer(true);
+  await until(() => el._recState === 'idle' && !postAnswer, 'the take is done');
+  await new Promise((r) => setTimeout(r, 20));
+  const text = await uploaded.text();
+  assert.ok(text.endsWith('s3750'), `cut after the margin: ${text.slice(-12)}`);
+  assert.ok(!text.includes('s4000'));
+});
+
+await ok('a pause end queued behind a tap on ➤ does not cut the take', async () => {
+  transcript = 'Von Hand gesendet';
+  const mr = await openTake();
+  el._contRec = true;
+  for (let t = 250; t <= 2000; t += 250) sliceAt(mr, t, 's' + t);
+  el._finishRecording('send');
+  // The detector's tick that was already on its way.
+  el._onVad({ type: 'end', reason: 'silence', lastVoiceAt: 300 }, mr);
+  await until(() => postAnswer, 'the take went on the wire');
+  postAnswer(true);
+  await until(() => el._recState === 'idle' && !postAnswer, 'the take is done');
+  await new Promise((r) => setTimeout(r, 20));
+  const text = await uploaded.text();
+  assert.ok(text.endsWith('s2000'), `uploaded whole: ${text}`);
+  delete el._contOn;
+});
+
 await ok('a take not ended by the detector (the cap, ✓, ➤) uploads all of it', async () => {
   transcript = 'Ein langer Monolog';
   el._contRec = true;

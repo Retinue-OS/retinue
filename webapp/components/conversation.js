@@ -2869,6 +2869,9 @@ class RetinueConversation extends HTMLElement {
   }
 
   _stopRecording() {
+    // The detector stops with the take, not once the recorder has flushed:
+    // nothing it hears after a tap may still decide how the take ends.
+    if (this._meter) this._meter.stop();
     try {
       if (this._mediaRecorder && this._mediaRecorder.state !== 'inactive') {
         this._mediaRecorder.stop();
@@ -3570,8 +3573,12 @@ class RetinueConversation extends HTMLElement {
     // the call; but not at the cap, nor with text or files in the box,
     // which go to review as above (the call staying cancelled).
     else if (ev.type === 'end') {
-      // Ended on a pause: the upload is cut a little after the last voice.
-      if (ev.reason === 'silence' && Number.isFinite(ev.lastVoiceAt)) this._recLastVoiceAt = ev.lastVoiceAt;
+      // Ended on a pause: the upload is cut a little after the last voice —
+      // but only if this pause is what ends the take. A tick that was queued
+      // when the user tapped ✓/➤ (or ✕) comes too late: that take was ended
+      // by hand, and uploads whole.
+      const ending = this._recState === 'recording' && !this._recIntent && !this._recAborted;
+      if (ending && ev.reason === 'silence' && Number.isFinite(ev.lastVoiceAt)) this._recLastVoiceAt = ev.lastVoiceAt;
       const cancelled = CANCELLED_CALLS.has(this._key());
       const send = ev.reason === 'silence' || (cancelled && ev.reason !== 'max');
       this._finishRecording(send && !this._draftHasInput() ? 'send' : 'review');
