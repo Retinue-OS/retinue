@@ -107,7 +107,7 @@ def test_store_survives_a_restart_and_marks_the_dead_run():
         again.prune(lambda cid: cid == "c")  # a test, run under the lock
         assert set(ct.TriageStore(path).snapshot()["entries"]) == {"c"}
         path.write_text("{not json")
-        assert ct.TriageStore(path).snapshot() == {"entries": {}, "run": None, "notes": []}
+        assert ct.TriageStore(path).snapshot() == {"entries": {}, "run": None, "notes": [], "sweep": {}}
 
 
 def test_freshness_is_the_inbound_seq():

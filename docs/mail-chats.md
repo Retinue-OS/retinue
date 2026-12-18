@@ -1449,7 +1449,11 @@ The e-mail path of the delivery gate becomes the messengers' inbound flow
    `MAIL_INSTRUCTION_TIMEOUT` (600 seconds, read by the web gateway), where a
    messenger message's ring waits `CHAT_INSTRUCTION_TIMEOUT` (60): a mail is
    not a chat message, ten minutes is a ring in time, and a turn that files a
-   document needs them.
+   document needs them. An instruction timed `sweep` (docs/contacts.md, "The
+   instruction") has the turn wait for the next sweep: the rail accepts the
+   mail with no job, so the gateway marks it delivered at once, and the web
+   gateway keeps the turn owed until the sweep runs it
+   (docs/chat-triage.md, "When it runs").
 
 **Who the sender is.** Every header of a mail is its sender's to write, the
 `From` address included; the one barrier before it is the mailbox provider's

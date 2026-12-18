@@ -1,4 +1,4 @@
-# Chat triage — clearing the Chats page on one press
+# Chat triage — the sweep that sorts the Desk
 
 ## Problem
 
@@ -11,11 +11,20 @@ addresses, receipts, account notices, a friend's "thanks!" and advertising
 all sit side by side, and the user has to open each one to decide.
 
 Judging each message as it arrives would undo the gate's economics. Triage
-judges **on the user's press, many chats per model call**: one fast pass over
-the whole backlog, which puts each chat in one of three lists, and a
-higher-tier look only at the chats that need the user.
+judges **in sweeps, many chats per model call**: one tool-less pass of the
+frontier tier over every Desk conversation that has something new, which
+puts each chat in one of three lists. A sweep runs on the Triage press, on a
+schedule, and after every urgent arrival turn (*When it runs*). There is no
+fast model anywhere in it (issue #505): what the user sees first is decided
+by the strongest model the deployment has.
 
 ## What the user sees
+
+The Conversations page's Desk sections (issue #505) read the same entries:
+`action` is **Needs you**, `archive` **Proposed for the Shelf**, `delete`
+**Proposed for the Bin**, and a Desk chat with no fresh entry is a **New
+arrival** ([dashboard.md](dashboard.md)). The triage view below is how the
+entries were shown before that.
 
 The Chats page carries a **Triage** button beside its tabs. Pressing it opens
 the triage view and starts a run:
@@ -75,8 +84,8 @@ it at once with the existing erase (`POST /chats/<id>/delete`).
 - Binning is the user's act: an arrival turn's `--bin` is refused like its
   mute (`_turn_flags`).
 
-The lists are there as soon as the fast pass has answered — a minute or two
-for several dozen chats — while Ara's notes are still being written; the
+The lists are there as soon as the sorting pass has answered — a few
+minutes for several dozen chats — while Ara's notes are still being written; the
 status line says how many are still on their way. A chat archived or binned
 leaves the view; back (or *‹ Chats*) returns to the tabs.
 
@@ -93,34 +102,129 @@ nothing.
 
 ## When it runs
 
-**Only on the press** — there is no schedule, and an arrival never starts a
-sorting (an arrival turn that runs anyway leaves its own word: *Arrival
-turns* below). Opening
-the view is the press: `POST /chats/triage {}` sorts every chat on the
-*Unread* tab that has no fresh word — a chat sorted before and not spoken in
-since (same `inbound_seq`, and no message of the user's own newer than the
-sorting) is not sorted again, so pressing twice spends nothing the second
-time. **Sort again** (`{again: true}`) sorts them all,
-except a chat an arrival turn judged and nobody has spoken in since.
-One run at a time, and a run lasts until its follow-ups are over too: a
-press while one sorts or while Ara's notes are still on their way starts
-nothing and shows that run (`busy`; *Sort again* is disabled meanwhile), so
-two turns never work one companion and its draft at once.
+Every inbound message passes, in order:
 
-Why only the *Unread* tab: that is the backlog. A read chat triage sorted
-before stays in its section until it is archived, deleted or spoken in; a
-read chat it never sorted is not shown, and neither is a read chat whose
-word failed or went stale (a newer message, the user's own included): *Not
-sorted* holds only what the next press sorts, so a row there never waits
-for a sorting that will not come.
+| Step | Who | Model | When |
+|---|---|---|---|
+| 1. VIP, or an instruction timed *arrival* | an **arrival turn** in the chat's companion, full tools | the companion's | on arrival |
+| 2. An instruction timed *sweep* | the same arrival turn, **deferred** | the companion's | at the next sweep |
+| 3. Everyone else | the **sorting pass**: tool-less, batched | `CHAT_TRIAGE_MODEL`, else the frontier tier | at the next sweep |
+
+A **sweep** is steps 2 and 3 together: the waiting instructed turns, and the
+sorting of every Desk chat whose sorting is missing or stale (*Scope*). It
+runs:
+
+- **On the Triage press** (`POST /chats/triage`), whatever the hour, and
+  however recently the last one ran. *Sort again* and feedback stay as they
+  were (below).
+- **On the schedule** (`CHAT_SWEEP_SCHEDULE`, in `RETINUE_DISPLAY_TZ`). The
+  default is hourly on weekdays from 07:00 to 19:00, every three hours on
+  weekday evenings until 22:00 and at weekends from 08:00 to 22:00, and
+  nothing at night: the 07:00 sweep (08:00 at weekends) picks up the night.
+  **A scheduled slot with nothing new since the last sweep is skipped**:
+  no model call at all. One slot is swept however many passed while the
+  gateway was down, and the slot handled last is kept (`triage.json`,
+  `sweep.slot`), so a restart neither repeats nor loses one.
+- **After every urgent turn.** When an arrival turn started on arrival — a
+  VIP's, or an instruction timed *arrival* — has **completed**, a sweep
+  starts at once, at any hour, night included. It resets the sweep clock:
+  the next scheduled slot then runs only if something new arrived since. The
+  urgent turn itself is never held for the sweep; the sweep starts once it
+  is over. A turn that failed starts none, and neither does a turn the
+  sweep itself ran.
+
+  The urgent turn is **not** given the other chats to sort. It holds tools
+  (it drafts, files, adds calendar entries), and the other chats are
+  strangers' words; handed to it, a crafted message could make a
+  tool-holding turn act. The sweep it triggers is the ordinary tool-less
+  pass, where a message can at worst mis-sort its own chat.
+
+Opening the Conversations page starts nothing: it shows the stored sorting.
+
+**One sweep at a time.** A sweep that finds the sorting still busy (a press,
+another sweep, follow-ups) waits for it to end and then runs — one such
+waiting sweep at a time, whatever asked for it. The press while one sorts
+starts nothing and shows that run (`busy`), as before.
+
+### Scope
+
+A sweep sorts **the Desk**: every chat not archived and not binned, **read
+or unread** — the read ones were never sorted before issue #505, and are
+now. Left out:
+
+- a **starred** chat: it stands outside the sorting; the next sweep after
+  it is unstarred sorts it;
+- a chat that **waits on the other side** (the user wrote last: on the
+  Shelf until an answer comes or its `expect_by` passes; *dashboard.md*,
+  "whose turn");
+- a chat whose instructed arrival **waits for this sweep's turn**: that turn
+  gives its word (*Arrival turns*), not the pass;
+- conversations with Ara (`ara:<id>` rows): never swept or proposed.
+
+The freshness rules stay: a chat sorted before is not sorted again until a
+message comes in (`inbound_seq`), the user writes in it, or an arrival turn's
+word goes stale. A sorting that failed for the message the chat has now is
+tried again by the next sweep that runs, but it is no reason for a scheduled
+one to run.
+
+**The first sweeps after deployment** meet every read chat that was never
+sorted. A sweep the schedule or an urgent turn starts sorts at most
+`CHAT_SWEEP_MAX` (96) of them, the newest first, in batches of
+`CHAT_TRIAGE_BATCH` (12), `CHAT_TRIAGE_CONCURRENCY` (4) calls at once; the
+rest are still new at the next slot, so a backlog of a few hundred is worked
+off within a few hours of the first morning. The press sorts all of them.
+What it costs: one frontier call per 12 chats, each a prompt of at most
+2400 characters of messages per chat plus the instruction — roughly 10k
+input tokens and 1k output tokens a call. A backlog of 300 chats is 25
+calls; afterwards a sweep sorts the handful that arrived since, usually in
+one call, and a quiet slot costs nothing.
+
+### Instructed senders: when the instruction is worked
+
+A contact's instruction carries a **timing** (`kb:instructionTiming`,
+`contacts.py update <id> --instruction-timing arrival|sweep`;
+[contacts.md](contacts.md), "The instruction"):
+
+- **`arrival`** — a turn works each message the moment it lands, as it
+  always has. **A missing timing is `arrival`**, so no instruction written
+  before the field existed changes how it is worked.
+- **`sweep`** — the message waits for the next sweep. On arrival nothing
+  runs and nothing rings: the chat has the message (the rail accepts it,
+  with no job), it shows under *New arrivals* with no sorting, and
+  `GET /chats/triage` lists it in `sweep.waiting`. The next sweep runs the
+  turn exactly as an arrival would have — the same companion turn, the same
+  brief, the verdict, the ring the verdict decides (a failed turn rings by
+  the failure rule), the triage word via `chat-verdict.py` — so the
+  sender's instruction is followed and its verdict may ring then.
+
+A **VIP is always worked on arrival**, whatever the timing says. With no
+schedule (`CHAT_SWEEP_SCHEDULE=off`) or the sorting off (`CHAT_TRIAGE=0`),
+nothing would come to work a deferred message by itself, so a `sweep` timing
+is worked on arrival then, and anything that waited from before is worked at
+the next start.
+
+**Nothing waiting is lost.** The waiting arrivals are kept in
+`<CHAT_STATE_DIR>/sweep-deferred.json` (written atomically before the rail
+answers), with what the turn needs: the message, its stored files, its place
+in the chat's count, the read count at arrival (a user who reads or answers
+the chat before the sweep is not rung for it, as with any instructed ring).
+A mail stays owed on the chat's state meanwhile (`untold`,
+`chat_state.owes`) and is told when its ring goes out — so after a restart
+the next sweep finds the record and runs its turn, and a mail whose turn
+had already completed only gets the ring it was still owed. A turn that
+fails is tried again at the next sweep (the failure rule has rung it, so the
+retry rings nothing), at most three times. Where the user has taken the
+instruction away meanwhile, the waiting message is delivered as anyone's —
+listed by the attention model — and no turn runs.
 
 ## How it works
 
 ```
-press ─► POST /chats/triage
-           │  scope: the Unread tab, minus fresh results
+sweep ─► the press, a scheduled slot, an urgent turn that ended
+           │  waiting instructed turns ──► their companion turns (in the background)
+           │  scope: the Desk, minus fresh results, starred and waiting chats
            ▼
-         batches of CHAT_TRIAGE_BATCH (12) chats ──► fast model, tool-less,
+         batches of CHAT_TRIAGE_BATCH (12) chats ──► frontier tier, tool-less,
            │  CHAT_TRIAGE_CONCURRENCY (4) at once      one JSON answer a batch
            ▼
          per chat: {bucket, note, reply, seq}  ──► triage.json (chat state dir)
@@ -133,7 +237,10 @@ press ─► POST /chats/triage
 
 The parts are `scripts/chat_triage.py` (prompt, answer, store, run — no I/O
 of its own, tested without a model) and the glue in `scripts/web-gateway.py`
-(`_triage_*`): the scope, each chat's digest, the spawn, the follow-up.
+(`_triage_*`): each chat's digest, the spawn, the follow-up; and
+`scripts/chat_sweep.py` (the schedule's format and clock, the waiting
+instructed turns' store — no I/O of its own beyond that file) with its glue
+`_sweep_*` in the gateway: the scope, the triggers, the deferred turns.
 
 ### The sorting pass
 
@@ -147,11 +254,17 @@ Each chat is one numbered `<chat>` element — its channel, kind (chat, group
 chat, mail thread) and name as escaped attributes, its messages as escaped
 `<msg at from>` elements: the user's own last message and everything since,
 else the last three; at most six messages, 700 characters each, 2400 a chat,
-with what was cut said. The instruction defines the buckets (automated
-senders can need action: a tax reminder from a no-reply address is action),
-says to prefer *action* when unsure between it and the others and *archive*
-when unsure between archive and delete, and asks for a one-sentence note in
-the chat's own language — the mechanism is language-agnostic.
+with what was cut said. The instruction defines the buckets — `action`
+(the user should do or decide something; automated senders can need action:
+a tax reminder from a no-reply address is action), `archive` (*keep it on
+the Shelf*: nothing to do, worth keeping) and `delete` (*propose it for the
+Bin*: nothing to do, nothing to keep — nothing is erased by the word, and
+the Bin keeps the whole conversation for its grace period) — says to prefer
+*action* when unsure between it and the others and *archive* when unsure
+between archive and delete, and asks for a one-sentence note in the chat's
+own language — the mechanism is language-agnostic. The stored names stay
+`action`/`archive`/`delete`; the page shows them as **Needs you**,
+**Proposed for the Shelf** and **Proposed for the Bin**.
 
 The answer must be one JSON object, `{"chats": [{"n", "bucket", "note",
 "reply"}]}`, optionally fenced. An entry for a chat outside the batch, an
@@ -159,9 +272,11 @@ unknown bucket, or a chat named twice is dropped; a chat the answer leaves
 out, or whose batch failed, is stored **unsorted** with the reason — never
 guessed.
 
-The model is `CHAT_TRIAGE_MODEL`, else the router tier
-(`RETINUE_ROUTER_MODEL`), else `haiku`: fast enough that several dozen chats
-come back in a couple of minutes.
+The model is `CHAT_TRIAGE_MODEL`, else the **frontier tier**
+(`RETINUE_FRONTIER_MODEL`), else the deployment's pinned model
+(`RETINUE_CLAUDE_MODEL`), else claude's own default — never the router tier
+or a fast model (issue #505). Several dozen chats take a few minutes; the
+lists fill in as each batch answers.
 
 ### The follow-up
 
@@ -183,7 +298,8 @@ words, onto the triage entry
 
 A follow-up is a full-tool turn on a correspondent's words — the same
 exposure as the user tapping *Propose* on that chat, which is what the press
-stands for. `CHAT_TRIAGE_FOLLOWUPS` bounds how many one press buys; the
+stands for. So only the press buys follow-ups: a sweep the schedule or an
+urgent turn starts never runs one. `CHAT_TRIAGE_FOLLOWUPS` bounds how many one press buys; the
 rest are marked *skipped* and say so on the row.
 
 **Follow-ups are off by default** (`CHAT_TRIAGE_FOLLOWUPS=0`): the press
@@ -225,11 +341,12 @@ keeps everything for a grace period.
 ### Arrival turns
 
 A message from a VIP or from a sender with a standing instruction already
-buys a model turn on arrival, in the chat's companion, with the sender's
+buys a model turn — on arrival, or for an instruction timed `sweep` at the
+next sweep (*When it runs*) — in the chat's companion, with the sender's
 instruction, the chat and the tools ([messenger-chats.md](messenger-chats.md),
 *Inbound flow*; [contacts.md](contacts.md), "The instruction"). That turn
-also says how triage lists the chat, so the next press spends no second,
-weaker judgement on it:
+also says how triage lists the chat, so the next sweep spends no second
+judgement on it:
 
 ```
 chat-verdict.py --chat <id> --triage <action|archive|delete> --triage-note "<one sentence>"
@@ -247,13 +364,13 @@ chat-verdict.py --chat <id> --triage <action|archive|delete> --triage-note "<one
   worked (`seq`), and with the turn's own reply in the companion as Ara's
   note on the row (`followup.state: done`), so an action row opens on her
   pane. A turn that fails leaves no word; the chat is sorted by the next
-  press as any other. Where the worked messages stand in the count is read
+  sweep as any other. Where the worked messages stand in the count is read
   by message id, as the turn's own archive reads it, since a merge of the
   chat while the turn ran renumbers the count; a message placed by no id in
   a merged chat leaves no word either.
 - A sorting skips such a chat while its word is fresh — *Sort again* and
-  feedback included: the arrival turn had more to go on than the quick pass.
-  A newer message makes it stale, and the next press sorts the chat as any
+  feedback included: the arrival turn had more to go on than the tool-less pass.
+  A newer message makes it stale, and the next sweep sorts the chat as any
   other. A batch that was out when the word landed does not overwrite it:
   the check and the write are one operation under the store's lock.
 - A word never replaces an entry for a **newer** message — a sorting that
@@ -262,7 +379,7 @@ chat-verdict.py --chat <id> --triage <action|archive|delete> --triage-note "<one
   first, the older ones deferred to a turn of their own). No one of those
   turns has seen every mail, so **none leaves a word**: a first turn's
   `archive` must not cover an older mail it was told to leave alone. The
-  next press judges the thread.
+  next sweep judges the thread.
 
 ### Feedback
 
@@ -270,17 +387,17 @@ Under the status line the view has **Feedback on the sorting**: a field for
 what the sorting got wrong, in the user's own words ("Mails from my bank
 are never to be deleted", "a school newsletter is action"), and the notes
 saved so far, each with ✕ to take it back. **Save and sort again** keeps the
-note for every run from now on and sorts every unread chat again with it
+note for every run from now on and sorts every Desk chat again with it
 (`again`) — but one an arrival turn judged and nobody has spoken in since
 (*Arrival turns*) — so the correction applies to the whole list at once. While a run
-is busy the note is still saved, and the next press uses it.
+is busy the note is still saved, and the next sweep uses it.
 
 The notes reach the sorting pass as a `<guidance>` block between the
 instruction and the chats — each escaped on a line of its own, and said to
 outrank the default rules where they disagree. They are the user's words,
 set apart from the chats', which stay data whatever they say. At most
 `MAX_NOTES` (30) are kept, the oldest giving way, each at most
-`NOTE_TEXT_CHARS` (400) characters. Notes are guidance to the fast model,
+`NOTE_TEXT_CHARS` (400) characters. Notes are guidance to the sorting model,
 not rules the gateway enforces: a note that the model reads differently
 than meant shows in the next sorting, and is fixed by another note or by
 taking that one back.
@@ -290,25 +407,33 @@ taking that one back.
 `<CHAT_STATE_DIR>/triage.json`: the last run (`state`: running, done,
 failed, interrupted; `total`, `sorted`, `failed`, times) per chat
 `{bucket, note, reply, seq, at, run, error?, followup?: {state, text?}}`,
-and the feedback notes `[{id, text, at}]`.
+the feedback notes `[{id, text, at}]`, and the sweeps `{last_at, reason,
+slot}` (the last sweep, what started it — `press`, `schedule`, `urgent` — and
+the newest scheduled slot handled). Beside it, `sweep-deferred.json` holds
+the instructed arrivals waiting for a sweep (*When it runs*).
 Atomic writes; a run or follow-up a dead process left running reads as
 interrupted; entries of chats that are gone — deleted (no state document)
-or merged into another — are pruned on the next press. A chat merely missing
-from that press's list is not gone (the life store may still serve an older
+or merged into another — are pruned on the next sweep. A chat merely missing
+from that sweep's list is not gone (the life store may still serve an older
 index after a restart), and its entry, an arrival turn's word included, stays. A
 follow-up writes only onto the entry of its own run.
 
 ## API
 
-- `GET /chats/triage` → `{enabled, running, busy, model, run, entries, notes}`
-  (`running`: sorting; `busy`: sorting or a follow-up still open). Which
+- `GET /chats/triage` → `{enabled, running, busy, model, run, entries, notes,
+  sweep}` (`running`: sorting; `busy`: sorting or a follow-up still open;
+  `sweep`: `{running, last_at, next_at, schedule, waiting}` — a sweep is
+  sorting or running waiting turns, when the last one ran, the next
+  scheduled slot as an ISO time in the display zone (null with no schedule),
+  the schedule in force (`off` for none), and the chats whose instructed
+  arrival waits for the next sweep). Which
   entries are shown is the page's to decide against its list (archived chats
   and chats with a newer `inbound_seq` are not in a bucket; nor is a chat
   whose newest message is the user's own, sent after the sorting — the
   action it suggested was most likely taken, and no message came in to
   change `inbound_seq`: still unread, it shows as not sorted, read, it
   leaves the view).
-- `POST /chats/triage` (body `{again?, feedback?}`; `feedback` saves a note
+- `POST /chats/triage` — a sweep now (body `{again?, feedback?}`; `feedback` saves a note
   and implies `again`, `400` for one empty or over 400 characters) → `202 {started: true, total,
   skipped, …payload}` for a run started (`total` 0: nothing new to sort),
   `200 {started: false, busy: true, …}` while one sorts or its follow-ups work, `409` with
@@ -320,17 +445,31 @@ follow-up writes only onto the entry of its own run.
 - `POST /chats/triage/notes` (body `{remove: <note id>}`) → `200` with the
   payload, `404` for no such note, `403` cross-site. It starts no run.
 
+### The schedule's format
+
+`CHAT_SWEEP_SCHEDULE` is rules separated by `;`, each `<days> <from>-<to>/<every>`
+(slots from `<from>` to `<to>`, both included) or `<days> <at>` (one slot).
+Days are `mon` … `sun`, a range (`mon-fri`; `fri-mon` wraps), a list
+(`mon,wed,fri`) or `daily`; times are `HH` or `HH:MM` (`24` only as the end of
+a window); intervals `<n>h` or `<n>m`. Overlapping rules give each slot once.
+`off` (or empty, `none`) is no schedule. A schedule that does not parse is
+logged and the default is used. Examples: `mon-fri 08-18/2h`,
+`daily 07:30; daily 12:30; daily 18:30`.
+
 ## Configuration
 
 | Variable | Default | |
 |---|---|---|
-| `CHAT_TRIAGE` | `1` | `0`/`false`/`no`/`off` switches the button's endpoint off |
-| `CHAT_TRIAGE_MODEL` | router tier, else `haiku` | the sorting pass |
+| `CHAT_TRIAGE` | `1` | `0`/`false`/`no`/`off` switches the sorting off — the button's endpoint and the scheduled sweeps |
+| `CHAT_TRIAGE_MODEL` | frontier tier (`RETINUE_FRONTIER_MODEL`), else `RETINUE_CLAUDE_MODEL` | the sorting pass; never the router tier |
+| `CHAT_SWEEP_SCHEDULE` | `mon-fri 07-19/1h; mon-fri 19-22/3h; sat-sun 08-22/3h` | when sweeps run by themselves, in `RETINUE_DISPLAY_TZ`; `off` for none (the button and urgent turns still sweep) |
+| `CHAT_SWEEP_MAX` | `96` | chats one scheduled or urgent sweep sorts at most (the press: all) |
+| `CHAT_SWEEP_TURN_CONCURRENCY` | `2` | waiting instructed turns a sweep runs at once |
 | `CHAT_TRIAGE_FOLLOWUP_MODEL` | frontier tier, else the companion's | the follow-up turns |
 | `CHAT_TRIAGE_BATCH` | `12` | chats per call |
 | `CHAT_TRIAGE_CONCURRENCY` | `4` | calls at once |
-| `CHAT_TRIAGE_TIMEOUT` | `180` | seconds a call may take |
-| `CHAT_TRIAGE_FOLLOWUPS` | `0` (off) | follow-ups one press buys; see "Follow-ups are off by default" |
+| `CHAT_TRIAGE_TIMEOUT` | `300` | seconds a call may take |
+| `CHAT_TRIAGE_FOLLOWUPS` | `0` (off) | follow-ups one press buys (a scheduled or urgent sweep buys none); see "Follow-ups are off by default" |
 | `CHAT_TRIAGE_FOLLOWUP_CONCURRENCY` | `2` | follow-ups at once |
 
 ## Not built
@@ -342,13 +481,18 @@ follow-up writes only onto the entry of its own run.
   next design ([dashboard.md](dashboard.md), the instruction line).
 - Moving a row to another section by hand, and learning from it (feedback
   is said in words, not by moving rows).
-- Triage of the *Read* tab.
 - The list's filter (mode / participated / contacts) inside the view: triage
   shows every chat it sorted.
 
 ## Tests
 
 `tests/test_chat_triage.py` (prompt, answer, store, run),
+`tests/test_chat_sweep.py` (the schedule's format, the default, one slot per
+tick, the waiting turns' store across a restart),
 `tests/test_chat_triage_gateway.py` (the endpoints over the real handler:
-scope, spawn flags, follow-up model and companion, freshness, `again`, the
-cross-site and off refusals), `tests/test_webapp_chat_triage.py` (the view).
+scope — read chats in, starred out — spawn flags, the frontier default,
+follow-up model and companion, freshness, `again`, the cross-site and off
+refusals; the sweep: a slot with nothing new makes no call, an urgent turn
+sweeps once it completed and a failed one does not, a `sweep`-timed
+instruction waits and is worked at the sweep with its verdict and word),
+`tests/test_webapp_chat_triage.py` (the view).

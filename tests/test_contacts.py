@@ -666,6 +666,59 @@ def test_instruction(chambers, manifest):
     print("ok test_instruction")
 
 
+def test_instruction_timing(chambers, manifest):
+    """When an instruction is worked (kb:instructionTiming): none filed reads
+    as "arrival" — every instruction written before the field existed is
+    worked as it was — "sweep" is kept in the file and read back, a value
+    that is neither is refused, a spelling it does not read is kept and
+    says nothing, two that disagree read as "arrival", and the CLI sets,
+    shows and clears it."""
+    book = contacts.ContactBook(chambers, manifest)
+    anna = book.create("work", "Anna Muster", [("signal", "+41790000088")],
+                       instruction="Draft a reply.")
+    assert anna["instruction_timing"] is None and contacts.instruction_timing(anna) == "arrival"
+    assert contacts.public(anna)["instruction_timing"] is None
+    path = chambers / anna["path"]
+    assert "instructionTiming" not in path.read_text(encoding="utf-8")
+    anna = book.update(anna["key"], instruction_timing="sweep")
+    assert anna["instruction_timing"] == "sweep" and contacts.instruction_timing(anna) == "sweep"
+    assert '<https://w3id.org/retinue/kb#instructionTiming> "sweep" .' in path.read_text(encoding="utf-8")
+    # Another change leaves it; False leaves it; None clears it.
+    assert book.update(anna["key"], vip=True)["instruction_timing"] == "sweep"
+    assert book.update(anna["key"], instruction="Draft a short reply.")["instruction_timing"] == "sweep"
+    try:
+        book.update(anna["key"], instruction_timing="later")
+        raise AssertionError("accepted a timing that is none")
+    except contacts.ContactError:
+        pass
+    assert book.update(anna["key"], instruction_timing=None)["instruction_timing"] is None
+    assert "instructionTiming" not in path.read_text(encoding="utf-8")
+    # By hand: a spelling this module does not read stays and says nothing;
+    # two that disagree read as arrival (the side that loses nothing).
+    text = path.read_text(encoding="utf-8")
+    subject = f"<{anna['iri']}>"
+    path.write_text(text + f'{subject} <https://w3id.org/retinue/kb#instructionTiming> "Weekly" .\n',
+                    encoding="utf-8")
+    assert book.get(anna["key"])["instruction_timing"] is None
+    book.update(anna["key"], vip=False)
+    assert '"Weekly"' in path.read_text(encoding="utf-8"), "a spelling it does not read is kept"
+    path.write_text(path.read_text(encoding="utf-8")
+                    + f'{subject} <https://w3id.org/retinue/kb#instructionTiming> "sweep" .\n'
+                    + f'{subject} <https://w3id.org/retinue/kb#instructionTiming> "ARRIVAL" .\n',
+                    encoding="utf-8")
+    assert book.get(anna["key"])["instruction_timing"] == "arrival"
+    # A rewrite that sets it replaces every literal it read.
+    book.update(anna["key"], instruction_timing="sweep")
+    text = path.read_text(encoding="utf-8")
+    assert text.count("instructionTiming") == 2 and '"Weekly"' in text and '"ARRIVAL"' not in text, text
+    # Created with one.
+    ben = book.create("work", "Ben Beispiel", instruction="File it.", instruction_timing="sweep")
+    assert book.get(ben["key"])["instruction_timing"] == "sweep"
+    book.delete(ben["key"])
+    book.delete(anna["key"])
+    print("ok test_instruction_timing")
+
+
 def test_written_by_hand_twice(chambers, manifest):
     """Every value the read widened to a spelling of its own, written by hand
     twice: a rewrite takes away only a literal the read took into the record
@@ -828,6 +881,13 @@ def test_cli(chambers, manifest):
     assert run("find", "--name", "roth")[0]["id"] == eva["id"]
     run("find", "--email", "nobody@example.org", code=1)
     upd = run("update", eva["id"], "--add-email", "eva@work.example", "--remove-handle", "whatsapp:+41790000001")
+    timed = run("update", eva["id"], "--instruction", "Draft a reply.", "--instruction-timing", "sweep")
+    assert timed["instruction_timing"] == "sweep", timed
+    assert run("update", eva["id"], "--instruction-timing", "")["instruction_timing"] is None
+    proc = subprocess.run(base[:-1] + ["show", eva["id"]], capture_output=True, text=True, env=env)
+    assert "timing: arrival (none filed)" in proc.stdout, proc.stdout
+    run("update", eva["id"], "--instruction-timing", "later", code=2)
+    run("update", eva["id"], "--no-instruction")
     assert {h["channel"] for h in upd["handles"]} == {"email", "sms"}, upd
     run("add", "--chamber", "elsewhere", "--name", "X", code=2)
     # --vip projects the person's handles into the gate's policy files: her
@@ -947,6 +1007,7 @@ def main():
         test_domains(chambers, manifest)
         test_attention_and_vip(chambers, manifest)
         test_instruction(chambers, manifest)
+        test_instruction_timing(chambers, manifest)
         test_written_by_hand_twice(chambers, manifest)
         test_a_joined_instruction_past_the_limit(chambers, manifest)
         test_cli(chambers, manifest)

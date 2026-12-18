@@ -4,14 +4,23 @@ POST /chats/triage over the real handler, the ledger and SPARQL mock of
 tests/test_chat_mail.py, a fake `claude` for the sorting pass and a stub
 `send_message` for the follow-up turns. Pins:
 
-- a press sorts exactly the chats on the Unread tab, in one tool-less call
-  of the triage model (no tools, no MCP server, no session, away from
-  /workspace), with every chat's text inside its own <chat> element;
+- a press sweeps exactly the Desk — read chats too, never a starred one —
+  in one tool-less call of the triage model (no tools, no MCP server, no
+  session, away from /workspace), with every chat's text inside its own
+  <chat> element; GET /chats/triage says when sweeps run (`sweep`);
 - what the answer said lands per chat with the chat's `inbound_seq`;
 - an action chat gets a follow-up turn in its companion thread, on the
   follow-up model, which pushes nothing, and its reply lands on the entry;
 - a second press sorts nothing that is still fresh; `again` sorts all;
-- a cross-site press is refused, and so is any press with triage off.
+- a cross-site press is refused, and so is any press with triage off;
+- the sweep (docs/chat-triage.md, "When it runs"): the sorting model is the
+  frontier tier, never the router tier; a scheduled slot with nothing new
+  makes no model call, one with something new sorts it; an urgent arrival
+  turn (a VIP's) that completes starts a sweep, which resets the clock; an
+  instructed sender whose instruction is timed `sweep` buys no turn on
+  arrival — the arrival waits, durably, and the next sweep runs its turn by
+  the instruction, with its verdict and triage word, and starts no further
+  sweep.
 
 Standalone (stdlib + the gateway module's own deps):
 
@@ -20,6 +29,7 @@ Standalone (stdlib + the gateway module's own deps):
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -68,7 +78,17 @@ def main() -> int:
         tmp = Path(tmp)
         mail.STATE["ledger"] = tmp / "ledger"
         mail._build_ledger(mail.STATE["ledger"])
-        wg = mail._load_gateway(tmp, sparql.server_address[1])
+        # Both tiers named, no CHAT_TRIAGE_MODEL: the sorting is the
+        # frontier's (issue #505: no fast model sorts).
+        os.environ.pop("CHAT_TRIAGE_MODEL", None)
+        os.environ["RETINUE_ROUTER_MODEL"] = "router-model"
+        os.environ["RETINUE_FRONTIER_MODEL"] = "frontier-tier"
+        try:
+            wg = mail._load_gateway(tmp, sparql.server_address[1])
+        finally:
+            os.environ.pop("RETINUE_ROUTER_MODEL", None)
+            os.environ.pop("RETINUE_FRONTIER_MODEL", None)
+        assert wg.CHAT_TRIAGE_MODEL == "frontier-tier", wg.CHAT_TRIAGE_MODEL
         wg.push_notify.enabled = lambda: False
         wg._run_claude = fake_claude
         wg.send_message = lambda *a, **k: TURNS.append((a, k)) or {
@@ -107,16 +127,32 @@ def main() -> int:
         try:
             chats = list(mail._chats(base).values())
             unread = [c for c in chats if c["list_group"] == "unread"]
-            assert unread, "the fixture ledger has unread chats"
-            # Make one unread chat read, so the scope is visibly the tab's.
-            status, _ = mail._http(base, "POST", "/chats/" + mail._quote(unread[-1]["id"]) + "/read",
+            assert len(unread) >= 3, "the fixture ledger has unread chats"
+            # A read chat is on the Desk and swept as well (issue #505: the
+            # scope is the Desk, no longer the Unread tab) ...
+            read_id = unread[-1]["id"]
+            status, _ = mail._http(base, "POST", "/chats/" + mail._quote(read_id) + "/read",
                                    {"seen": unread[-1]["inbound_seq"]})
             assert status == 200, status
+            # ... a starred one never: it stands outside the sorting.
+            starred_id = unread[0]["id"]
+            status, _ = mail._http(base, "POST", "/chats/" + mail._quote(starred_id) + "/flags",
+                                   {"starred": True})
+            assert status == 200, status
             chats = list(mail._chats(base).values())
-            unread = {c["id"]: c for c in chats if c["list_group"] == "unread"}
+            assert {c["id"]: c for c in chats}[read_id]["list_group"] == "read"
+            # (still named `unread`: the chats a sweep sorts — the Desk.)
+            unread = {c["id"]: c for c in chats
+                      if c["list_group"] in ("unread", "read") and not c["starred"]}
+            assert read_id in unread and starred_id not in unread
 
             status, doc = mail._http(base, "GET", "/chats/triage")
             assert status == 200 and doc["enabled"] and doc["run"] is None and doc["entries"] == {}, doc
+            # When sweeps run: the default schedule, none run yet.
+            sw = doc["sweep"]
+            assert sw["running"] is False and sw["last_at"] is None, sw
+            assert sw["schedule"] == wg.chat_sweep.DEFAULT_SCHEDULE and sw["next_at"], sw
+            assert sw["waiting"] == [], sw
 
             status, doc = mail._http(base, "POST", "/chats/triage", {},
                                      {"Sec-Fetch-Site": "cross-site"})
@@ -128,6 +164,7 @@ def main() -> int:
             wg._TRIAGE.join(15)
             doc = mail._http(base, "GET", "/chats/triage")[1]
             assert doc["run"]["state"] == "done", doc["run"]
+            assert doc["sweep"]["last_at"], "a press is a sweep, and resets its clock"
             entries = doc["entries"]
             assert set(entries) == set(unread), (set(entries), set(unread))
             for cid, e in entries.items():
@@ -305,6 +342,8 @@ def main() -> int:
             wait_for(lambda: not mail._http(base, "GET", "/chats/triage")[1]["busy"], "idle")
             wg._CHAT_STATE.delete(lagging)
 
+            sweep_phase(wg, base, tmp)
+
             # Off is off.
             wg.CHAT_TRIAGE = False
             status, doc = mail._http(base, "POST", "/chats/triage", {})
@@ -318,6 +357,206 @@ def main() -> int:
             sparql.shutdown()
     print("all chat-triage gateway tests passed")
     return 0
+
+
+RAIL = "/internal/chats/inbound"
+AGENT = {"X-Conversation-Backend-Token": "agent-token"}
+
+
+def signal_event(number: str, mid: str, text: str, *, vip=False, instructed=False,
+                 handover=True) -> dict:
+    return {"direction": "in", "channel": "signal", "chat": number, "sender": number,
+            "sender_name": f"Sender {number[-3:]}", "group": False, "message_id": mid,
+            "text": text, "handover": handover,
+            "gate": {"forward": True, "vip": vip, "instructed": instructed, "reason": "open"}}
+
+
+def sweep_phase(wg, base, tmp) -> None:
+    """The sweep: when it runs, what it costs when nothing is new, the
+    urgent turn's sweep, and an instructed arrival that waits for it."""
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo("Europe/Zurich")
+    monday = datetime(2026, 12, 14, tzinfo=tz)  # a Monday
+    # The sorting answers by the fake; the turns are stubs that note their
+    # prompt, and may set a verdict while they run.
+    during: dict = {}
+    turns: list = []
+
+    def turn(prompt, *a, **k):
+        turns.append(prompt)
+        if during.get("fn") and "<user_instruction>" in prompt:
+            during["fn"](prompt)
+        return {"response": "Worked it by the instruction.", "model_name": "stub",
+                "cost_usd": 0.0}
+
+    wg.send_message = turn
+    # Back to the default: no follow-ups (the first phase opted in).
+    wg._TRIAGE.followup_max = 0
+    urgent: list = []
+    # Recorded, not run: an urgent turn's sweep is started off its thread.
+    wg._sweep_request = lambda reason: urgent.append(reason)
+    triage = lambda: mail._http(base, "GET", "/chats/triage")[1]
+    wait_for(lambda: not triage()["busy"], "idle")
+
+    # ── A scheduled slot with nothing new: no model call at all. ──
+    calls = len(CALLS)
+    assert wg._sweep_tick(monday.replace(hour=9, minute=5)) == "skipped"
+    assert len(CALLS) == calls, "nothing new: no model call"
+    assert wg._TRIAGE_STORE.sweep()["slot"] == monday.replace(hour=9).isoformat()
+    assert wg._sweep_tick(monday.replace(hour=9, minute=40)) is None, "the slot is handled"
+    # At night no slot comes due (the 22:00 one was the last).
+    wg._TRIAGE_STORE.set_sweep(slot=monday.replace(hour=22).isoformat())
+    assert wg._sweep_tick((monday + timedelta(days=1)).replace(hour=3)) is None
+    # ── Something new: the next slot sorts it, and only it. ──
+    status, body = mail._http(base, "POST", RAIL, signal_event("+41790000101", "n1", "Hello",
+                                                               handover=False))
+    assert status == 200, body
+    new_chat = "signal:+41790000101"
+    assert wg._sweep_tick((monday + timedelta(days=1)).replace(hour=7, minute=1)) == "swept"
+    wg._TRIAGE.join(15)
+    assert len(CALLS) == calls + 1, "one batch for what was new"
+    assert CALLS[-1]["cmd"][-1].count("<chat n=") == 1, "only the new chat is sorted"
+    assert triage()["entries"][new_chat]["bucket"] in ("action", "archive")
+    assert triage()["sweep"]["last_at"]
+    wait_for(lambda: not triage()["busy"], "idle")
+
+    # ── Every urgent turn also sweeps: a VIP's turn, once it completed. ──
+    status, body = mail._http(base, "POST", RAIL, signal_event("+41790000102", "v1",
+                                                               "Call me", vip=True))
+    assert status == 202 and body.get("job_url"), body
+    done = mail._http(base, "GET", body["job_url"])[1]
+    wait_for(lambda: mail._http(base, "GET", body["job_url"])[1].get("status") == "done",
+             "the VIP's turn")
+    wait_for(lambda: urgent == ["urgent"], "the urgent turn's sweep")
+    assert "<chat n=" not in turns[-1], "the urgent turn is handed no other chat"
+    # The sweep it starts (run here by hand, as _sweep_request would): it
+    # sorts what is new, and resets the clock — the next slot finds nothing.
+    calls = len(CALLS)
+    started = wg._sweep_start("urgent", limit=wg.CHAT_SWEEP_MAX)
+    assert started["started"] and started["total"] == 1, started
+    wg._TRIAGE.join(15)
+    assert len(CALLS) == calls + 1
+    assert wg._TRIAGE_STORE.sweep()["reason"] == "urgent"
+    wait_for(lambda: not triage()["busy"], "idle")
+    assert wg._sweep_tick((monday + timedelta(days=1)).replace(hour=8, minute=1)) == "skipped"
+    assert len(CALLS) == calls + 1, "the next slot spends nothing"
+    # An urgent sweep with nothing new spends nothing either.
+    assert wg._sweep_start("urgent", limit=5).get("nothing_new") is True
+    assert len(CALLS) == calls + 1
+    # A turn that failed starts no sweep.
+    urgent.clear()
+    wg.send_message = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down"))
+    status, body = mail._http(base, "POST", RAIL, signal_event("+41790000102", "v2", "Again",
+                                                               vip=True))
+    wait_for(lambda: mail._http(base, "GET", body["job_url"])[1].get("status") == "error",
+             "the failed turn")
+    time.sleep(0.2)
+    assert urgent == [], "a failed turn starts no sweep"
+    wg.send_message = turn
+
+    # ── An instructed sender timed `sweep`: the arrival waits for it. ──
+    person = wg._CONTACTS.create("private", "Anna Muster", [("signal", "+41790000103")],
+                                 instruction="Draft a reply to every message.",
+                                 instruction_timing="sweep")
+    assert wg.contacts_mod.instruction_timing(person) == "sweep"
+    chat = "signal:+41790000103"
+    turns_before = len(turns)
+    status, body = mail._http(base, "POST", RAIL, signal_event(
+        "+41790000103", "s1", "Kannst du morgen?", instructed=True))
+    assert status == 200 and body["accepted"] is True and "job_url" not in body, body
+    assert body["pushed"] is False, "nothing rings before the turn"
+    time.sleep(0.2)
+    assert len(turns) == turns_before, "no turn on arrival"
+    assert urgent == [], "a waiting arrival is no urgent turn"
+    doc = triage()
+    assert doc["sweep"]["waiting"] == [chat], doc["sweep"]
+    assert chat not in doc["entries"], "New arrivals: no word yet"
+    # Durable: what the next process would read.
+    again = wg.chat_sweep.DeferredTurns(tmp / "chat-state" / "sweep-deferred.json")
+    assert [(c, r["message_id"]) for c, r in again.pending()] == [(chat, "s1")]
+    # A repeated offer of the same message is no second record, and no turn.
+    status, body = mail._http(base, "POST", RAIL, signal_event(
+        "+41790000103", "s1", "Kannst du morgen?", instructed=True))
+    assert status == 200 and len(wg._SWEEP_DEFERRED.pending()) == 1, body
+    # A scheduled sweep with only that waiting is not "nothing new" — but it
+    # sorts nothing either: the run the page shows is not rewritten.
+    assert wg._sweep_has_new([]) is True
+    real_kick = wg._sweep_turns_kick
+    wg._sweep_turns_kick = lambda: None  # the turn is the press's, below
+    try:
+        # (What else came in — the VIP's second message — is sorted first.)
+        wg._sweep_start("schedule", limit=50)
+        wg._TRIAGE.join(15)
+        wait_for(lambda: not triage()["busy"], "idle")
+        run_before = triage()["run"]
+        out = wg._sweep_start("schedule", limit=5)
+    finally:
+        wg._sweep_turns_kick = real_kick
+    assert out.get("turns") is True and not out.get("nothing_new") and not out["started"], out
+    assert triage()["run"] == run_before, "no sorting run for waiting turns alone"
+    # A sorting never sorts the waiting chat: its turn gives the word.
+    assert chat not in {c["id"] for c in wg._sweep_scope(wg._chats_payload()["chats"])}
+
+    # The press runs the waiting turn, by the instruction, with its verdict.
+    def set_verdict(_prompt):
+        status, body = mail._http(base, "POST", "/internal/chats/" + mail._quote(chat) + "/verdict",
+                                  {"importance": 4, "triage": "action",
+                                   "triage_note": "Anna asks about tomorrow."}, AGENT)
+        assert status == 200, body
+
+    during["fn"] = set_verdict
+    status, doc = mail._http(base, "POST", "/chats/triage", {})
+    assert status in (200, 202), (status, doc)
+    wait_for(lambda: not wg._SWEEP_DEFERRED.pending(), "the waiting turn")
+    during["fn"] = None
+    prompt = turns[-1]
+    assert "<user_instruction>" in prompt and "Draft a reply to every message." in prompt
+    assert "Kannst du morgen?" in prompt
+    ins = wg._CHAT_STATE.get(chat).get("instructed") or {}
+    assert ins.get("state") == "done" and ins["verdict"]["importance"] == 4, ins
+    assert ins.get("delivery"), ins
+    e = triage()["entries"][chat]
+    assert e["source"] == "arrival" and e["bucket"] == "action", e
+    assert triage()["sweep"]["waiting"] == []
+    assert urgent == [], "a turn the sweep ran starts no sweep of its own"
+    wg._TRIAGE.join(15)
+    wait_for(lambda: not triage()["sweep"]["running"], "the sweep to be over")
+
+    # Timed `arrival` (and none filed means arrival): worked on arrival.
+    wg._CONTACTS.update(person["key"], instruction_timing="arrival")
+    status, body = mail._http(base, "POST", RAIL, signal_event(
+        "+41790000103", "s2", "Und übermorgen?", instructed=True))
+    assert status == 202 and body.get("job_url"), body
+    wait_for(lambda: mail._http(base, "GET", body["job_url"])[1].get("status") == "done",
+             "the arrival-timed turn")
+    assert not wg._SWEEP_DEFERRED.pending()
+    # A VIP is always worked on arrival, whatever the timing says.
+    wg._CONTACTS.update(person["key"], instruction_timing="sweep", vip=True)
+    status, body = mail._http(base, "POST", RAIL, signal_event(
+        "+41790000103", "s3", "Dringend", vip=True, instructed=True))
+    assert status == 202 and body.get("job_url"), body
+    wait_for(lambda: mail._http(base, "GET", body["job_url"])[1].get("status") == "done",
+             "the VIP's turn")
+    assert not wg._SWEEP_DEFERRED.pending()
+
+    # No schedule: a `sweep` timing is worked on arrival (nothing would come
+    # to work it), and the payload says so.
+    wg._CONTACTS.update(person["key"], vip=False)
+    rules = wg.CHAT_SWEEP_RULES
+    wg.CHAT_SWEEP_RULES = []
+    try:
+        assert triage()["sweep"]["next_at"] is None and triage()["sweep"]["schedule"] == "off"
+        assert wg._sweep_tick() is None
+        status, body = mail._http(base, "POST", RAIL, signal_event(
+            "+41790000103", "s4", "Ohne Zeitplan", instructed=True))
+        assert status == 202 and body.get("job_url"), body
+        wait_for(lambda: mail._http(base, "GET", body["job_url"])[1].get("status") == "done",
+                 "the turn without a schedule")
+    finally:
+        wg.CHAT_SWEEP_RULES = rules
+    wait_for(lambda: not triage()["busy"], "idle")
+    print("sweep phase passed")
 
 
 if __name__ == "__main__":

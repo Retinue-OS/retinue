@@ -375,10 +375,13 @@ Messenger chats (the deterministic chat mirror; see scripts/chat_state.py):
   POST /contacts                      -> create a contact: {chamber, name,
                                          handles: [{channel, handle}],
                                          sphere?, tags?, importance?,
-                                         permits?, vip?, instruction?}.
+                                         permits?, vip?, instruction?,
+                                         instruction_timing?}.
   POST /contacts/<id>                 -> change one: {name?, sphere?, tags?,
                                          importance?, permits?: [mode], vip?,
                                          instruction? ("" removes it),
+                                         instruction_timing? ("arrival" |
+                                         "sweep"; null: none filed),
                                          add?: [handle], remove?: [handle]}.
   POST /chats/<id>/delete             -> erase the chat for good: its ledger
                                          records and media (via every inbox
@@ -571,6 +574,7 @@ from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
+from concurrent.futures import ThreadPoolExecutor
 from markdown_it import MarkdownIt
 from requester_identity import normalize_requester_identity
 import attention as attention_policy
@@ -585,6 +589,7 @@ import claude_auth
 import agent_models
 import content_policy
 import chat_state as chat_state_mod
+import chat_sweep
 import chat_triage
 import contacts as contacts_mod
 import dictation_vocabulary
@@ -12148,13 +12153,15 @@ def _instruction_brief(briefed: list[dict], chat_id: str, mail: bool = False) ->
 # "Arrival turns"): the Chats page's Triage lists the chat by it and spends
 # no second judgement on it until a newer message arrives.
 _TRIAGE_SCALE = (
-    "The triage word says how the Chats page's Triage lists this chat, so "
-    "the user's next sort spends no second judgement on it: `action` — the "
-    "user should do or decide something (answer, pay, sign, confirm, meet a "
-    "deadline; also when you staged a reply that still needs their send "
-    "press); `archive` — nothing to do, worth keeping; `delete` — nothing to "
-    "do, nothing worth keeping, for advertising and automated notices only. "
-    "Deleting erases the WHOLE chat, not this message: never give `delete` "
+    "The triage word says where the Conversations page proposes this chat, "
+    "so the next sweep spends no second judgement on it: `action` — Needs "
+    "you: the user should do or decide something (answer, pay, sign, "
+    "confirm, meet a deadline; also when you staged a reply that still needs "
+    "their send press); `archive` — proposed for the Shelf: nothing to do, "
+    "worth keeping; `delete` — proposed for the Bin: nothing to do, nothing "
+    "worth keeping, for advertising and automated notices only. Nothing is "
+    "moved by your word — the user decides — but the Bin takes the WHOLE "
+    "chat, not this message: never give `delete` "
     "for a chat with a person (a contact, a one-to-one messenger chat, anyone "
     "the user has written to) — a thank-you that needs nothing is `archive`; "
     "the gateway turns such a `delete` into `archive` anyway. The --triage-note is one short sentence for "
@@ -12884,7 +12891,8 @@ def _start_chat_arrival_turn(chat_id: str, entry: dict, *,
                              files=None, person: dict | None = None,
                              vip: bool = True, ring: dict | None = None,
                              told: bool = False, again: bool = False,
-                             seq: int | None = None) -> str | None:
+                             seq: int | None = None, stored_files: list | None = None,
+                             swept: bool = False) -> str | None:
     """Queue a companion turn for one arrival; return its job path, or None.
 
     None is the caller's cue that this rail did not take the message, so the
@@ -12910,7 +12918,12 @@ def _start_chat_arrival_turn(chat_id: str, entry: dict, *,
     handle that is done, and the mail is accepted as it is. ``told`` marks
     such a turn for a message the user already knows of (the first turn's
     failure rang it, or they have read past it): no ring waits, and the turn
-    learns that its verdict records."""
+    learns that its verdict records.
+
+    ``stored_files`` are files stored already (_store_message_files) — an
+    arrival that waited for the sweep stored its own when it landed — and
+    ``swept`` marks a turn the sweep starts (_sweep_turns), which starts no
+    sweep when it ends (_sweep_after_turn)."""
     if not CHAT_ARRIVAL_TURNS:
         return None
     message_id = str(entry.get("message_id") or "")
@@ -12970,7 +12983,7 @@ def _start_chat_arrival_turn(chat_id: str, entry: dict, *,
         return None
     # The message's own attachments, materialized in this container so the turn
     # can open them — the same path a forwarded triage message takes.
-    stored = _store_message_files(files) if files else []
+    stored = list(stored_files or []) + (_store_message_files(files) if files else [])
     arrival = {
         "who": entry.get("sender_name") or entry.get("sender") or "",
         "handle": entry.get("sender") or "",
@@ -12979,6 +12992,8 @@ def _start_chat_arrival_turn(chat_id: str, entry: dict, *,
         "vip": bool(vip),
         "seq": seq,
     }
+    if swept:
+        arrival["swept"] = True
     if mail:
         # What a mail says of itself beyond its text, for the block the
         # turn's instruction quotes it in (_mail_arrival_quote) — and how
@@ -13208,6 +13223,10 @@ def _chat_arrival_worker(chat_id: str, cid: str, worker: object = None) -> None:
                 _arrival_gave_up(live, cid, attempts, "the turn did not complete")
             else:
                 _finish_job(job_id, status="error", error=error)
+        # Every urgent turn also sweeps (docs/chat-triage.md, "When it
+        # runs"): once this one has completed, never before it.
+        if ok:
+            _sweep_after_turn(arrivals)
 
 
 def _instructed_person(channel: str, handle: str | None) -> dict | None:
@@ -17181,11 +17200,13 @@ def _mail_trim_parse(answer: str) -> list | None:
 
 
 # ── Chat triage (docs/chat-triage.md) ─────────────────────────────────────────
-# The Chats page's Triage button sorts the unread chats into "action", "no
-# action — archive" and "no action — delete". Only the user's press starts a
-# run: there is no schedule, and an arrival never spends a turn on it. Many
-# chats go into one call of a fast model (the router tier unless one is named)
-# — that is where the saving is, against a turn per message. Each chat put
+# The sweep sorts the conversations on the Desk into "action" (Needs you),
+# "archive" (proposed for the Shelf) and "delete" (proposed for the Bin). It
+# runs on the Triage press, on CHAT_SWEEP_SCHEDULE and after every urgent
+# arrival turn (the sweep block below); an arrival never sorts by itself. Many
+# chats go into one tool-less call of the frontier tier — no fast model sorts
+# (issue #505) — and that is where the saving is, against a turn per message.
+# Each chat put
 # under action is then handed to a follow-up turn in its companion thread, on
 # the frontier tier, which writes Ara's note and stages a reply where one is
 # wanted; the sorted lists are shown while those still work. The pass itself
@@ -17194,14 +17215,19 @@ def _mail_trim_parse(answer: str) -> list | None:
 # for the user, and is told to send, archive and queue nothing.
 CHAT_TRIAGE = os.environ.get("CHAT_TRIAGE", "1").strip().lower() not in (
     "0", "false", "no", "off")
+# The frontier tier, never the router tier or a fast model (issue #505): the
+# sorting decides what the user sees first. Empty (an untiered deployment
+# with no model pinned): claude's own default, as every other turn there.
 CHAT_TRIAGE_MODEL = (os.environ.get("CHAT_TRIAGE_MODEL", "").strip()
-                     or ROUTER_MODEL or CLAUDE_MODEL or "haiku")
+                     or FRONTIER_MODEL or CLAUDE_MODEL)
 # Empty (and no frontier tier): the companion thread's own model.
 CHAT_TRIAGE_FOLLOWUP_MODEL = (os.environ.get("CHAT_TRIAGE_FOLLOWUP_MODEL", "").strip()
                               or FRONTIER_MODEL)
 CHAT_TRIAGE_BATCH = max(1, int(os.environ.get("CHAT_TRIAGE_BATCH", "12")))
 CHAT_TRIAGE_CONCURRENCY = max(1, int(os.environ.get("CHAT_TRIAGE_CONCURRENCY", "4")))
-CHAT_TRIAGE_TIMEOUT = float(os.environ.get("CHAT_TRIAGE_TIMEOUT", "180"))
+# A frontier call over a batch of twelve chats takes longer than a fast
+# model's did.
+CHAT_TRIAGE_TIMEOUT = float(os.environ.get("CHAT_TRIAGE_TIMEOUT", "300"))
 # Off by default (0): a follow-up is a full-tool turn on a correspondent's
 # words, and nothing in the backend yet holds that turn to "send nothing,
 # change no flag" — only its prompt does (docs/chat-triage.md, "Follow-ups
@@ -17212,13 +17238,13 @@ CHAT_TRIAGE_FOLLOWUP_CONCURRENCY = max(1, int(os.environ.get(
 
 
 def _triage_classify(prompt: str) -> str | None:
-    """One batch through the fast model: its answer text, or None for a
+    """One batch through the sorting model: its answer text, or None for a
     call that gave none. Spawned as the mail trim's turn is — no tools, no
     MCP server, no session kept, away from /workspace — since every word of
     the prompt but the instruction is a correspondent's."""
     cmd = [
         "claude", "-p", "--output-format=json",
-        "--model", CHAT_TRIAGE_MODEL,
+        *(["--model", CHAT_TRIAGE_MODEL] if CHAT_TRIAGE_MODEL else []),
         "--no-session-persistence",
         "--allowed-tools", "",
         "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
@@ -17325,7 +17351,9 @@ def _triage_payload() -> dict:
     doc = _TRIAGE_STORE.snapshot()
     return {"enabled": CHAT_TRIAGE, "running": _TRIAGE.running, "busy": _TRIAGE.busy,
             "model": CHAT_TRIAGE_MODEL, "run": doc.get("run"),
-            "entries": doc.get("entries") or {}, "notes": doc.get("notes") or []}
+            "entries": doc.get("entries") or {}, "notes": doc.get("notes") or [],
+            # The sweeps: when they run (docs/chat-triage.md, "When it runs").
+            "sweep": _sweep_payload()}
 
 
 def _triage_replied(chat: dict) -> str | None:
@@ -17342,10 +17370,12 @@ def _triage_replied(chat: dict) -> str | None:
 
 
 def _triage_start(again: bool, feedback=None) -> tuple[int, dict]:
-    """Start a run over the unread chats (POST /chats/triage): 202 with the
-    run started, 200 while one is already running (that run's state).
+    """A sweep now, on the user's press (POST /chats/triage): the Desk's
+    chats with no fresh sorting, and the instructed turns waiting for a
+    sweep (_sweep_start). 202 with the run started, 200 while one is already
+    running (that run's state).
     ``feedback`` is a note from the user on how to sort: saved for every
-    run from now on, and the run it comes with sorts every unread chat again
+    run from now on, and the run it comes with sorts every Desk chat again
     (``again``) — but one an arrival turn judged — so the note applies to
     all of them. A note is saved even
     while a run is busy; the answer then says no run started."""
@@ -17366,25 +17396,463 @@ def _triage_start(again: bool, feedback=None) -> tuple[int, dict]:
         except ValueError as exc:
             return 400, {"error": str(exc)}
         again = True
-    if not _TRIAGE.running:
-        # Only the entries of chats that are really gone: deleted (no state
-        # document any more) or merged into another. A chat that is missing
-        # from this one list is not gone — the life store may be serving an
-        # older index for minutes after a restart (a resumed blue-green
-        # slot), and pruning by the list alone then erased every arrival
-        # turn's word for the chats that index did not have yet, so the next
-        # press judged them again and overruled the turn. The test runs under
-        # the store's lock, so an arrival's word written meanwhile is judged
-        # too (exists() is a stat and takes no lock of its own).
-        merged_away = _CHAT_STATE.merged_away()
-        listed = {c["id"] for c in chats}
-        _TRIAGE_STORE.prune(lambda cid: cid in listed or (
-            cid not in merged_away and _CHAT_STATE.exists(cid)))
-    scope = [{"id": c["id"], "seq": c.get("inbound_seq"), "replied": _triage_replied(c),
-              "protected": bool(c.get("protected"))}
-             for c in chats if c.get("list_group") == "unread"]
-    started = _TRIAGE.start(scope, again=again)
+    # The scope is the Desk, read chats included (_sweep_scope); the prune
+    # there drops only the entries of chats that are really gone (_sweep_prune).
+    started = _sweep_start("press", again=again, chats=chats)
     return (202 if started.get("started") else 200), {**started, **_triage_payload()}
+
+
+# ── The sweep (docs/chat-triage.md, "When it runs") ─────────────────────────
+# A sweep sorts every Desk conversation whose sorting is missing or stale
+# (the tool-less pass above, on the frontier tier) and runs the turns of the
+# instructed senders whose instruction is timed `sweep`, which wait for it
+# (kb:instructionTiming, docs/contacts.md). It runs:
+#
+# - on the Triage press (POST /chats/triage), whatever the hour;
+# - on CHAT_SWEEP_SCHEDULE (scripts/chat_sweep.py; RETINUE_DISPLAY_TZ), where
+#   a slot with nothing new since the last sweep costs nothing — no model
+#   call is made;
+# - after every urgent arrival turn — a VIP's, or an instruction timed
+#   `arrival` — once that turn is over, at any hour. The urgent turn is never
+#   held for it, and it is never handed the other chats: it holds tools, and
+#   their words are strangers'. The sweep it starts is the tool-less pass.
+#
+# A sweep only proposes: nothing is moved, archived or binned by it.
+CHAT_SWEEP_SCHEDULE_TEXT = os.environ.get("CHAT_SWEEP_SCHEDULE", chat_sweep.DEFAULT_SCHEDULE)
+try:
+    CHAT_SWEEP_RULES = chat_sweep.parse_schedule(CHAT_SWEEP_SCHEDULE_TEXT)
+except ValueError as _exc:
+    print(f"[web-gateway] CHAT_SWEEP_SCHEDULE is not a schedule ({_exc}); "
+          f"using the default {chat_sweep.DEFAULT_SCHEDULE!r}", flush=True)
+    CHAT_SWEEP_SCHEDULE_TEXT = chat_sweep.DEFAULT_SCHEDULE
+    CHAT_SWEEP_RULES = chat_sweep.parse_schedule(CHAT_SWEEP_SCHEDULE_TEXT)
+# How many chats one automatic sweep (the schedule, an urgent turn) sorts at
+# most, the newest first; the rest are still new at the next slot. Bounds the
+# first sweeps after a deployment, which meet every read chat never sorted.
+# The press sorts them all.
+CHAT_SWEEP_MAX = max(1, int(os.environ.get("CHAT_SWEEP_MAX", "96")))
+# Instructed turns a sweep runs at once (each a full companion turn), and how
+# many times one waiting arrival is tried before it is given up on.
+CHAT_SWEEP_TURN_CONCURRENCY = max(1, int(os.environ.get("CHAT_SWEEP_TURN_CONCURRENCY", "2")))
+CHAT_SWEEP_TURN_ATTEMPTS = 3
+# How long a sweep that found the sorting busy waits for it before it gives
+# up (the next slot sweeps then).
+CHAT_SWEEP_FOLLOW_WAIT = 3600.0
+CHAT_SWEEP_TICK_SECONDS = 30.0
+
+# The instructed arrivals that wait for the sweep, durably: accepted on
+# arrival, so nothing else remembers them across a restart.
+_SWEEP_DEFERRED = chat_sweep.DeferredTurns(CHAT_STATE_DIR / "sweep-deferred.json")
+_sweep_lock = threading.Lock()
+# turns: the thread running waiting turns; inflight: (chat, key) of records
+# whose turn this process started and has not seen end; follow: a sweep that
+# found the sorting busy and runs once it is free.
+_sweep_state: dict = {"turns": None, "inflight": set(), "follow": None}
+
+
+def _sweep_timing_allows() -> bool:
+    """Whether an instruction may wait for the sweep: only where sweeps run
+    by themselves. With the sorting off or no schedule nothing would come to
+    work it, so a `sweep` timing is worked on arrival then."""
+    return CHAT_TRIAGE and bool(CHAT_SWEEP_RULES) and CHAT_ARRIVAL_TURNS
+
+
+def _sweep_defer(chat_id: str, entry: dict, files, person: dict | None, *, mail: bool,
+                 quiet: bool, again: bool, untold: bool, seq: int | None,
+                 read_seq) -> bool:
+    """An instructed arrival (not a VIP's) whose instruction is timed
+    `sweep`: owe it a turn at the next sweep instead of one now. True where
+    it is owed (now, or already — a repeated offer), False where it is to be
+    worked now as ever (the timing is `arrival`, sweeps do not run by
+    themselves, or the record could not be written).
+
+    What the arrival turn would have been started with is kept, and what
+    its ring needs: the read count at arrival, so a user who reads the chat
+    before the sweep is not rung for it (_instructed_read_since). A mail
+    stays owed on the chat's state meanwhile (chat_state.owes): it is told
+    when that ring goes out, as for a turn started on arrival."""
+    if person is None or contacts_mod.instruction_timing(person) != "sweep":
+        return False
+    if not _sweep_timing_allows():
+        return False
+    mid = str(entry.get("message_id") or "")
+    if mid and not _SWEEP_DEFERRED.has(chat_id, mid):
+        with _chat_turns_lock:
+            if (chat_id, mid) in _CHAT_ARRIVAL_JOBS:
+                # A repeat of a message whose turn this process has started
+                # already (the sweep's own, or one from before the timing
+                # changed): its handle answers for it, as for any repeat —
+                # a mail's failed turn is retried there.
+                return False
+    waits = not quiet
+    ring = waits and (not again or untold)
+    record = {
+        "message_id": entry.get("message_id"),
+        "entry": {k: v for k, v in entry.items() if k != "chat_id"},
+        "files": _store_message_files(files) if files else [],
+        "seq": seq, "read_seq": int(read_seq or 0),
+        "ring": bool(ring), "told": bool(waits and not ring), "mail": bool(mail),
+        "at": chat_state_mod.iso_z(),
+    }
+    try:
+        added = _SWEEP_DEFERRED.add(chat_id, record)
+    except OSError as exc:
+        print(f"[web-gateway] sweep: could not keep the arrival in {chat_id} for the sweep "
+              f"({exc}); working it now", flush=True)
+        return False
+    if added:
+        print(f"[web-gateway] sweep: an instructed arrival in {chat_id} waits for the "
+              "next sweep", flush=True)
+    return True
+
+
+def _sweep_scope(chats: list[dict]) -> list[dict]:
+    """The chats a sweep sorts: the Desk — not archived, not binned, read or
+    unread — but a starred chat (it stands outside the sorting), a chat that
+    waits on the other side (the user wrote last: the Shelf, until an
+    answer comes or the date it was expected by passes), and a chat whose
+    instructed arrival waits for this sweep's turn (that turn gives its
+    word). Newest first, as the list is."""
+    waiting = _SWEEP_DEFERRED.chats()
+    return [{"id": c["id"], "seq": c.get("inbound_seq"), "replied": _triage_replied(c),
+             "protected": bool(c.get("protected"))}
+            for c in chats
+            if c.get("list_group") in ("unread", "read") and not c.get("archived")
+            and not c.get("binned_at") and not c.get("starred") and not c.get("waiting")
+            and c["id"] not in waiting]
+
+
+def _sweep_unsorted(scope: list[dict]) -> bool:
+    """Whether a chat in scope has something no sorting has looked at."""
+    return any(chat_triage.is_new(_TRIAGE_STORE.entry(c["id"]), c.get("seq"), c.get("replied"))
+               for c in scope)
+
+
+def _sweep_has_new(scope: list[dict]) -> bool:
+    """Whether a sweep has anything to do: an instructed arrival waits, or a
+    chat in scope has something no sorting has looked at."""
+    return bool(_SWEEP_DEFERRED.chats()) or _sweep_unsorted(scope)
+
+
+def _sweep_prune(chats: list[dict]) -> None:
+    """Drop the entries of chats that are really gone: deleted (no state
+    document any more) or merged into another. A chat that is missing from
+    this one list is not gone — the life store may be serving an older index
+    for minutes after a restart (a resumed blue-green slot), and pruning by
+    the list alone then erased every arrival turn's word for the chats that
+    index did not have yet, so the next press judged them again and
+    overruled the turn. The test runs under the store's lock, so an
+    arrival's word written meanwhile is judged too (exists() is a stat and
+    takes no lock of its own)."""
+    merged_away = _CHAT_STATE.merged_away()
+    listed = {c["id"] for c in chats}
+    _TRIAGE_STORE.prune(lambda cid: cid in listed or (
+        cid not in merged_away and _CHAT_STATE.exists(cid)))
+
+
+def _sweep_start(reason: str, *, again: bool = False, limit: int | None = None,
+                 chats: list[dict] | None = None) -> dict:
+    """Run a sweep: the waiting instructed turns (in the background) and the
+    sorting over the Desk. Returns what TriageRunner.start says (``started``
+    False while a sorting or its follow-ups are still busy — a scheduled or
+    urgent sweep then runs once they are over). Raises where the chat list
+    cannot be read."""
+    turns = bool(_SWEEP_DEFERRED.chats())
+    _sweep_turns_kick()
+    if not CHAT_TRIAGE:
+        return {"started": False, "disabled": True, "turns": turns}
+    if chats is None:
+        chats = _chats_payload()["chats"]
+    if not _TRIAGE.running:
+        _sweep_prune(chats)
+    scope = _sweep_scope(chats)
+    if reason != "press" and not _TRIAGE.busy and not _sweep_unsorted(scope):
+        # Nothing to sort: the clock is reset, and nothing is spent — not
+        # even the run record the page shows is rewritten. (Waiting
+        # instructed turns, if any, were started above.)
+        _TRIAGE_STORE.set_sweep(last_at=chat_state_mod.iso_z(), reason=reason)
+        return {"started": False, "total": 0, "nothing_new": not turns, "turns": turns}
+    # Follow-ups (off by default) only for the press: they are full-tool
+    # turns on a correspondent's words, which only the user's press buys.
+    started = _TRIAGE.start(scope, again=again, limit=limit,
+                            followups=reason == "press")
+    if started.get("started"):
+        _TRIAGE_STORE.set_sweep(last_at=chat_state_mod.iso_z(), reason=reason)
+    elif reason != "press":
+        _sweep_follow(reason)
+    return started
+
+
+def _sweep_follow(reason: str) -> None:
+    """A sweep that found the sorting busy runs once it is free — one such
+    wait at a time, whatever asked for it."""
+    with _sweep_lock:
+        t = _sweep_state.get("follow")
+        if t is not None and t.is_alive():
+            return
+
+        def wait_then_sweep() -> None:
+            deadline = time.time() + CHAT_SWEEP_FOLLOW_WAIT
+            while _TRIAGE.busy and time.time() < deadline:
+                time.sleep(2)
+            try:
+                _sweep_start(reason, limit=CHAT_SWEEP_MAX)
+            except Exception as exc:  # noqa: BLE001 - the next slot tries again
+                print(f"[web-gateway] sweep ({reason}) failed ({exc!r})", flush=True)
+
+        t = threading.Thread(target=wait_then_sweep, name="chat-sweep-follow", daemon=True)
+        _sweep_state["follow"] = t
+    t.start()
+
+
+def _sweep_request(reason: str) -> None:
+    """Start a sweep off the caller's thread (an urgent turn that just
+    ended); a failure is logged, never raised."""
+    def run() -> None:
+        try:
+            _sweep_start(reason, limit=CHAT_SWEEP_MAX)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[web-gateway] sweep ({reason}) failed ({exc!r})", flush=True)
+
+    threading.Thread(target=run, name="chat-sweep", daemon=True).start()
+
+
+def _sweep_after_turn(arrivals: list[dict]) -> None:
+    """Every urgent turn also sweeps: an arrival turn started on arrival — a
+    VIP's, or an instruction timed `arrival` — that is over starts a sweep
+    now, at any hour. A turn the sweep itself started (``swept``) does not.
+    The sweep resets the clock: the next scheduled slot then finds nothing
+    new, unless something came in since, and costs nothing."""
+    if any(not a.get("swept") for a in arrivals):
+        _sweep_request("urgent")
+
+
+def _sweep_turns_kick() -> None:
+    """Start the thread that runs the waiting instructed turns, unless one
+    runs or none waits."""
+    with _sweep_lock:
+        t = _sweep_state.get("turns")
+        if t is not None and t.is_alive():
+            return
+        todo = [(cid, r) for cid, r in _SWEEP_DEFERRED.pending()
+                if (cid, r["key"]) not in _sweep_state["inflight"]]
+        if not todo:
+            return
+        t = threading.Thread(target=_sweep_turns, args=(todo,), name="chat-sweep-turns",
+                             daemon=True)
+        _sweep_state["turns"] = t
+    t.start()
+
+
+def _sweep_turns(todo: list[tuple[str, dict]]) -> None:
+    """Run the waiting instructed turns, chat by chat, a few at once: each
+    chat's arrivals are queued together, so its worker takes them in one
+    turn where they share a brief (_chat_arrival_worker)."""
+    by_chat: dict[str, list[dict]] = {}
+    for cid, record in todo:
+        by_chat.setdefault(cid, []).append(record)
+    with ThreadPoolExecutor(max_workers=CHAT_SWEEP_TURN_CONCURRENCY,
+                            thread_name_prefix="chat-sweep-turn") as pool:
+        for _ in pool.map(lambda item: _sweep_chat_turns(*item), by_chat.items()):
+            pass
+
+
+def _sweep_chat_turns(chat_id: str, records: list[dict]) -> None:
+    """One chat's waiting arrivals: start their turns, wait for them, and
+    settle the records — done ones leave the store; a failed one is tried
+    again at the next sweep (its ring went out by the failure rule, so the
+    retry rings nothing), up to CHAT_SWEEP_TURN_ATTEMPTS."""
+    started: list[tuple[dict, str]] = []
+    for record in records:
+        key = record["key"]
+        with _sweep_lock:
+            _sweep_state["inflight"].add((chat_id, key))
+        try:
+            job_url = _sweep_start_turn(chat_id, record)
+        except Exception as exc:  # noqa: BLE001 - one record must not sink the rest
+            print(f"[web-gateway] sweep: the turn for {chat_id} could not start ({exc!r})",
+                  flush=True)
+            _sweep_turn_failed(chat_id, record, "the turn could not start", rang=False)
+            job_url = None
+        if job_url is None:
+            with _sweep_lock:
+                _sweep_state["inflight"].discard((chat_id, key))
+            continue
+        if job_url == "":
+            with _sweep_lock:
+                _sweep_state["inflight"].discard((chat_id, key))
+            _SWEEP_DEFERRED.remove(chat_id, key)
+            continue
+        started.append((record, job_url))
+    for record, job_url in started:
+        key = record["key"]
+        job_id = job_url.rsplit("/", 1)[-1]
+        # The worker finishes every job it is handed (_chat_arrival_worker),
+        # and the instruction's own timeout has rung the message long before
+        # a turn could run this long; a job the store no longer holds ends
+        # the wait as a failure.
+        job = _get_job(job_id)
+        while job is not None and job.get("status") == "pending":
+            time.sleep(1)
+            job = _get_job(job_id)
+        if job is not None and job.get("status") == "done":
+            _SWEEP_DEFERRED.remove(chat_id, key)
+        else:
+            _sweep_turn_failed(chat_id, record, "the turn did not complete")
+        with _sweep_lock:
+            _sweep_state["inflight"].discard((chat_id, key))
+
+
+def _sweep_turn_failed(chat_id: str, record: dict, why: str, *, rang: bool = True) -> None:
+    """A waiting arrival's turn failed (or could not start): its ring went
+    out by the failure rule, so a retry is told the user knows — unless a
+    mail's ring could not go out and is still owed (chat_state.owes); and
+    after CHAT_SWEEP_TURN_ATTEMPTS it is given up on (a ring still owed then
+    goes out by the failure rule, so no message is swallowed)."""
+    live = _live_chat(chat_id)
+    mid = str(record.get("message_id") or "") or None
+    if record.get("mail") and record.get("ring"):
+        rang = not _arrival_untold(_CHAT_STATE.get(live), mid, record.get("seq"))
+    attempts = int(record.get("attempts") or 0) + 1
+    if attempts >= CHAT_SWEEP_TURN_ATTEMPTS:
+        print(f"[web-gateway] sweep: the turns for an arrival in {chat_id} gave up after "
+              f"{attempts} attempts ({why})", flush=True)
+        if record.get("ring") and not rang:
+            _instructed_deliver({"chat_id": live, "entry": dict(record["entry"], chat_id=live),
+                                 "inbound_seq": record.get("seq"), "message_id": mid},
+                                None, why, note=False)
+        _SWEEP_DEFERRED.remove(chat_id, record["key"])
+        return
+    fields = {"attempts": attempts}
+    if rang and record.get("ring"):
+        fields.update(ring=False, told=True)
+    _SWEEP_DEFERRED.update(chat_id, record["key"], **fields)
+
+
+def _sweep_start_turn(chat_id: str, record: dict) -> str | None:
+    """Start the turn one waiting arrival is owed: the job path; "" where
+    nothing is owed any more (the chat or the message is gone, or the
+    instruction was taken away and the message was delivered as anyone's);
+    None where it could not start (retried at the next sweep)."""
+    live = _live_chat(chat_id)
+    mid = str(record.get("message_id") or "") or None
+    if (not _CHAT_STATE.exists(live)
+            or (mid and _chat_record_erased(live, message_id=mid))):
+        return ""
+    entry = dict(record["entry"], chat_id=live)
+    doc = _CHAT_STATE.get(live)
+    if record.get("mail") and chat_state_mod.turn_done(doc, mid):
+        # Its turn completed before a restart that came before this record
+        # could be dropped: nothing more is owed but, where it could not go
+        # out, its ring.
+        if _arrival_untold(doc, mid, record.get("seq")):
+            _instructed_deliver({"chat_id": live, "entry": entry,
+                                 "inbound_seq": record.get("seq"), "message_id": mid},
+                                None, "the turn it waited on is over", note=False)
+        return ""
+    channel = (chat_state_mod.split_chat_id(live) or ("",))[0]
+    mail = bool(record.get("mail"))
+    # The place the arrival has in the chat's count now (a merge renumbers).
+    seq = chat_state_mod.recent_place(doc, mid) or record.get("seq")
+    # The instruction as it stands now: the user may have changed it since.
+    person = _instructed_person(channel, entry.get("gate_sender") if mail else entry.get("sender"))
+    if person is None:
+        # No instruction any more: the message is delivered as anyone's, if
+        # its ring was still owed and the user has not read past it since,
+        # and no turn runs.
+        seen = _instructed_read_since(doc, {"entry": entry, "inbound_seq": seq,
+                                            "read_seq": int(record.get("read_seq") or 0)})
+        if record.get("ring") and not doc.get("muted") and not seen:
+            decision, _item = _attention_arrive_chat(live, doc, entry, None, attended=seq)
+            if decision["deliver"] == "push" or (not ATTENTION_PUSH_GATE and not mail):
+                _chat_push_notification(live, doc, entry,
+                                        urgency="high" if decision["deliver"] == "push" else None)
+        _arrival_told(live, mid)
+        return ""
+    ring = ({"read_seq": int(record.get("read_seq") or 0), "inbound_seq": seq}
+            if record.get("ring") else None)
+    if mid and int(record.get("attempts") or 0) > 0:
+        # A retry mints a fresh handle: the failed one is this sweep's to
+        # replace, not an answer to the message.
+        with _chat_turns_lock:
+            _CHAT_ARRIVAL_JOBS.pop((live, mid), None)
+    job_url = _start_chat_arrival_turn(
+        live, entry, person=person, vip=False, ring=ring, told=bool(record.get("told")),
+        again=False, seq=seq, stored_files=record.get("files") or [], swept=True)
+    if job_url is None:
+        if ring is not None:
+            _instructed_deliver({"chat_id": live, "entry": entry, "inbound_seq": seq,
+                                 "message_id": mid}, None, "no turn could be started",
+                                note=False)
+        _sweep_turn_failed(chat_id, record, "no turn could be started", rang=ring is not None)
+    return job_url
+
+
+def _sweep_now_local() -> datetime:
+    return datetime.now(_display_tz())
+
+
+def _sweep_next_at(now: datetime | None = None) -> str | None:
+    slot = chat_sweep.next_slot(CHAT_SWEEP_RULES, now or _sweep_now_local())
+    return slot.isoformat() if slot else None
+
+
+def _sweep_payload() -> dict:
+    """GET /chats/triage's `sweep`: whether one runs, when the last ran, the
+    next scheduled slot (null: no schedule) and the schedule as configured."""
+    rec = _TRIAGE_STORE.sweep()
+    with _sweep_lock:
+        t = _sweep_state.get("turns")
+        turns = t is not None and t.is_alive()
+    return {"running": bool(_TRIAGE.running or turns), "last_at": rec.get("last_at"),
+            "next_at": _sweep_next_at(),
+            "schedule": CHAT_SWEEP_SCHEDULE_TEXT if CHAT_SWEEP_RULES else "off",
+            # The chats whose instructed arrival waits for the next sweep's
+            # turn (shown under New arrivals until it has given its word).
+            "waiting": sorted(_SWEEP_DEFERRED.chats())}
+
+
+def _sweep_tick(now: datetime | None = None) -> str | None:
+    """The schedule's clock: at a slot not handled yet, sweep — unless
+    nothing is new since the last sweep, when the slot is handled with no
+    model call at all. Returns what it did ("swept", "skipped", or None for
+    no slot due). The slot is noted before anything runs, so a sweep that
+    fails is not retried every tick until the next slot."""
+    if not CHAT_SWEEP_RULES:
+        return None
+    now = now or _sweep_now_local()
+    handled = _sweep_slot_parse(_TRIAGE_STORE.sweep().get("slot"))
+    slot = chat_sweep.due(CHAT_SWEEP_RULES, now, handled)
+    if slot is None:
+        return None
+    _TRIAGE_STORE.set_sweep(slot=slot.isoformat())
+    if not CHAT_TRIAGE:
+        _sweep_turns_kick()
+        return "skipped"
+    started = _sweep_start("schedule", limit=CHAT_SWEEP_MAX)
+    if started.get("nothing_new"):
+        return "skipped"
+    print(f"[web-gateway] sweep: the {slot.strftime('%a %H:%M')} slot "
+          f"({started.get('total', 0)} to sort)", flush=True)
+    return "swept"
+
+
+def _sweep_slot_parse(value) -> datetime | None:
+    """A stored slot (ISO with its offset) as an aware datetime, or None."""
+    try:
+        when = datetime.fromisoformat(str(value or ""))
+    except ValueError:
+        return None
+    return when if when.tzinfo else None
+
+
+def _sweep_loop() -> None:
+    while True:
+        try:
+            _sweep_tick()
+        except Exception as exc:  # noqa: BLE001 - the loop must survive a bad slot
+            print(f"[web-gateway] sweep tick failed ({exc!r})", flush=True)
+        time.sleep(CHAT_SWEEP_TICK_SECONDS)
 
 
 def _chat_messages_payload(chat_id: str, before: str | None = None) -> dict:
@@ -21242,8 +21710,8 @@ class Handler(BaseHTTPRequestHandler):
     # ── Conversation tabs ─────────────────────────────────────────────────────
 
     def _handle_chats_triage_start(self) -> None:
-        """POST /chats/triage — the Triage button: sort the unread chats
-        (body ``{again?, feedback?}``; ``again`` sorts those already sorted
+        """POST /chats/triage — the Triage button: a sweep now, over the
+        Desk (body ``{again?, feedback?}``; ``again`` sorts those already sorted
         too, and ``feedback`` saves a note on how to sort and sorts again). It
         spends model calls on the user's press, so a cross-site page may not
         press it for them."""
@@ -22313,6 +22781,12 @@ class Handler(BaseHTTPRequestHandler):
         if instruction is not False and instruction is not None and not isinstance(instruction, str):
             self._send_json(400, {"error": "instruction must be a string (empty removes it)"})
             return
+        # When the instruction is worked (kb:instructionTiming): "arrival",
+        # "sweep", or null/"" for none filed (= arrival); absent leaves it.
+        timing = payload.get("instruction_timing", False)
+        if timing is not False and timing is not None and not isinstance(timing, str):
+            self._send_json(400, {"error": "instruction_timing is 'arrival', 'sweep' or null"})
+            return
         # Handles are read, and a Telegram name resolved to its id over the
         # network, before the lock: a slow gateway must not stall the dashboard.
         try:
@@ -22343,7 +22817,8 @@ class Handler(BaseHTTPRequestHandler):
                                               importance=None if importance is False else importance,
                                               permits=permits or (), vip=bool(vip),
                                               instruction=instruction or None,
-                                              domains=list(domains or []) + add_domains)
+                                              domains=list(domains or []) + add_domains,
+                                              instruction_timing=timing or None)
                     verb, status = "add", 201
                     learned = []
                 else:
@@ -22355,7 +22830,8 @@ class Handler(BaseHTTPRequestHandler):
                                               vip=None if vip is None else bool(vip),
                                               instruction=instruction, domains=domains,
                                               add_domains=add_domains,
-                                              remove_domains=remove_domains)
+                                              remove_domains=remove_domains,
+                                              instruction_timing=timing)
                     verb, status = "update", 200
                     # A rename carries what the profile knows under the old name.
                     learned = (_attention_rename_sender(profile, before["name"], record["name"])
@@ -23846,7 +24322,15 @@ class Handler(BaseHTTPRequestHandler):
             # and skip the forward the switch is meant to restore.
             if handover:
                 accepted = True
-                if vip or defer:
+                if defer and _sweep_defer(chat_id, entry, payload.get("files"), person,
+                                          mail=mail, quiet=quiet, again=again,
+                                          untold=untold, seq=inbound_seq,
+                                          read_seq=doc.get("read_seq")):
+                    # An instruction timed `sweep`: the turn waits for the
+                    # next sweep, owed durably (_SWEEP_DEFERRED), and so does
+                    # the ring. Accepted now — the chat has the message.
+                    pass
+                elif vip or defer:
                     # One turn, whichever the sender is: a VIP's, briefed by
                     # their instruction when they carry one, or an instructed
                     # sender's, whose ring waits on it. For a mail offered
@@ -26289,6 +26773,12 @@ if __name__ == "__main__":
     # The attention model's clock: breakpoints (digest times, scheduled mode
     # changes) and the half-hourly sweep run here, with no browser open.
     threading.Thread(target=_attention_tick_loop, name="attention-tick", daemon=True).start()
+    # The sweeps' clock (docs/chat-triage.md, "When it runs"). Where no
+    # sweep runs by itself any more (no schedule, sorting off), instructed
+    # turns that waited for one before the restart are worked now.
+    threading.Thread(target=_sweep_loop, name="chat-sweep-tick", daemon=True).start()
+    if not _sweep_timing_allows():
+        _sweep_turns_kick()
     # What the mailboxes are still owed (a read mark, an archive that did not
     # reach its gateway — also before the last restart) is made again here.
     threading.Thread(target=_mailbox_retry_loop, name="mailbox-retry", daemon=True).start()
