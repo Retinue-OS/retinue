@@ -310,6 +310,162 @@ def test_project_bin(wg, chambers: Path):
     print("ok: project Bin (bin, restore, shred, store and sweeps)")
 
 
+def test_project_places(wg, chambers: Path):
+    """Issue #505: Desk, Shelf and Bin for projects. GET /projects keeps the
+    card's shape and adds each item's place; ?shelf=1 and ?bin=1 add the
+    lists the card leaves out; POST /projects/place shelves and takes back,
+    answers an agent's Bin proposal, undoes; a shred notes the projects that
+    link to the shredded one."""
+    owner = "urn:retinue:actor:owner-fixture"
+    wg._OWNER_ACTOR, wg._OWNER_ACTOR_SET = owner, True
+    wg._ai_agents_cache.update(at=0.0, agents=None)
+    root = chambers / "pl" / "projects"
+    root.mkdir(parents=True, exist_ok=True)
+    files = {
+        "mine": "current_actor: owner-fixture\n",
+        "agent": "current_actor: coach\n",
+        "shelved": "current_actor: owner-fixture\nshelved_at: 2026-12-01T08:00:00Z\n",
+        "waiting": "current_actor: anna-muster\nexpected_by: 2099-01-03\n",
+        "late": "current_actor: anna-muster\nexpected_by: 2000-01-03\n",
+        "paused": "current_actor: owner-fixture\npaused: true\nrecurring: monthly\nnext_due: 2099-02-01\n",
+        "done": "current_actor: owner-fixture\nstatus: done\n",
+        "binned": "current_actor: owner-fixture\nbinned_at: 2026-12-02T08:00:00Z\n",
+        "proposed": ("current_actor: coach\nbin_proposed: superseded\nsuperseded_by: mine\n"
+                    "bin_proposed_note: Folded into mine.\nbin_proposed_by: coach\n"),
+    }
+    for name, fm in files.items():
+        (root / f"{name}.md").write_text(f"---\ntype: project\nid: {name}\ntitle: {name.title()}\n{fm}---\nNotes\n")
+    graph = lambda name: {"value": f"file:pl/projects/{name}.md"}  # noqa: E731
+    pid = lambda name: f"urn:retinue:project:{name}"  # noqa: E731
+    # What the store says: the card's query (no paused/done/binned, as its
+    # filters drop them), every project, the AI agents, one project's graph.
+    actors = {"mine": owner, "agent": "urn:retinue:actor:coach", "shelved": owner,
+              "waiting": "urn:retinue:actor:anna-muster", "late": "urn:retinue:actor:anna-muster",
+              "paused": owner, "done": owner, "binned": owner, "proposed": "urn:retinue:actor:coach"}
+    card_rows = ["mine", "agent", "shelved", "waiting", "late", "proposed"]
+
+    def row(name):
+        return {"p": {"value": pid(name)}, "g": graph(name), "title": {"value": name.title()},
+                "actor": {"value": actors[name]}}
+
+    def store(q):
+        if "k:AiAgent" in q:
+            return [{"a": {"value": "urn:retinue:actor:coach"}}]
+        if "LIMIT 1" in q:  # _resolve_project_source
+            name = q.split("urn:retinue:project:", 1)[1].split(">", 1)[0]
+            return [{"g": graph(name), "title": {"value": name.title()}}] if (root / f"{name}.md").exists() else []
+        if "?importance" in q:  # the card's query
+            return [row(n) for n in card_rows if (root / f"{n}.md").exists()]
+        return [row(n) for n in files if (root / f"{n}.md").exists()]
+    wg._sparql_bindings = store
+
+    # The card: the same two lists as ever, each item with its place added.
+    plain = wg._fetch_projects()
+    card = wg._fetch_projects(places=True)
+    assert set(card) == {"generated", "mine", "waiting"}, card.keys()
+    strip = lambda items: [{k: v for k, v in i.items() if k in ("id", "title", "next", "expected", "waitingOn", "since")} for i in items]  # noqa: E731
+    assert strip(card["mine"]) == plain["mine"] and strip(card["waiting"]) == plain["waiting"], (card, plain)
+    places = {i["id"].rsplit(":", 1)[1]: (i["place"], i["shelf_reason"])
+              for g in ("mine", "waiting") for i in card[g]}
+    assert places == {"mine": ("desk", None), "agent": ("desk", None), "shelved": ("shelf", "shelved"),
+                      "waiting": ("shelf", "waiting"), "late": ("desk", None),
+                      "proposed": ("desk", None)}, places
+    waiting = next(i for i in card["waiting"] if i["id"] == pid("waiting"))
+    assert waiting["until"] == "2099-01-03" and waiting["waitingOn"] == "Anna Muster", waiting
+    proposed = next(i for i in card["waiting"] if i["id"] == pid("proposed"))
+    assert proposed["bin_proposal"] == {"reason": "superseded", "superseded_by": "mine",
+                                        "note": "Folded into mine.", "by": "coach"}, proposed
+    # A places failure never costs the card its lists.
+    real = wg._fetch_projects_places
+    wg._fetch_projects_places = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x"))
+    assert strip(wg._fetch_projects(places=True)["mine"]) == plain["mine"]
+    wg._fetch_projects_places = real
+
+    # The full page: the rest of the Shelf, and the Bin, only when asked.
+    full = wg._fetch_projects(places=True, shelf=True, bin_=True)
+    assert [(i["id"].rsplit(":", 1)[1], i["shelf_reason"]) for i in full["shelf"]] == \
+        [("done", "done"), ("paused", "paused")], full["shelf"]
+    assert next(i for i in full["shelf"] if i["id"] == pid("paused"))["until"] == "2099-02-01"
+    assert [i["id"] for i in full["bin"]] == [pid("binned")], full["bin"]
+    assert full["bin"][0]["binned_at"] and full["bin"][0]["shred_at"], full["bin"]
+    assert "bin" not in wg._fetch_projects(places=True, shelf=True)
+
+    # Shelve and back to the Desk, each with its Undo.
+    status, body = wg._project_place(pid("mine"), "shelve")
+    assert status == 200 and body["place"] == "shelf" and body["shelf_reason"] == "shelved", body
+    assert body["previous"] == {"shelved_at": None, "binned_at": None}, body
+    assert "shelved_at: " in (root / "mine.md").read_text()
+    status, body = wg._project_place(pid("mine"), "undo", body["previous"])
+    assert status == 200 and body["place"] == "desk", body
+    assert "shelved_at" not in (root / "mine.md").read_text()
+    status, body = wg._project_place(pid("shelved"), "desk")
+    assert status == 200 and body["place"] == "desk", body
+    assert "shelved_at" not in (root / "shelved.md").read_text()
+    # Back to the Desk ends a rest, reopens a done project, makes a waiting
+    # one the owner's move.
+    status, body = wg._project_place(pid("paused"), "desk")
+    assert status == 200 and body["place"] == "desk" and "paused: false" in (root / "paused.md").read_text(), body
+    status, body = wg._project_place(pid("done"), "desk")
+    assert status == 200 and body["place"] == "desk" and "status: active" in (root / "done.md").read_text(), body
+    status, body = wg._project_place(pid("waiting"), "desk")
+    assert status == 200 and body["place"] == "desk", body
+    assert "current_actor: owner-fixture" in (root / "waiting.md").read_text()
+    assert body["previous"]["current_actor"] == "anna-muster", body
+    # Who the agents are unknown (the store down): no actor is rewritten.
+    cache = dict(wg._ai_agents_cache)
+    wg._ai_agents_cache.update(at=0.0, agents=None)
+    real_store, wg._sparql_bindings = wg._sparql_bindings, lambda q: (_ for _ in ()).throw(OSError("down")) \
+        if "k:AiAgent" in q else real_store(q)
+    (root / "quote.md").write_text("---\ntype: project\nid: quote\ncurrent_actor: coach\n---\n")
+    status, body = wg._project_place(pid("quote"), "desk")
+    assert status == 503 and "current_actor: coach" in (root / "quote.md").read_text(), (status, body)
+    (root / "quote.md").unlink()
+    wg._sparql_bindings = real_store
+    wg._ai_agents_cache.update(cache)
+    wg._OWNER_ACTOR_SET = False
+    status, body = wg._project_place(pid("late"), "shelve")
+    assert status == 200
+    (root / "late.md").write_text((root / "late.md").read_text().replace("2000-01-03", "2099-01-01"))
+    status, body = wg._project_place(pid("late"), "desk")
+    assert status == 409 and "RETINUE_OWNER_ACTOR" in body["error"], (status, body)
+    wg._OWNER_ACTOR_SET = True
+    # Undo writes only place fields, one line each.
+    assert wg._project_place(pid("mine"), "undo", {"title": "x"})[0] == 400
+    assert wg._project_place(pid("mine"), "undo", {"status": "a\nb: c"})[0] == 400
+    assert wg._project_place(pid("mine"), "undo", None)[0] == 400
+
+    # An agent's Bin proposal: Keep drops it; Bin settles it (Undo restores it).
+    status, body = wg._project_place(pid("proposed"), "keep")
+    assert status == 200 and "bin_proposal" not in body, body
+    text = (root / "proposed.md").read_text()
+    assert "bin_proposed" not in text and "superseded_by: mine" in text, text
+    (root / "proposed.md").write_text(text.replace("---\nNotes", "bin_proposed: obsolete\n---\nNotes"))
+    status, body = wg._project_place(pid("proposed"), "bin")
+    assert status == 200 and body["place"] == "bin" and body["previous"]["bin_proposed"] == "obsolete", body
+    assert "bin_proposed" not in (root / "proposed.md").read_text()
+    status, body = wg._project_place(pid("proposed"), "undo", body["previous"])
+    assert status == 200 and body["place"] == "desk" and body["bin_proposal"]["reason"] == "obsolete", body
+
+    # The item payload carries the place for the project page.
+    item = wg._project_item_payload(pid("waiting"))
+    assert item["place"]["place"] == "desk", item["place"]
+    item = wg._project_item_payload(pid("paused"))
+    assert item["place"] == {"place": "desk", "shelf_reason": None, "until": None, "actor_kind": "owner"}, item
+
+    # A shred notes every project that links to the shredded one.
+    (root / "agent.md").write_text("---\ntype: project\nid: agent\nsuperseded_by: binned\n---\nNotes\n")
+    (root / "done.md").write_text("---\ntype: project\nid: done\n---\nSee [[binned|the old one]].\n\n## Log\n\n- one\n")
+    status, body = wg._project_place(pid("binned"), "shred")
+    assert status == 200 and sorted(body["noted"]) == ["pl/projects/agent.md", "pl/projects/done.md"], body
+    agent_text = (root / "agent.md").read_text()
+    assert "## Log" in agent_text and "`binned` (Binned)" in agent_text and "`superseded_by`" in agent_text, agent_text
+    assert "git history" in agent_text, agent_text
+    done_text = (root / "done.md").read_text()
+    assert done_text.index("- one") < done_text.index("was shredded"), done_text
+    assert "mine.md" not in str(body["noted"])
+    print("ok: project places (Desk, Shelf, Bin, proposals, undo, shred notes)")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -321,6 +477,7 @@ def main():
         test_engage_prompt_context(wg, chambers)
         test_projects_query_reads_source_graph_only(wg)
         test_project_bin(wg, chambers)
+        test_project_places(wg, chambers)
         test_fetch_projects_owner_binding(tmp)
     print("all web-gateway project tests passed")
 

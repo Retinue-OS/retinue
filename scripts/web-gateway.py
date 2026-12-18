@@ -56,6 +56,14 @@ Projects (dashboard project pages):
                                          {id, action: bin|unbin|shred}; issue
                                          #505). The user's act: same origin,
                                          through the reverse proxy only.
+                                         Also shelve | desk (the Shelf),
+                                         keep (an agent's Bin proposal) and
+                                         undo {fields} (what one answered as
+                                         `previous`).
+  GET  /projects?shelf=1&bin=1        -> adds `shelf` (paused and done
+                                         projects) and `bin` (binned ones);
+                                         every item carries place and
+                                         shelf_reason (project_places.py).
   POST /conversations/<id>/messages   -> user reply (body {message}); async reply.
   POST /conversations/<id>/read       -> clear the thread's unread flag.
   GET  /acp  (WebSocket)              -> the ACP endpoint: an outside ACP client
@@ -591,6 +599,7 @@ import dictation_vocabulary
 import email_client as ec
 import send_origin
 import inbound_store
+import project_places
 import session_env
 import shell_actions
 import shell_health_sync
@@ -9030,7 +9039,7 @@ _OWNER_ACTOR = os.environ.get("RETINUE_OWNER_ACTOR", "").strip() or "urn:retinue
 _PROJECTS_SPARQL = """
 PREFIX k: <%s>
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
-SELECT ?p ?title ?actor ?next ?since ?expected ?status
+SELECT ?p ?g ?title ?actor ?next ?since ?expected ?status
        ?importance ?sphere ?tag ?kind ?nextDue ?remindBefore WHERE {
   GRAPH ?g {
     ?p rdf:type k:Project .
@@ -9301,6 +9310,9 @@ def _fetch_project_rows() -> list[dict]:
                 "kind": val("kind"),
                 "next_due": val("nextDue"),
                 "remind_before": val("remindBefore"),
+                # The source file's graph: where the project page and the
+                # place (issue #505) read the frontmatter itself.
+                "graph": val("g"),
             }
         tag = val("tag")
         if tag and tag not in row["tags"]:
@@ -9308,12 +9320,17 @@ def _fetch_project_rows() -> list[dict]:
     return list(rows.values())
 
 
-def _fetch_projects() -> dict:
+def _fetch_projects(*, places: bool = False, shelf: bool = False, bin_: bool = False) -> dict:
     """Query the life store and shape the result into the card's JSON. Returns
     {"generated": iso, "mine": [...], "waiting": [...]} on success. Raises on any
-    transport/parse error so the caller can surface an honest 502."""
+    transport/parse error so the caller can surface an honest 502.
+
+    ``places`` adds each item's Desk/Shelf place (issue #505,
+    _fetch_projects_places), ``shelf`` and ``bin`` the lists the card leaves
+    out; mine and waiting stay what they were."""
     mine, waiting = [], []
-    for row in _fetch_project_rows():
+    rows = _fetch_project_rows()
+    for row in rows:
         pid = row["id"]
         actor = row["actor"]
         item = {
@@ -9331,11 +9348,21 @@ def _fetch_projects() -> dict:
 
     mine.sort(key=lambda i: i["title"].lower())
     waiting.sort(key=lambda i: i["title"].lower())
-    return {
+    payload = {
         "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "mine": mine,
         "waiting": waiting,
     }
+    if shelf or bin_:
+        payload = _fetch_projects_places(payload, rows, shelf=shelf, bin_=bin_)
+    elif places:
+        # Only additive fields for the card: whatever goes wrong with them,
+        # the card gets what it always got.
+        try:
+            payload = _fetch_projects_places(payload, rows, shelf=False, bin_=False)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[web-gateway] projects: places unknown ({exc})", flush=True)
+    return payload
 
 
 # ── Project detail: URI -> source file, read and write ───────────────────────
@@ -9393,12 +9420,15 @@ def _project_item_payload(pid: str) -> dict | None:
         raw = full.read_bytes()
     except OSError:
         return None
+    markdown = raw.decode("utf-8", errors="replace")
     return {
         "id": pid,
         "title": title,
         "path": rel,
-        "markdown": raw.decode("utf-8", errors="replace"),
+        "markdown": markdown,
         "sha256": hashlib.sha256(raw).hexdigest(),
+        # Desk, Shelf or Bin, and why (issue #505): the page's place control.
+        "place": _project_item_place(markdown),
     }
 
 
@@ -9478,7 +9508,7 @@ def _frontmatter_set(markdown: str, key: str, value: str | None) -> str | None:
     return "---\n" + "\n".join(lines) + "\n---" + m.group(2) + markdown[m.end():]
 
 
-def _project_place(pid: str, action: str) -> tuple[int, dict]:
+def _project_place(pid: str, action: str, fields: dict | None = None) -> tuple[int, dict]:
     """Bin, restore or shred one project (issue #505); ``(status, body)``.
 
     ``bin`` writes ``binned_at`` into its frontmatter (indexed as
@@ -9494,9 +9524,14 @@ def _project_place(pid: str, action: str) -> tuple[int, dict]:
         current = full.read_text(encoding="utf-8")
     except OSError:
         return 404, {"error": "project file unreadable"}
+    if action in _PROJECT_PLACE_MORE:
+        return _project_place_more(pid, action, current, fields)
     if action == "shred":
         chamber = CHAMBERS_DIR / rel.split("/", 1)[0]
         inner = str(full.relative_to(chamber))
+        # The projects that link to it get a note on their log first, so
+        # their link does not dangle silently (_project_shred_link_notes).
+        noted = _project_shred_link_notes(pid, rel)
         try:
             full.unlink()
         except OSError as exc:
@@ -9512,19 +9547,36 @@ def _project_place(pid: str, action: str) -> tuple[int, dict]:
                                check=True, capture_output=True, timeout=120)
             except (subprocess.SubprocessError, OSError) as exc:
                 print(f"[web-gateway] project shred commit failed for {rel}: {exc}", flush=True)
+            for note_full, note_rel in noted:
+                _commit_project_file(note_full, note_rel)
         threading.Thread(target=commit, name="project-shred", daemon=True).start()
         _attention_projects_cache_invalidate()
-        return 200, {"id": pid, "shredded": True, "history": True}
+        body = {"id": pid, "shredded": True, "history": True}
+        if noted:
+            body["noted"] = [note_rel for _full, note_rel in noted]
+        return 200, body
     stamp = (datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
              if action == "bin" else None)
     changed = _frontmatter_set(current, "binned_at", stamp)
+    before = project_places.read_frontmatter(current)
+    previous = {"binned_at": before.get("binned_at") or None}
+    if changed is not None and action == "bin":
+        # Binning settles an agent's Bin proposal (Undo puts it back).
+        changed = project_places.frontmatter_update(
+            changed, dict.fromkeys(project_places.BIN_PROPOSAL_KEYS)) or changed
+        previous.update({k: before[k] for k in project_places.BIN_PROPOSAL_KEYS
+                         if isinstance(before.get(k), str) and before[k]})
     if changed is None:
         return 409, {"error": "the project file has no frontmatter"}
     status, body = _write_project_file(pid, changed, None)
     if status != 200:
         return status, body
     _attention_projects_cache_invalidate()
-    return 200, {"id": pid, "binned_at": stamp, "shred_at": _bin_shred_at(stamp)}
+    # The place it is in now (issue #505), for the Projects page, and what
+    # the change replaced, for its Undo (action undo).
+    place = _project_item_place(changed)
+    return 200, {"id": pid, **place, "binned_at": stamp, "shred_at": _bin_shred_at(stamp),
+                 "previous": previous}
 
 
 _BINNED_PROJECTS_SPARQL = """
@@ -9543,6 +9595,307 @@ def _binned_projects() -> list[dict]:
         if pid:
             out.append({"id": pid, "binned_at": stamp, "shred_at": _bin_shred_at(stamp)})
     return out
+
+
+# ── Projects: Desk, Shelf and Bin (issue #505) ───────────────────────────────
+# A project's place is read from the frontmatter it already carries
+# (project_places.place_of): the Desk for what is the owner's or an agent's
+# move, the Shelf for what waits on someone else, rests (paused), is done, or
+# the user shelved (`shelved_at`), the Bin for `binned_at`. The project file
+# is the authority — read here, as recurring-projects.py does — so a place is
+# right the moment the user moves it and whatever a chamber's converter maps.
+# GET /projects keeps the shape the home card reads; each item only gains its
+# place. The full page asks for the rest: `?shelf=1` (the paused and done
+# projects the card leaves out) and `?bin=1` (the Bin).
+
+_PROJECT_PLACE_MORE = ("shelve", "desk", "keep", "undo")
+# What a place action may change, and so what its Undo may write back.
+_PROJECT_PLACE_KEYS = frozenset({"shelved_at", "binned_at", "paused", "resolved", "status",
+                                 "current_actor", *project_places.BIN_PROPOSAL_KEYS})
+# Whether the deployment names its owner (RETINUE_OWNER_ACTOR), rather than
+# the placeholder _OWNER_ACTOR falls back to.
+_OWNER_ACTOR_SET = bool(os.environ.get("RETINUE_OWNER_ACTOR", "").strip())
+
+_PROJECTS_ALL_SPARQL = """
+PREFIX k: <%s>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+SELECT ?p ?g ?title ?actor ?next ?since ?expected WHERE {
+  GRAPH ?g {
+    ?p rdf:type k:Project .
+    OPTIONAL { ?p k:title ?title }
+    OPTIONAL { ?p k:currentActor ?actor }
+    OPTIONAL { ?p k:currentNextAction ?next }
+    OPTIONAL { ?p k:waitingSince ?since }
+    OPTIONAL { ?p k:expectedBy ?expected }
+  }
+} ORDER BY ?title
+""" % _KB
+
+_AI_AGENTS_SPARQL = """
+PREFIX k: <%s>
+SELECT DISTINCT ?a WHERE { ?a a k:AiAgent }
+""" % _KB
+_AI_AGENTS_CACHE_SECONDS = 300.0
+_ai_agents_cache: dict = {"at": 0.0, "agents": None}
+
+
+def _ai_agents() -> frozenset:
+    """The actor IRIs typed kb:AiAgent (discover-agents.py), cached a few
+    minutes; the last known set — or none — while the store cannot answer."""
+    cached = _ai_agents_cache["agents"]
+    if cached is not None and time.monotonic() - _ai_agents_cache["at"] <= _AI_AGENTS_CACHE_SECONDS:
+        return cached
+    try:
+        agents = frozenset((b.get("a") or {}).get("value") for b in _sparql_bindings(_AI_AGENTS_SPARQL))
+    except Exception as exc:  # noqa: BLE001 — the store is down: keep what we knew
+        print(f"[web-gateway] projects: AI agents unknown ({exc})", flush=True)
+        return cached or frozenset()
+    _ai_agents_cache.update(at=time.monotonic(), agents=agents - {None})
+    return _ai_agents_cache["agents"]
+
+
+def _project_graph_file(graph: str | None) -> tuple[str, Path] | None:
+    """A project's named graph as ``(relative path, file)`` under the chambers,
+    or None — the same guard _resolve_project_source applies."""
+    graph = graph or ""
+    if not graph.startswith(QLEVER_GRAPH_BASE):
+        return None
+    rel = graph[len(QLEVER_GRAPH_BASE):].lstrip("/")
+    base = CHAMBERS_DIR.resolve()
+    full = (base / rel).resolve()
+    if base == full or base not in full.parents:
+        return None
+    return rel, full
+
+
+def _project_file_frontmatter(graph: str | None) -> dict | None:
+    """The frontmatter of the file behind ``graph``; None when unreadable."""
+    found = _project_graph_file(graph)
+    if found is None:
+        return None
+    try:
+        return project_places.read_frontmatter(found[1].read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _project_local_today():
+    return datetime.now(_display_tz()).date()
+
+
+def _project_place_info(row: dict, fm: dict | None, agents, today) -> dict:
+    """The place fields an item of GET /projects carries: ``place``,
+    ``shelf_reason``, ``until``, ``actor_kind``, the Bin's stamps and an
+    agent's ``bin_proposal`` — from the file's frontmatter, or from the
+    store's row where the file cannot be read."""
+    if fm is None:
+        p = {"actor": row.get("actor"), "expected_by": row.get("expected"),
+             "next_due": row.get("next_due"), "remind_before": row.get("remind_before")}
+    else:
+        p = project_places.place_fields(fm)
+    where = project_places.place_of(p, owner=_OWNER_ACTOR, agents=agents, today=today)
+    info = {"place": where["place"], "shelf_reason": where["shelf_reason"], "until": where["until"],
+            "actor_kind": where["actor_kind"]}
+    if where["place"] == "bin":
+        info["binned_at"] = p.get("binned_at")
+        info["shred_at"] = _bin_shred_at(p.get("binned_at"))
+    proposal = project_places.bin_proposal(fm or {})
+    if proposal:
+        info["bin_proposal"] = proposal
+    return info
+
+
+def _project_list_item(row: dict, info: dict) -> dict:
+    actor = row.get("actor")
+    item = {"id": row["id"], "title": row["title"], "next": row.get("next"),
+            "expected": row.get("expected"), **info}
+    if actor and info.get("actor_kind") != "owner":
+        item["waitingOn"] = _humanize_slug(actor)
+        item["since"] = row.get("since")
+    return item
+
+
+def _fetch_projects_places(payload: dict, rows: list[dict], *, shelf: bool, bin_: bool) -> dict:
+    """``payload`` (the card's mine/waiting) with every item's place, and —
+    asked for — ``shelf`` (the Shelf's projects mine/waiting leave out:
+    paused, done) and ``bin`` (every project in the Bin)."""
+    agents = _ai_agents()
+    today = _project_local_today()
+    by_id = {}
+    for row in rows:
+        by_id[row["id"]] = _project_place_info(row, _project_file_frontmatter(row.get("graph")),
+                                               agents, today)
+    for group in ("mine", "waiting"):
+        for item in payload[group]:
+            item.update(by_id.get(item["id"]) or {})
+    if not (shelf or bin_):
+        return payload
+    extra_shelf, in_bin = [], []
+    if bin_:
+        in_bin = [i for g in ("mine", "waiting") for i in payload[g] if i.get("place") == "bin"]
+    seen = set(by_id)
+    for b in _sparql_bindings(_PROJECTS_ALL_SPARQL):
+        def val(key, b=b):
+            cell = b.get(key)
+            return cell.get("value") if cell else None
+        pid = val("p") or ""
+        if not pid or pid in seen:
+            continue
+        seen.add(pid)
+        row = {"id": pid, "title": val("title") or _humanize_slug(pid), "actor": val("actor"),
+               "next": val("next"), "expected": val("expected"), "since": val("since")}
+        info = _project_place_info(row, _project_file_frontmatter(val("g")), agents, today)
+        if info["place"] == "shelf" and shelf:
+            extra_shelf.append(_project_list_item(row, info))
+        elif info["place"] == "bin" and bin_:
+            in_bin.append(_project_list_item(row, info))
+    if shelf:
+        payload["shelf"] = sorted(extra_shelf, key=lambda i: i["title"].lower())
+    if bin_:
+        payload["bin"] = sorted(in_bin, key=lambda i: str(i.get("binned_at") or ""), reverse=True)
+    return payload
+
+
+def _project_place_more(pid: str, action: str, current: str,
+                        fields: dict | None = None) -> tuple[int, dict]:
+    """The Shelf's half of POST /projects/place, an agent's Bin proposal
+    answered, and the Undo of either (``current``: the file as it is now).
+
+    ``shelve`` writes ``shelved_at`` (and takes the project out of the Bin):
+    the project waits on the Shelf until the user takes it back or its date
+    comes. ``desk`` takes it back whatever holds it on the Shelf — the
+    user's own shelving and the Bin cleared, a rest ended (``paused:
+    false``), a done project reopened (``resolved: false``, ``status:
+    active``), a project waiting on someone else made the owner's move — so a
+    swipe to the Desk always lands there. ``keep`` drops an agent's Bin
+    proposal. ``undo`` writes back ``fields``, what one of these answered as
+    ``previous`` (only the keys a place action changes). All through the
+    editor's own write and commit."""
+    fm = project_places.read_frontmatter(current)
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    changes: dict = {}
+    if action == "shelve":
+        changes = {"shelved_at": stamp, "binned_at": None}
+    elif action == "desk":
+        changes = {"shelved_at": None, "binned_at": None}
+        if project_places.as_bool(fm.get("paused")):
+            changes["paused"] = "false"
+        if project_places.as_bool(fm.get("resolved")):
+            changes["resolved"] = "false"
+        if str(fm.get("status") or "").strip().lower() in project_places.DONE_STATUSES:
+            changes["status"] = "active"
+        # Still waiting on someone else once the rest is cleared: on the Desk
+        # it is the owner's move. The owner's slug only where the deployment
+        # names the owner — never the placeholder, which no file means.
+        after = project_places.read_frontmatter(
+            project_places.frontmatter_update(current, changes) or current)
+        where = project_places.place_of(project_places.place_fields(after), owner=_OWNER_ACTOR,
+                                        agents=_ai_agents(), today=_project_local_today())
+        if where["shelf_reason"] == "waiting":
+            if _ai_agents_cache["agents"] is None:
+                # Whether the actor is an agent is unknown (the store is
+                # down): never take a project from an agent on a guess.
+                return 503, {"error": "the life store cannot say who the AI agents are; try again"}
+            if not _OWNER_ACTOR_SET:
+                return 409, {"error": "the project waits on someone else, and the owner's actor "
+                                      "is not configured (RETINUE_OWNER_ACTOR)"}
+            changes["current_actor"] = (
+                _OWNER_ACTOR[len(project_places.ACTOR_PREFIX):]
+                if _OWNER_ACTOR.startswith(project_places.ACTOR_PREFIX) else _OWNER_ACTOR)
+    elif action == "keep":
+        changes = dict.fromkeys(project_places.BIN_PROPOSAL_KEYS)
+    elif action == "undo":
+        if not isinstance(fields, dict) or not fields:
+            return 400, {"error": "undo needs the fields to write back"}
+        for key, value in fields.items():
+            if key not in _PROJECT_PLACE_KEYS:
+                return 400, {"error": f"{key} is not a place field"}
+            if value is not None and (not isinstance(value, str) or "\n" in value
+                                      or "\r" in value or len(value) > 200):
+                return 400, {"error": f"{key} must be one line of text, or null"}
+        changes = dict(fields)
+    previous = {}
+    for key in changes:
+        old = fm.get(key)
+        previous[key] = old if isinstance(old, str) and old != "" else None
+    changed = project_places.frontmatter_update(current, changes)
+    if changed is None:
+        return 409, {"error": "the project file has no frontmatter"}
+    if changed != current:
+        status, body = _write_project_file(pid, changed, None)
+        if status != 200:
+            return status, body
+    _attention_projects_cache_invalidate()
+    info = _project_place_info({}, project_places.read_frontmatter(changed), _ai_agents(),
+                               _project_local_today())
+    return 200, {"id": pid, **info, "previous": previous}
+
+
+def _project_item_place(markdown: str) -> dict:
+    """The place fields of GET /projects/item (_project_place_info), with the
+    name of whoever the project waits on; {} when they cannot be worked out."""
+    try:
+        fm = project_places.read_frontmatter(markdown)
+        info = _project_place_info({}, fm, _ai_agents(), _project_local_today())
+    except Exception as exc:  # noqa: BLE001 — the page still shows the file
+        print(f"[web-gateway] project place unknown ({exc})", flush=True)
+        return {}
+    actor = project_places.actor_iri(fm.get("current_actor"))
+    if actor and info.get("actor_kind") != "owner":
+        info["waitingOn"] = _humanize_slug(actor)
+    return info
+
+
+def _project_shred_link_notes(pid: str, rel: str) -> list[tuple[Path, str]]:
+    """Before a project is shredded: a note on the log of every project that
+    links to it — ``superseded_by`` or a wiki link ``[[…]]`` — so the link
+    does not dangle silently. Returns ``[(file, relative path)]`` of the
+    files noted, for the shred's commit; nothing when the store cannot say
+    which projects there are (the shred goes on — the links were never
+    guaranteed)."""
+    names = project_places.project_names(pid, rel)
+    try:
+        bindings = _sparql_bindings(_PROJECTS_ALL_SPARQL)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[web-gateway] project shred: linking projects unknown ({exc})", flush=True)
+        return []
+    try:
+        shredded = _project_graph_file(QLEVER_GRAPH_BASE + rel)
+        fm = project_places.read_frontmatter(shredded[1].read_text(encoding="utf-8")) if shredded else {}
+    except (OSError, UnicodeDecodeError):
+        fm = {}
+    title = fm.get("title") if isinstance(fm.get("title"), str) else ""
+    chamber = rel.split("/", 1)[0]
+    noted, done = [], set()
+    for b in bindings:
+        graph = (b.get("g") or {}).get("value")
+        found = _project_graph_file(graph)
+        if found is None or found[0] == rel or found[0] in done:
+            continue
+        other_rel, other = found
+        done.add(other_rel)
+        try:
+            text = other.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        how = project_places.links_to(text, names)
+        if not how:
+            continue
+        what = " and ".join({"superseded_by": "`superseded_by`", "link": "a link"}[h] for h in how)
+        name = sorted(names, key=len)[-1] if names else pid
+        line = (f"- {_project_local_today().isoformat()} — The project `{name}`"
+                f"{f' ({title})' if title else ''}, which this one names in {what}, was shredded "
+                f"from the Bin; the link no longer leads anywhere. Its content stays in the "
+                f"git history of the {chamber} chamber ({rel.split('/', 1)[-1]}).")
+        try:
+            tmp = other.with_suffix(other.suffix + ".tmp")
+            tmp.write_text(project_places.append_log_note(text, line), encoding="utf-8")
+            os.replace(tmp, other)
+        except OSError as exc:
+            print(f"[web-gateway] project shred: no note on {other_rel} ({exc})", flush=True)
+            continue
+        noted.append((other, other_rel))
+    return noted
 
 
 # ── News feed ────────────────────────────────────────────────────────────────
@@ -24771,8 +25124,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_project_place(self) -> None:
         """Bin, restore or shred a project (body {id, action: bin|unbin|shred};
-        issue #505, _project_place). The user's own act, like a chat's: same
-        origin and through the reverse proxy only."""
+        issue #505, _project_place), shelve it or take it back to the Desk
+        (shelve|desk), or keep it against an agent's Bin proposal (keep). The
+        user's own act, like a chat's: same origin and through the reverse
+        proxy only."""
         if not self._user_act_same_origin():
             return
         ok, reason = self._request_from_edge("project place")
@@ -24787,11 +25142,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         pid = str(payload.get("id") or "").strip()
         action = payload.get("action")
-        if not pid or action not in ("bin", "unbin", "shred"):
-            self._send_json(400, {"error": "id and action (bin, unbin or shred) are required"})
+        if not pid or action not in ("bin", "unbin", "shred") + _PROJECT_PLACE_MORE:
+            self._send_json(400, {"error": "id and action (bin, unbin, shred, shelve, desk, "
+                                           "keep or undo) are required"})
             return
         try:
-            status, body = _project_place(pid, action)
+            status, body = _project_place(pid, action, payload.get("fields"))
         except Exception as exc:  # noqa: BLE001 — life store down
             self._send_json(502, {"error": "life store unreachable", "detail": str(exc)})
             return
@@ -25774,8 +26130,12 @@ class Handler(BaseHTTPRequestHandler):
             # Live projects view, computed from the life store on demand. No
             # static file, no extractor job — the .md frontmatter is the source
             # and the triples are indexed by qlever-dir's Markdown converter.
+            # The places (issue #505) ride along, additively; the Projects
+            # page asks for the Shelf's rest (?shelf=1) and the Bin (?bin=1).
+            params = urllib.parse.parse_qs(conv_query, keep_blank_values=True)
             try:
-                self._send_json(200, _fetch_projects())
+                self._send_json(200, _fetch_projects(
+                    places=True, shelf="shelf" in params, bin_="bin" in params))
             except Exception as exc:  # transport/parse — be honest, don't fake data
                 self._send_json(502, {"error": "life store unreachable",
                                       "detail": str(exc)})

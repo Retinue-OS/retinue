@@ -33,6 +33,7 @@ import { loadDraft, saveDraft } from './drafts.js';
 import { requestMessageHealthSync } from './shell.js';
 import { transcribe, handOff, adopt } from './dictation.js';
 import { dictateButtonHtml, wireDictation, DICTATE_CSS } from './dictate-field.js';
+import { shelfReasonText, binProposalText } from './project-places.js';
 
 const APPLY_POLL_MS = 3000;
 // The recorder hands over its audio in slices this long, so a page left with
@@ -42,8 +43,10 @@ const REC_SLICE_MS = 250;
 const KEEPALIVE_BYTES = 32 * 1024;
 // Frontmatter keys that are rendered elsewhere (or meaningless to the user)
 // and therefore left out of the meta chips.
-// binned_at: the Bin's banner says it in words (issue #505).
-const HIDDEN_FM_KEYS = new Set(['id', 'title', 'binned_at']);
+// binned_at, shelved_at and an agent's Bin proposal: the place line under
+// the title says them in words (issue #505).
+const HIDDEN_FM_KEYS = new Set(['id', 'title', 'binned_at', 'shelved_at',
+  'bin_proposed', 'bin_proposed_note', 'bin_proposed_at', 'bin_proposed_by']);
 // Frontmatter keys shown as a callout above the chips: what the project needs
 // next is the first thing to read on its page.
 const LEAD_FM_KEYS = ['current_next_action', 'next_action'];
@@ -699,7 +702,8 @@ class RetinueProjectPage extends HTMLElement {
       + `<button class="iconbtn" data-minimize title="Minimize to the shelf" aria-label="Minimize">`
       + `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" `
       + `stroke-linecap="round" aria-hidden="true"><path d="M6 17h12"/></svg></button>`
-      + `</div>`;
+      + `</div>`
+      + this._placeHtml(fields);
     // Metadata and notes scroll together as one page between the fixed title
     // bar and the fixed footer/command bar — so a long frontmatter never
     // squeezes the notes into a sliver of their own.
@@ -713,27 +717,52 @@ class RetinueProjectPage extends HTMLElement {
       + `<a class="discuss" href="/conversations.html#new?project=${encodeURIComponent(it.id)}&title=${encodeURIComponent(title)}">`
       + `&#x1F4AC; Discuss with Ara</a>`
       + `<span class="path" title="${esc(it.path)}">${esc(it.path)}</span>`
-      + this._placeHtml(fields)
       + `</div>`
       + this._applyHtml()
       + this._commandBarHtml();
   }
 
-  // The Bin (issue #505), in the footer: Bin a project that has lost its
-  // use; in the Bin, Restore, or Shred (two taps) — which deletes the file
-  // with a commit, so its content stays in the chamber's git history.
+  // Desk · Shelf · Bin (issue #505), under the title like a chat's: where
+  // the project is and why ("On the Shelf — waiting on Anna until 3 Jan"),
+  // and the moves that fit — Shelve or Back to the Desk, Bin; in the Bin,
+  // Restore or Shred (two taps: the file is deleted with a commit, so its
+  // content stays in the chamber's git history). An agent's proposal to bin
+  // the project stands above, with Bin it / Keep it. The place comes with
+  // the item (GET /projects/item `place`); without it (an older gateway)
+  // the frontmatter's binned_at decides, as before.
   _placeHtml(fields) {
-    const binned = fields.get('binned_at');
-    if (!binned) {
-      return `<button type="button" class="place" data-place="bin" `
-        + `title="Into the Bin: hidden from every list, restorable, then shredded">Bin</button>`;
+    const pl = (this._item && this._item.place) || {};
+    const binned = pl.place ? pl.place === 'bin' : !!fields.get('binned_at');
+    const btn = (act, label, title, cls = '') =>
+      `<button type="button" class="place${cls}" data-place="${act}" title="${title}">${label}</button>`;
+    let where;
+    let acts;
+    if (binned) {
+      const since = pl.binned_at || fields.get('binned_at');
+      const armed = this._shredArmed;
+      where = `In the Bin since ${esc(String(since || '').slice(0, 10))}`
+        + (pl.shred_at ? ` · shredded ${esc(String(pl.shred_at).slice(0, 10))}` : '');
+      acts = btn('unbin', 'Restore', 'Take it out of the Bin')
+        + btn('shred', armed ? 'Shred? Stays in git history' : 'Shred',
+          "Deletes the file with a commit; its content stays in the chamber's git history",
+          ` danger${armed ? ' confirm' : ''}`);
+    } else if (pl.place === 'shelf') {
+      where = `On the Shelf — ${esc(shelfReasonText(pl).replace(/^\w/, (c) => c.toLowerCase()))}`;
+      acts = btn('desk', 'Back to the Desk', 'Back on the Desk, the next move yours')
+        + btn('bin', 'Bin', 'Into the Bin: hidden from every list, restorable, then shredded');
+    } else {
+      where = pl.place === 'desk' ? 'On the Desk' : '';
+      acts = btn('shelve', 'Shelve', 'Onto the Shelf until you take it back, or its date comes')
+        + btn('bin', 'Bin', 'Into the Bin: hidden from every list, restorable, then shredded');
     }
-    const armed = this._shredArmed;
-    return `<span class="binned">In the Bin since ${esc(String(binned).slice(0, 10))}</span>`
-      + `<button type="button" class="place" data-place="unbin" title="Take it out of the Bin">Restore</button>`
-      + `<button type="button" class="place danger${armed ? ' confirm' : ''}" data-place="shred" `
-      + `title="Deletes the file with a commit; its content stays in the chamber's git history">`
-      + `${armed ? 'Shred? Stays in git history' : 'Shred'}</button>`;
+    const proposal = !binned && pl.bin_proposal
+      ? `<div class="proposal" role="note"><span>${esc(binProposalText(pl.bin_proposal))}</span>`
+        + btn('bin', 'Bin it', 'Into the Bin, as proposed', ' danger')
+        + btn('keep', 'Keep it', 'Keep the project; the proposal goes') + '</div>'
+      : '';
+    const note = this._placeNote ? `<span class="place-note" role="alert">${esc(this._placeNote)}</span>` : '';
+    return `<div class="placebar${binned ? ' binned' : ''}"><span class="where">${where}</span>${acts}${note}</div>`
+      + proposal;
   }
 
   async _place(action) {
@@ -743,14 +772,25 @@ class RetinueProjectPage extends HTMLElement {
       return;
     }
     this._shredArmed = false;
+    this._placeNote = '';
     let res;
     try {
       res = await fetch('/projects/place', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: this._id, action }),
       });
-    } catch (_e) { return; }
-    if (!res.ok) { this.render(); return; }
+    } catch (_e) {
+      this._placeNote = 'Offline: not changed.';
+      this.render();
+      return;
+    }
+    if (!res.ok) {
+      let reason = `The server answered ${res.status}.`;
+      try { const j = await res.json(); if (j && j.error) reason = j.error; } catch (_e) { /* not JSON */ }
+      this._placeNote = `Not changed: ${reason}`;
+      this.render();
+      return;
+    }
     if (action === 'shred') { this._goBack(); return; }
     await this.load();
   }
@@ -1056,11 +1096,19 @@ const CSS = `
             font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
             font-size: .86rem; line-height: 1.5; }
 
-  .foot .place { margin-left: 8px; background: none; border: 1px solid var(--line, #334); color: inherit;
-    border-radius: 6px; padding: 2px 8px; font: inherit; font-size: .85em; cursor: pointer; }
-  .foot .place.danger { color: #ff8a80; }
-  .foot .place.confirm { background: #b3261e; color: #fff; border-color: #b3261e; }
-  .foot .binned { margin-left: 8px; font-size: .85em; color: #ffb74d; }
+  /* Desk · Shelf · Bin (issue #505), under the title bar. */
+  .placebar, .proposal { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px;
+    padding: 6px 0; font-size: .82rem; color: var(--muted, #8b93a3); }
+  .placebar .where { flex: 1; min-width: 0; }
+  .placebar.binned .where { color: #ffb74d; }
+  .proposal { color: #ffb74d; border-bottom: 1px solid var(--line, rgba(231, 235, 242, .08)); }
+  .proposal span { flex: 1; min-width: 0; }
+  .place { background: none; border: 1px solid var(--line, #334); color: inherit;
+    border-radius: 6px; padding: 2px 8px; font: inherit; font-size: .9em; cursor: pointer; }
+  .placebar .place { color: var(--fg2, #c3cad6); }
+  .place.danger { color: #ff8a80; }
+  .place.confirm { background: #b3261e; color: #fff; border-color: #b3261e; }
+  .place-note { flex-basis: 100%; color: #ff8a80; }
 `;
 
 customElements.define('retinue-project-page', RetinueProjectPage);

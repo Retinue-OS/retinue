@@ -2711,7 +2711,7 @@ runs both ways: such a thread carries an "About: <project>" chip back to the
 project page, and the project page lists the project's threads (open ones
 first, archived folded) so an ongoing discussion is picked up, not restarted.
 
-**A project in the Bin** (issue #505). The page's footer offers **Bin**: a
+**A project in the Bin** (issue #505). The page's place line offers **Bin**: a
 project superseded by another, or otherwise of no use any more, would only
 confuse on the Shelf. `POST /projects/place` `{id, action: bin|unbin|shred}`
 — the user's act, same origin and through the reverse proxy only — writes
@@ -2723,6 +2723,96 @@ offers **Restore** and **Shred** (two taps). Shred deletes the file with a
 commit — its content stays in the chamber's git history — and the Shredder
 does the same after `CHAT_BIN_DAYS`. Ara may propose binning a project;
 the press is the user's.
+
+### Desk, Shelf and Bin
+
+Projects have the places conversations have (issue #505), read from the
+frontmatter they already carry, so no project file is rewritten for them
+(`scripts/project_places.py`, `place_of`; the file is read, not the store,
+so a move shows at once and whatever a chamber's converter maps):
+
+| Frontmatter | Place | Shelf reason |
+|---|---|---|
+| `binned_at` | Bin | — |
+| `resolved: true` or `status: done` | Shelf | done (kept for reference) |
+| `paused: true` | Shelf | paused, until `next_due` / `expected_by` less `remind_before` |
+| `shelved_at` (the user's **Shelve**) | Shelf | shelved, until taken back or its date comes |
+| `current_actor` someone else | Shelf | waiting, until `expected_by` has passed |
+| `current_actor` the owner or an AI agent (or none) | Desk | — |
+
+The checks run in that order. **Shelved** is the user's own act: it holds a
+project that would otherwise be on the Desk until the user takes it back,
+or until its date comes — `next_due` for a cadence, else `expected_by` less
+`remind_before`, the dates `recurring-projects` wakes a paused project by
+(a date already past when the project was shelved waits for the due date
+itself, or with that gone too, for the user). On that date
+`recurring-projects` clears `shelved_at`; the dashboard reads the same
+rule meanwhile. `agent-self-review` leaves a shelved project alone while
+it is shelved, as it does a binned one: the user parked it. Agents never
+shelve or bin a project themselves.
+
+- `GET /projects` keeps the card's shape (`mine`, `waiting`) and adds to
+  each item `place` (`desk` | `shelf`), `shelf_reason` (`waiting` |
+  `paused` | `done` | `shelved`), `until` (the day it returns by itself,
+  or null), `actor_kind` (`owner` | `agent` | `other` | `none`) and an
+  agent's `bin_proposal`. The card ignores them: the home page and the
+  attention list look and behave as before. `?shelf=1` adds `shelf` (the
+  paused and done projects the card's query leaves out), `?bin=1` adds
+  `bin` (binned ones, with `binned_at` and `shred_at`).
+- `GET /projects/item` adds `place` (the same fields, and `waitingOn`).
+- `POST /projects/place` takes, besides `bin`, `unbin` and `shred`:
+  **`shelve`** (writes `shelved_at`, takes the project out of the Bin) and
+  **`desk`** — whatever holds the project on the Shelf ends: `shelved_at`
+  and `binned_at` go, a rest ends (`paused: false`), a done project reopens
+  (`resolved: false`, `status: active`), and one still waiting on someone
+  else becomes the owner's move (`current_actor` the owner's slug; 409 when
+  `RETINUE_OWNER_ACTOR` is not set). **`keep`** answers an agent's Bin
+  proposal by dropping it; binning settles it too. Every answer carries
+  the new place and `previous` — the values the change replaced — which
+  **`undo`** `{fields}` writes back (only place fields, one line each). The
+  user's act like the rest: same origin, through the reverse proxy only.
+
+**The Projects page** (`projects.html`, `projects.js` with `full`) is one
+list: the Desk always — the owner's move first, then an agent's — and a
+**Shelf** checkbox, remembered per device (`retinue.view.projects-shelf`),
+that mixes the Shelf in, subdued, each row with its reason (*Waiting on
+Anna until 3 Jan*, *Paused until 1 Feb*, *Done*, *Shelved*). The **Bin**
+button lists the Bin, each row with **Restore** and **Shred** (two taps; the
+armed button says the content stays in the chamber's git history). Rows
+swipe like the Conversations list (`swipe-rows.js`): right shelves a Desk
+row or takes a Shelf row back to the Desk, left bins it — all the way, or
+the tray — and in the Bin, right restores. Each move offers Undo.
+
+**The project page** says where the project is, under its title, with the
+moves that fit: *On the Desk* (Shelve, Bin), *On the Shelf — waiting on
+Anna until 3 Jan* (Back to the Desk, Bin), *In the Bin since …* (Restore,
+Shred).
+
+**Bin proposals.** An agent that finds a project has lost its use —
+superseded by another project, or obsolete (its goal dropped or moot) —
+proposes the Bin by editing the project file's frontmatter, flat keys
+only:
+
+```yaml
+bin_proposed: superseded          # or: obsolete
+superseded_by: roof-repair-2027   # the successor, for a superseded one
+bin_proposed_note: Everything still open moved to the successor.
+bin_proposed_at: 2026-12-18
+bin_proposed_by: ara              # the proposing agent's basename
+```
+
+A superseded project's successor takes over whatever is still worth
+keeping first. A project that was simply done stays on the Shelf, not in
+the Bin: its record is the value. The project page shows the proposal with
+**Bin it** and **Keep it** (Keep removes the keys; `superseded_by` stays,
+it is a fact). The agent never bins.
+
+**Shredding a project others link to.** Before the file is deleted, every
+project that names it — `superseded_by`, or a wiki link `[[…]]` to its id,
+file name or (for `<dir>/overview.md`) directory — gets a dated line on its
+`## Log` (the section is added when missing), saying the project was
+shredded and where its content survives (the chamber's git history), and
+is committed with the shred. The answer lists them (`noted`).
 
 ## The life store page (`/sparql`)
 
