@@ -1451,6 +1451,13 @@ The e-mail path of the delivery gate becomes the messengers' inbound flow
    not a chat message, ten minutes is a ring in time, and a turn that files a
    document needs them.
 
+**The user's rules come first.** Between steps 3 and 4, the web gateway's
+rail checks the user's rules ([chat-rules.md](chat-rules.md)) by the gate
+sender and the subject. A mail a rule catches goes to the Shelf or the Bin at
+once, is accepted, and buys no push and no turn, a VIP's neither. The mail
+gateway decides none of that and needs no change: it offers the mail as
+always.
+
 **Who the sender is.** Every header of a mail is its sender's to write, the
 `From` address included; the one barrier before it is the mailbox provider's
 check of the `From` domain (DMARC), and that check is only sure to have looked

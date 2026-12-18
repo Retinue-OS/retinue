@@ -861,6 +861,13 @@ class ChatStateStore:
             # chat waits on the Shelf until then; past it with no answer, it
             # is back on the Desk. An arrival clears it (count_arrival).
             "expect_by": None,
+            # Which of the user's rules (scripts/chat_rules.py, issue #505)
+            # put the chat where it is: ``{"id", "at", "target"}`` — the
+            # rule, when, and the place it moved the chat to (shelf, bin).
+            # What "restore what this rule moved" goes by. Cleared by every later move of the
+            # chat (set_flags, an arrival that brings it back); None for a
+            # chat no rule moved.
+            "placed_by_rule": None,
             # The attention model's block for this chat (scripts/attention.py,
             # `item_from_doc`): importance, deadline, lead, sphere, tags, kind
             # and the delivery state. Written by the web-gateway when an
@@ -1990,13 +1997,16 @@ class ChatStateStore:
             if doc.get("archived") and not doc.get("muted"):
                 doc["archived"] = False
                 doc["binned_at"] = None
+                # Back on the Desk: no rule's placement describes it now.
+                doc["placed_by_rule"] = None
                 self._write(doc)
             return doc
 
     def set_flags(self, chat_id: str, *, archived: bool | None = None,
                   muted: bool | None = None, starred: bool | None = None,
                   binned: bool | None = None,
-                  forget_asked: bool = False) -> dict:
+                  forget_asked: bool = False,
+                  placed: dict | None = None) -> dict:
         """Set a chat's user-facing flags, which say where the user wants
         the chat on their screen and nothing else. `starred` puts it at the
         top of whichever list it is in, and is independent of the other two. (Whether a message is
@@ -2023,9 +2033,16 @@ class ChatStateStore:
         their mails (:func:`asked_through`) — in the same write, so no turn
         archives between the two. And ``asked_epoch`` moves on, so a turn
         that asked before it notes no ask when it completes
-        (:meth:`note_turn_done` ``epoch``)."""
+        (:meth:`note_turn_done` ``epoch``).
+
+        ``placed``: a rule made this move (chat_rules.placement), noted as
+        ``placed_by_rule`` in the same write. Any other change of the place
+        (archived, muted, binned) clears that note: the chat is no longer
+        where the rule put it on the rule's account."""
         with self._lock:
             doc = self._read(chat_id)
+            if archived is not None or muted is not None or binned is not None:
+                doc["placed_by_rule"] = dict(placed) if placed else None
             if archived is not None:
                 doc["archived"] = bool(archived)
                 if forget_asked and not archived:

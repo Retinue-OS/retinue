@@ -1450,6 +1450,19 @@ The derivation, the endpoint's request and answer shapes, and what the store
 being away does to the counts are in
 [messenger-chats.md](messenger-chats.md), "Unread · Read · Archived".
 
+**Rules** (issue #505, [chat-rules.md](chat-rules.md)). The user's standing
+"everything from X / with this subject goes to the Shelf / the Bin" is
+`<retinue-chat-rules>` (`components/chat-rules.js`): the list of rules with
+Remove and *Restore what it moved*, and a form that previews (the count, a few
+examples, the conversations with people apart behind *Include them*) before
+it creates. The Conversations page mounts it behind a *Rules* entry, and a
+contact's editor shows the person's rules with *Shelve / Bin everything from
+them*. A rule moves with the user's own flags and notes the move as
+`placed_by_rule` on the chat state. On arrival the rail applies it before the
+delivery gate. `GET /chats/rules`, `POST /chats/rules[/preview]`, `POST
+/chats/rules/<id>/delete|restore` (the user's act: same-origin, through the
+reverse proxy), and `scripts/chat-rules.py` for Ara on the user's word.
+
 ## Mail threads as chats
 
 A mail thread is a chat like any other — the same list, page, state document

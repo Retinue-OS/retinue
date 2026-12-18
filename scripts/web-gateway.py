@@ -593,6 +593,7 @@ import claude_auth
 import agent_models
 import content_policy
 import chat_state as chat_state_mod
+import chat_rules
 import chat_triage
 import contacts as contacts_mod
 import dictation_vocabulary
@@ -9973,6 +9974,10 @@ _CONTACT_RE = re.compile(r"^/contacts/([^/]+)/?$")
 _INTERNAL_CHAT_DRAFT_RE = re.compile(r"^/internal/chats/([^/]+)/draft/?$")
 _INTERNAL_CHAT_VERDICT_RE = re.compile(r"^/internal/chats/([^/]+)/verdict/?$")
 _INTERNAL_CHAT_FLAGS_RE = re.compile(r"^/internal/chats/([^/]+)/flags/?$")
+# The user's rules (docs/chat-rules.md): /chats/rules[/preview] and one
+# rule's /delete and /restore — for the dashboard and, under /internal, for
+# scripts/chat-rules.py.
+_CHAT_RULES_RE = re.compile(r"^(/internal)?/chats/rules(?:/(preview)|/(r-[0-9a-f]{8,32})/(delete|restore))?/?$")
 # The media id is the gateways' token_hex(16) — 32 hex chars, path-safe by
 # construction; the slug charset matches the gateway-registry slugs.
 _CHAT_MEDIA_RE = re.compile(r"^/chats/media/([A-Za-z0-9._-]+)/([0-9a-f]{32})/?$")
@@ -16156,7 +16161,7 @@ def _read_chat_flags(payload: dict) -> dict[str, bool]:
 
 
 def _set_chat_flags(chat_id: str, flags: dict[str, bool], *, user: bool = False,
-                    scope: list[str] | None = None) -> dict:
+                    scope: list[str] | None = None, placed: dict | None = None) -> dict:
     """Set a chat's flags and everything that follows from them: the list,
     the attention item, the mailbox. Returns the chat's state document.
 
@@ -16177,10 +16182,14 @@ def _set_chat_flags(chat_id: str, flags: dict[str, bool], *, user: bool = False,
 
     ``scope``: the Message-IDs the mailbox's archive reaches, where the
     action was about those only (Spam: the mails the chat held when the user
-    acted), as for _chat_flags_follow; else everything that has landed."""
+    acted), as for _chat_flags_follow; else everything that has landed.
+
+    ``placed``: the move is a user rule's (docs/chat-rules.md), noted on the
+    chat as ``placed_by_rule``; any other move clears that note."""
     before = _CHAT_STATE.get(chat_id)
     doc = _CHAT_STATE.set_flags(chat_id, **flags,
-                                forget_asked=user and flags.get("archived") is False)
+                                forget_asked=user and flags.get("archived") is False,
+                                placed=placed)
     # Binning is an archive to everything that follows one (the mailbox,
     # the attention item, a running turn's record): issue #505.
     if flags.get("binned") and "archived" not in flags:
@@ -16426,6 +16435,287 @@ def _chat_flags_follow(chat_id: str, flags: dict[str, bool], before: dict, doc: 
     elif flags.get("archived") is False:
         _mailbox_forget(chat_id, "archive")
     return doc
+
+
+# ── Rules: "everything from X goes to the Shelf / the Bin" (issue #505) ─────
+# The user's standing word about a sender, a domain, a contact or a subject
+# (docs/chat-rules.md). The logic is scripts/chat_rules.py; here is what
+# needs the chat list and the flags: the preview over the chats as they
+# stand, the retroactive move, "restore what this rule moved", and the
+# arrival hook (_chat_rule_arrival) the rail calls before the delivery gate.
+# A rule's move is the user's own (the same flags as their press, the
+# mailbox and the attention item following), noted on the chat as
+# `placed_by_rule`; any later move of the chat clears that note.
+
+_RULES = chat_rules.RulesStore(CHAT_STATE_DIR / "rules.json")
+# How many matches a preview shows by name.
+CHAT_RULES_EXAMPLES = 5
+
+
+def _rules_owns(cache: dict):
+    """``owns(contact id, channel, sender)`` for chat_rules.matches: whether
+    the address or handle is one the address-book person holds (their
+    e-mail addresses; their messenger accounts and phone numbers). The
+    person is read once per ``cache``; an unknown id holds nothing."""
+    def owns(contact_id: str, channel: str, sender: str) -> bool:
+        if contact_id not in cache:
+            try:
+                cache[contact_id] = _CONTACTS.get(contact_id)
+            except Exception as exc:  # noqa: BLE001 - an unreadable book holds nobody
+                print(f"[web-gateway] rules: contact {contact_id!r} unreadable ({exc})",
+                      flush=True)
+                cache[contact_id] = None
+        record = cache[contact_id]
+        if not record:
+            return False
+        if _is_mail(channel):
+            return sender.lower() in {str(e).lower() for e in record.get("emails") or []}
+        try:
+            ch, handle = contacts_mod.normalize_handle(channel, sender)
+        except Exception:  # noqa: BLE001 - not a handle of that channel
+            return False
+        if ch == contacts_mod.SMS and handle in (record.get("all_phones") or []):
+            return True
+        key = contacts_mod._match_key(ch, handle)
+        if any(contacts_mod._match_key(*acct) == key for acct in record.get("accounts") or []):
+            return True
+        # A number reaches the person on any channel that is a number.
+        return handle.startswith("+") and handle in (record.get("all_phones") or [])
+    return owns
+
+
+def _rules_chat_facts(chat: dict) -> dict:
+    """What a rule is matched against for a chat on the list (a
+    ChatSummary): a mail thread by its peer and its subject; a messenger
+    chat by its key — the peer of a one-to-one chat, a group's own id."""
+    channel = chat.get("channel") or ""
+    if _is_mail(channel):
+        peer = (chat.get("peer") or {}).get("address") or ""
+        return {"channel": channel, "mail": True, "sender": peer,
+                "subject": chat.get("name") or ""}
+    return {"channel": channel, "mail": False, "sender": chat.get("key") or ""}
+
+
+def _rules_scan(rule: dict) -> dict:
+    """Which chats on the list (Desk and Shelf; the Bin left out) the rule
+    catches: ``{"hits", "protected", "starred"}`` — lists of ChatSummaries.
+    `protected` are those a guarded rule catches only with
+    include_protected (chat_rules.guarded); `starred` those it would catch
+    but leaves alone (star > rule). Raises where the list cannot be built."""
+    owns = _rules_owns({})
+    out: dict = {"hits": [], "protected": [], "starred": []}
+    for chat in _chats_payload()["chats"]:
+        if chat.get("binned_at") or chat.get("list_group") == "bin":
+            continue
+        if not chat_rules.matches(rule, _rules_chat_facts(chat), owns):
+            continue
+        if chat.get("starred"):
+            out["starred"].append(chat)
+        elif chat_rules.guarded(rule) and chat.get("protected"):
+            out["protected"].append(chat)
+        else:
+            out["hits"].append(chat)
+    return out
+
+
+def _rules_example(chat: dict) -> dict:
+    return {"id": chat["id"], "name": chat.get("name") or chat["id"],
+            "channel": chat.get("channel"), "last": chat.get("last"),
+            "list_group": chat.get("list_group")}
+
+
+def _rules_preview(rule: dict) -> dict:
+    """POST /chats/rules/preview's answer for a (clean) rule."""
+    scan = _rules_scan(rule)
+    return {"count": len(scan["hits"]),
+            "examples": [_rules_example(c) for c in scan["hits"][:CHAT_RULES_EXAMPLES]],
+            "protected_count": len(scan["protected"]),
+            "protected_examples": [_rules_example(c)
+                                   for c in scan["protected"][:CHAT_RULES_EXAMPLES]],
+            "guarded": chat_rules.guarded(rule),
+            "starred_count": len(scan["starred"]),
+            "describe": chat_rules.describe(rule)}
+
+
+def _rules_target_flags(target: str) -> dict:
+    return {"binned": True} if target == "bin" else {"archived": True}
+
+
+def _rules_already_away(doc: dict, rule: dict) -> bool:
+    """Whether the chat is where the rule puts it, or further away: in the
+    Bin for any rule, on the Shelf for a Shelf rule."""
+    return bool(doc.get("binned_at")) or (rule["target"] == "shelf"
+                                          and bool(doc.get("archived")))
+
+
+def _rules_move(chat_id: str, rule: dict) -> bool:
+    """Put one chat where the rule says, as the user's move noted as the
+    rule's. Nothing for a starred chat, nor for one already there or
+    further away (a chat in the Bin is not fetched back to the Shelf).
+    True when the chat was moved."""
+    doc = _CHAT_STATE.get(chat_id)
+    if doc.get("starred"):
+        return False
+    if _rules_already_away(doc, rule):
+        return False
+    _set_chat_flags(chat_id, _rules_target_flags(rule["target"]), user=True,
+                    placed=chat_rules.placement(rule))
+    return True
+
+
+def _rules_apply(rule: dict) -> int:
+    """Move the chats the rule catches now (``apply: true``); the guarded
+    rule's protected chats only with include_protected. Returns how many
+    moved."""
+    scan = _rules_scan(rule)
+    chats = scan["hits"] + (scan["protected"] if rule.get("include_protected") else [])
+    moved = 0
+    for chat in chats:
+        try:
+            moved += _rules_move(chat["id"], rule)
+        except Exception as exc:  # noqa: BLE001 - the others still move
+            print(f"[web-gateway] rules: {chat['id']} not moved by {rule['id']} ({exc!r})",
+                  flush=True)
+    return moved
+
+
+def _rules_moved(docs: dict | None = None) -> dict[str, list[str]]:
+    """``{rule id: [chat id]}`` of the chats still where a rule put them."""
+    out: dict[str, list[str]] = {}
+    for chat_id, doc in (docs if docs is not None else _CHAT_STATE.all()).items():
+        placed = doc.get("placed_by_rule")
+        if chat_rules.still_placed(placed, None, bool(doc.get("archived")),
+                                   bool(doc.get("binned_at"))):
+            out.setdefault(placed["id"], []).append(chat_id)
+    return out
+
+
+def _rules_restore(rule_id: str) -> list[str]:
+    """Bring every chat the rule moved, and that is still where it put it,
+    back to the Desk (the user's own unarchive: the attention item comes
+    back as after their Restore). Returns the ids restored."""
+    restored = []
+    for chat_id in _rules_moved().get(rule_id, []):
+        try:
+            _set_chat_flags(chat_id, dict(chat_rules.RESTORE_FLAGS), user=True)
+            restored.append(chat_id)
+        except Exception as exc:  # noqa: BLE001 - the others still come back
+            print(f"[web-gateway] rules: {chat_id} not restored ({exc!r})", flush=True)
+    return restored
+
+
+def _rules_listing() -> dict:
+    """GET /chats/rules: every rule, oldest first, with how many chats are
+    still where it put them (``moved``) and its line in words."""
+    moved = _rules_moved()
+    return {"rules": [{**r, "moved": len(moved.get(r["id"], [])),
+                       "describe": chat_rules.describe(r)} for r in _RULES.all()]}
+
+
+def _rules_create(body: dict) -> tuple[int, dict]:
+    """POST /chats/rules (and its internal twin): store the rule; with
+    ``apply: true`` move what it catches now. ``(status, answer)``."""
+    try:
+        rule = chat_rules.clean_rule({k: v for k, v in body.items() if k != "apply"})
+    except ValueError as exc:
+        return 400, {"error": str(exc)}
+    if "apply" in body and not isinstance(body["apply"], bool):
+        return 400, {"error": "apply must be a boolean"}
+    try:
+        stored = _RULES.add(rule)
+    except ValueError as exc:
+        return 409, {"error": str(exc)}
+    except OSError as exc:
+        return 500, {"error": f"the rule could not be stored ({exc})"}
+    print(f"[web-gateway] rules: {stored['id']} — {chat_rules.describe(stored)}", flush=True)
+    answer = {"rule": {**stored, "describe": chat_rules.describe(stored)}, "moved": 0}
+    if body.get("apply") is True:
+        try:
+            answer["moved"] = _rules_apply(stored)
+        except Exception as exc:  # noqa: BLE001 - the rule stands; say what did not
+            answer["error"] = f"the rule is stored, but the chats could not be listed ({exc})"
+    _chats_cache_invalidate()
+    return 200, answer
+
+
+def _rules_preview_answer(body: dict) -> tuple[int, dict]:
+    try:
+        rule = chat_rules.clean_rule({k: v for k, v in body.items() if k != "apply"})
+    except ValueError as exc:
+        return 400, {"error": str(exc)}
+    try:
+        return 200, _rules_preview(rule)
+    except Exception as exc:  # noqa: BLE001 - the store away: say so
+        return 502, {"error": "the chat list is unavailable", "detail": str(exc)}
+
+
+def _rules_remove(rule_id: str) -> tuple[int, dict]:
+    gone = _RULES.remove(rule_id)
+    if gone is None:
+        return 404, {"error": "no such rule"}
+    print(f"[web-gateway] rules: {rule_id} removed — {chat_rules.describe(gone)}", flush=True)
+    # What it moved stays where it is (restore is its own act), and still
+    # knows which rule put it there.
+    return 200, {"removed": rule_id}
+
+
+def _rules_restore_answer(rule_id: str) -> tuple[int, dict]:
+    restored = _rules_restore(rule_id)
+    _chats_cache_invalidate()
+    return 200, {"id": rule_id, "restored": len(restored), "chats": restored}
+
+
+def _chat_rule_arrival(chat_id: str, entry: dict, doc: dict, *, move: bool = True) -> dict | None:
+    """The arrival hook (docs/chat-rules.md, "On arrival"): the rule an
+    inbound message goes by, or None — and, with ``move``, the chat put
+    where it says, as the user's move noted as the rule's. Asked by the
+    rail before the delivery gate, so a message a rule takes rings nothing,
+    is judged by nobody and buys no turn, a VIP's and an instructed
+    sender's included. A starred chat is not taken (star > rule). A guarded
+    rule (subject, domain) skips a protected chat unless it includes them.
+
+    A mail is matched by the sender the gate took it for (never the shown
+    sender: anyone can write a name) and its own subject or its thread's; a
+    messenger message by its chat — a one-to-one chat's peer, a group's
+    own id. Any failure is no rule: the arrival is delivered as ever."""
+    try:
+        if doc.get("starred"):
+            return None
+        rules = _RULES.all()
+        if not rules:
+            return None
+        parts = chat_state_mod.split_chat_ref(chat_id) or ("", None, "")
+        channel, key = parts[0], parts[2]
+        if _is_mail(channel):
+            facts = {"channel": channel, "mail": True, "sender": entry.get("gate_sender") or "",
+                     "subject": [entry.get("subject") or "", doc.get("name") or ""]}
+        else:
+            group = _chat_group(doc, channel, key)
+            senders = [key] if group else [key, entry.get("sender") or ""]
+            facts = {"channel": channel, "mail": False, "senders": senders}
+        rule = chat_rules.first_applying(rules, facts, lambda: _triage_protected(chat_id),
+                                         _rules_owns({}))
+        if rule is None:
+            return None
+        if move and not _rules_already_away(doc, rule):
+            _set_chat_flags(chat_id, _rules_target_flags(rule["target"]), user=True,
+                            placed=chat_rules.placement(rule))
+        elif move:
+            # There already, or further away, it simply stays: the arrival
+            # does not bring it back, whoever put it there. The new mail
+            # leaves the inbox as the thread's others did.
+            if _is_mail(channel):
+                _mailbox_follow_async(chat_id, "archive")
+        if move:
+            _chats_cache_invalidate()
+            print(f"[web-gateway] rules: {chat_id} arrival {entry.get('message_id') or ''} "
+                  f"to the {rule['target']} by {rule['id']} — no push, no triage, no turn",
+                  flush=True)
+        return rule
+    except Exception as exc:  # noqa: BLE001 - see the docstring
+        print(f"[web-gateway] rules: arrival in {chat_id} not checked ({exc!r}); "
+              "delivered as any message", flush=True)
+        return None
 
 
 # ── A mail thread's page, and a mail's original ──────────────────────────────
@@ -21171,6 +21461,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.split("?", 1)[0] in ("/chats/compose", "/chats/compose/"):
             self._handle_chats_compose()
             return
+        chat_rules_match = _CHAT_RULES_RE.match(self.path.split("?", 1)[0])
+        if chat_rules_match:
+            self._handle_chat_rules_post(*chat_rules_match.groups())
+            return
         internal_chat_draft_match = _INTERNAL_CHAT_DRAFT_RE.match(self.path)
         if internal_chat_draft_match:
             self._handle_internal_chat_draft(internal_chat_draft_match.group(1))
@@ -22159,6 +22453,89 @@ class Handler(BaseHTTPRequestHandler):
                               "muted": bool(doc.get("muted")),
                               "starred": bool(doc.get("starred")),
                               "binned_at": doc.get("binned_at") or None})
+
+    def _handle_chat_rules_post(self, internal, preview, rule_id, action) -> None:
+        """The user's rules (docs/chat-rules.md):
+
+            POST /chats/rules/preview        {match, target, include_protected?}
+                 -> {count, examples, protected_count, protected_examples, …}
+            POST /chats/rules                {match, target, include_protected?,
+                                              note?, apply?} -> {rule, moved}
+            POST /chats/rules/<id>/delete    -> {removed}
+            POST /chats/rules/<id>/restore   -> {id, restored, chats}
+
+        A rule moves chats with the user's own authority, so every POST is
+        the user's act: same-origin only (_user_act_same_origin), and only
+        through the reverse proxy (_request_from_edge), as a chat's flags
+        are. The /internal twins are scripts/chat-rules.py's
+        (_chat_rules_agent_allowed)."""
+        if internal:
+            body = self._agent_conversation_payload()
+            if body is None:
+                return
+            if not preview and not self._chat_rules_agent_allowed():
+                return
+        else:
+            if not self._user_act_same_origin():
+                return
+            # And, like a chat's flags, only through the reverse proxy: an
+            # agent inside the container (an arrival turn) must not reach the
+            # user's endpoint in place of the internal one and its proof.
+            ok, reason = self._request_from_edge("chat rules")
+            if not ok:
+                self._send_json(403, {
+                    "error": "rules are the user's own and are set here only from the "
+                             "dashboard through the reverse proxy",
+                    "detail": reason,
+                    "remedy": "On the user's word, Ara sets a rule with scripts/chat-rules.py "
+                              "(POST /internal/chats/rules)."})
+                return
+            body = self._read_json_body()
+            if body is None:
+                self._send_json(400, {"error": "invalid JSON"})
+                return
+        if preview:
+            self._send_json(*_rules_preview_answer(body))
+        elif action == "delete":
+            self._send_json(*_rules_remove(rule_id))
+        elif action == "restore":
+            self._send_json(*_rules_restore_answer(rule_id))
+        else:
+            self._send_json(*_rules_create(body))
+
+    def _chat_rules_agent_allowed(self) -> bool:
+        """Whether an agent's call that changes the rules (add, remove,
+        restore — not a preview) speaks for the user: it carries the proof of
+        a dashboard thread's turn the user started and that is running now
+        (``X-User-Turn``, RETINUE_USER_TURN — _user_turn_valid), and no
+        arrival turn's token. A rule moves every chat it catches, a person's
+        included, from now on; that is the user's word, never what an
+        arrival turn, a triage follow-up, a scheduled job or any session
+        without the proof decided. Answers 403 and returns False otherwise."""
+        if self.headers.get(ARRIVAL_TURN_HEADER, "").strip():
+            self._send_json(403, {"error": "an arrival turn cannot set or change rules: "
+                                           "a rule is the user's own word"})
+            return False
+        if not _user_turn_valid(self.headers.get(USER_TURN_HEADER, "").strip()):
+            self._send_json(403, {"error": "a rule is set only on the user's word: from a "
+                                           "dashboard thread's turn the user started "
+                                           "(RETINUE_USER_TURN), or by the user on the "
+                                           "Conversations page"})
+            return False
+        return True
+
+    def _handle_internal_chat_rules_list(self) -> None:
+        """GET /internal/chats/rules — the rules, for scripts/chat-rules.py:
+        token-gated like every /internal/chats call, read-only."""
+        if _sparql_cross_site(self.headers):
+            self._send_json(403, {"error": "cross-site request rejected"})
+            return
+        token = self.headers.get("X-Conversation-Backend-Token", "")
+        if not CONVERSATION_BACKEND_TOKEN or not hmac.compare_digest(
+                token, CONVERSATION_BACKEND_TOKEN):
+            self._send_json(403, {"error": "forbidden"})
+            return
+        self._send_json(200, _rules_listing())
 
     def _handle_internal_chat_flags(self, raw_id: str) -> None:
         """An agent sets a chat's flags (body {archived?, muted?, starred?},
@@ -24078,6 +24455,23 @@ class Handler(BaseHTTPRequestHandler):
             untold = mail and (counted or _arrival_untold(counted_doc, entry["message_id"],
                                                           inbound_seq))
             repeat = again and not untold
+            # The user's rules (docs/chat-rules.md), before anything else
+            # decides about the arrival: a message a rule takes goes to its
+            # place — the Shelf or the Bin, where a chat already there or
+            # further away stays — and is done with. No un-archive, no
+            # attention arrival, no push, no turn (a VIP's or an instructed
+            # sender's neither), no triage; the handover is accepted.
+            # A repeated offer of a mail is asked too, without a move: a rule
+            # that takes it now buys it no turn on the second offer either.
+            ruled = _chat_rule_arrival(chat_id, entry, counted_doc, move=not repeat)
+            if ruled is not None:
+                if untold:
+                    _arrival_told(chat_id, entry["message_id"])
+                body = {"ok": True, "id": chat_id, "pushed": False, "rule": ruled["id"]}
+                if payload.get("handover") is True:
+                    body["accepted"] = True
+                self._send_json(200, body)
+                return
             # A new message in an archived chat would otherwise land invisible;
             # muted is the explicit "keep it archived" opt-out. Decided inside
             # the state lock (see ChatState.unarchive_unless_muted): the
@@ -26157,6 +26551,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if conv_path in ("/chats/triage", "/chats/triage/"):
             self._send_json(200, _triage_payload())
+            return
+        if conv_path in ("/chats/rules", "/chats/rules/"):
+            self._send_json(200, _rules_listing(), {"Cache-Control": "no-store"})
+            return
+        if conv_path in ("/internal/chats/rules", "/internal/chats/rules/"):
+            self._handle_internal_chat_rules_list()
             return
         if conv_path in ("/contacts", "/contacts/"):
             self._handle_contacts_get(conv_query)
