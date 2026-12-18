@@ -3164,7 +3164,7 @@ class RetinueChatPage extends HTMLElement {
       body = '<div class="center muted">&#8230;</div>';
     } else if (this._state === 'error') {
       body = `<div class="center muted"><p>${esc(this._error)}</p>` +
-        `<p><a class="backlink" href="${CHATS_URL}">&#8249; All chats</a></p></div>`;
+        `<p><a class="backlink" href="${CHATS_URL}">&#8249; All conversations</a></p></div>`;
     } else {
       body = this._headHtml() + this._panesHtml();
     }

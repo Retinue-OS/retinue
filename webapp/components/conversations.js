@@ -150,6 +150,25 @@ class RetinueConversations extends HTMLElement {
   connectedCallback() {
     if (!this.shadowRoot) this.attachShadow({ mode: 'open' });
     this._full = this.hasAttribute('full');
+    // conversations.html lists nothing any more (issue #505): the list of
+    // conversations is the Conversations page, chats.html (`list-href`).
+    // The page still opens a thread (#conversation-<id>, with its "About
+    // this" panel) and the composer (#new) — every link to a thread stays
+    // good — and wherever it would show its list it goes there instead.
+    if (this._listHref() && !this._onShow) {
+      // Back on this page from the back-forward cache: it may leave again.
+      this._onShow = () => { this._leaving = false; };
+      window.addEventListener('pageshow', this._onShow);
+    }
+    // The kinds the Conversations page does not list — project edit
+    // commands and the Ask-Ara connector's cowork threads — are still listed
+    // here, by address: ?list=edits, ?list=cowork (linked from that page).
+    const kept = this.getAttribute('list-href') ? this._keptList() : '';
+    if (kept) this._scope = kept;
+    if (this._listHref() && !kept && !CONV_HASH_RE.test(location.hash || '') && !COMPOSER_HASH_RE.test(location.hash || '')) {
+      this._leaveToList(false);
+      return;
+    }
     if (this._full && !this._swipe) {
       this._swipe = new SwipeRows(this, {
         onQuick: (id, action, el) => this._setFlags(id, action, el),
@@ -729,14 +748,55 @@ class RetinueConversations extends HTMLElement {
   // pushed), going back would leave the PWA — drop the hash in place instead.
   _openList() {
     if (this._pushDepth > 0) { history.back(); return; }
+    // A thread opened from the Conversations page: back is back there, as
+    // it was left (its own history entry), rather than a second copy.
+    if (this._listHref()) { this._leaveToList(true); return; }
     if (location.hash) history.replaceState(null, '', location.pathname);
     this._showList();
   }
 
   _showList() {
+    if (this._listHref()) { this._leaveToList(false); return; }
     this._active = null;
     this._composing = false;
     this.render();
+  }
+
+  // Where the list is when it is another page's (`list-href`), or ''. Not
+  // for a list this page still keeps (_keptList).
+  _listHref() {
+    const href = this.getAttribute('list-href') || '';
+    return /^\/[^/]/.test(href) && !this._keptList() ? href : '';
+  }
+
+  // The list this page keeps by address: 'edits' or 'cowork', else ''.
+  _keptList() {
+    try {
+      const v = new URLSearchParams(location.search || '').get('list');
+      return v === 'edits' || v === 'cowork' ? v : '';
+    } catch (_e) { return ''; }
+  }
+
+  // Off to that page. `back`: the entry below this one is it (the thread
+  // was opened from there), so go back to it as it was left; otherwise the
+  // address is replaced in place — a deep link, or this page's own list.
+  _leaveToList(back) {
+    // Once on the way out, nothing more: a popstate the step back fires on
+    // its way must not navigate a second time.
+    if (this._leaving) return;
+    this._leaving = true;
+    if (this._timer) clearInterval(this._timer);
+    this._timer = null;
+    if (back && this._openedFrom(this._listHref()) && history.length > 1) { history.back(); return; }
+    location.replace(this._listHref());
+  }
+
+  _openedFrom(href) {
+    try {
+      const here = new URL(location.href);
+      const ref = new URL(document.referrer || '', here);
+      return !!document.referrer && ref.origin === here.origin && ref.pathname === href;
+    } catch (_e) { return false; }
   }
 
   _openComposer() {
@@ -877,6 +937,13 @@ class RetinueConversations extends HTMLElement {
   // connector writes for every exchange with an outside Claude session.
   _filterHtml() {
     if (!this._full) return '';
+    // Edits and Cowork alone, where this page keeps only those (?list=):
+    // the rest is the Conversations page's.
+    if (this.getAttribute('list-href')) {
+      const tab = (scope, label) =>
+        `<button class="filter-tab${this._scope === scope ? ' on' : ''}" data-scope="${scope}">${label}</button>`;
+      return `<div class="filter">${tab('edits', 'Edits')}${tab('cowork', 'Cowork')}</div>`;
+    }
     const tab = (scope, label) =>
       `<button class="filter-tab${this._scope === scope ? ' on' : ''}" data-scope="${scope}">${label}</button>`;
     // Desk and Shelf (issue #505): the same words as the Chats page.
@@ -908,7 +975,7 @@ class RetinueConversations extends HTMLElement {
   // navigation row at the top of conversations.html (components/nav.js).
   _footerHtml() {
     if (this._full) return '';
-    return `<a class="all-link" href="/conversations.html">${this._allLinkLabel()}</a>`;
+    return `<a class="all-link" href="/chats.html">${this._allLinkLabel()}</a>`;
   }
 
   _allLinkLabel() {

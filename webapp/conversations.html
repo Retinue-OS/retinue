@@ -5,17 +5,19 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#0b0d12">
-  <title>Retinue — Threads</title>
+  <title>Retinue — Conversations</title>
 
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icons/icon-192.png">
   <link rel="apple-touch-icon" href="/icons/icon-192.png">
   <link rel="stylesheet" href="/styles.css">
 
-  <!-- The same conversations component the dashboard card uses, but in `full`
-       mode: every thread, an Active/Archived filter, and no five-item cap. This
-       dedicated page keeps the dashboard itself uncluttered. The component's
-       own header carries the title, so the page adds no chrome of its own. -->
+  <!-- One thread with Ara, full page: #conversation-<id> (with its "About
+       this" companion panel) or the composer, #new. The list of
+       conversations is the Conversations page (chats.html, issue #505):
+       without a thread in the address this page goes there in place
+       (`list-href`), and so does closing the thread. Every link to a thread
+       (pushes, project pages, the chat rows of threads) stays good. -->
   <script type="module" src="/components/conversations.js"></script>
   <!-- Keeps an open thread's locked frame the height that is actually
        visible on the phone (styles.css reads --frame-h). -->
@@ -32,8 +34,8 @@
 </head>
 <body>
   <main>
-    <retinue-nav current="threads"></retinue-nav>
-    <retinue-conversations full heading="Threads"></retinue-conversations>
+    <retinue-nav current="conversations"></retinue-nav>
+    <retinue-conversations full list-href="/chats.html" heading="Conversations"></retinue-conversations>
     <retinue-shelf></retinue-shelf>
   </main>
 

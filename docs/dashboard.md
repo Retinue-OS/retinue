@@ -49,7 +49,9 @@ them is a dead end, and on them it starts with a back button (`<retinue-nav
 back>`). The row only reports the press (`retinue-back`); the page decides
 where it goes: back to where the drill-down was opened from inside the app,
 or, opened cold (a push, a bookmark), to the home; an open thread on the
-home or the Threads page closes in place. A project being edited goes back
+home closes in place, and one on `conversations.html` goes back to the
+Conversations page (a step back where it was opened from there, else in
+place). A project being edited goes back
 like any other page — the edit is kept on the device and the editor opens
 again with it on the next visit; only the editor's own × drops the changes
 (back used to cancel the edit). The page's own bar (title, Archive, minimize, model picker, menu)
@@ -74,18 +76,20 @@ navigation); in the wide layout (`isWideFrame` in
 `webapp/components/base.js`) it fills a fixed frame and scrolls internally.
 The home carries no news: a feed there defeats the point of a
 distraction-free list of what wants attention, so the news lives only on its
-own page (`news.html`), one tap away in the navigation row. *Threads* is `conversations.html`, which lists
-every thread with an Active/Archived/Edits/Cowork filter — the last two being
-where the otherwise hidden kinds (project edit commands, and the Ask-Ara
-connector's cowork audit threads) are reachable. Its tiles swipe by the
-mechanism the Chats page's rows use (`components/swipe-rows.js`; what a
-swipe does there is in "Chats: unread, read, archived" below):
-a swipe right archives an active thread or restores an archived one at once,
-a swipe left (or a long press) opens a tray of Star · Archive · Mute, or
-Star · Restore · Mute/Unmute · Delete. A commit that takes a row out of view
-offers Undo for 15 s (the toast stays while a finger is on it). The open thread's bar keeps its Archive button
-and has a ☆/★ beside it. Archived threads drop off the active list but stay
-on that page; what each action means is in "Archived, muted, starred,
+own page (`news.html`), one tap away in the navigation row. *Conversations*
+is `chats.html`: one list of messenger chats, mail threads and threads with
+Ara (see "Conversations" below). A thread opens full page on
+`conversations.html#conversation-<id>`, which every link to a thread still
+uses; that page lists no threads of its own any more (without a thread in
+its address it goes to the Conversations page), except the otherwise hidden
+kinds, by address: `conversations.html?list=edits` (project edit commands)
+and `?list=cowork` (the Ask-Ara connector's audit threads), linked at the
+foot of the Conversations page, whose tiles swipe by the mechanism the
+Conversations page's rows use (`components/swipe-rows.js`): a swipe right
+archives an active thread or restores an archived one at once, a swipe left
+(or a long press) opens a tray of Star · Archive · Mute, or Star · Restore ·
+Mute/Unmute · Delete. The open thread's bar keeps its Archive button and has
+a ☆/★ beside it; what each action means is in "Archived, muted, starred,
 deleted" below.
 
 Shell updates apply themselves: the service worker versions itself from a
@@ -1275,12 +1279,68 @@ still work exactly as before. Set `VAPID_SUBJECT` to the operator's contact
 address; deleting the stored key invalidates every existing subscription, so
 devices would need to re-enable.
 
-## Chats: unread, read, archived
+## Conversations
 
-The Chats page (`chats.html`) shows three tabs (issue #505): the **Desk**
-— unread chats first, then read ones — the **Shelf** (archived) and the
-**Bin** (binned, shredded after `CHAT_BIN_DAYS`; [chat-triage.md](chat-triage.md),
-"The Bin"). **Whose turn** decides between Desk and Shelf for a read chat:
+<a id="chats-unread-read-archived"></a>
+The **Conversations** page (`chats.html`, the navigation row's
+*Conversations* tab; issue #505) is the one list for messenger chats, mail
+threads and conversations with Ara. Every row is in one of three places —
+the **Desk** (in front of the user), the **Shelf** (put away, nothing lost)
+and the **Bin** (thrown out, shredded after `CHAT_BIN_DAYS`;
+[chat-triage.md](chat-triage.md), "The Bin") — and the page shows them as:
+
+- **One list with two checkboxes.** *Desk* is always on; *Shelf* (on or off,
+  remembered per device, `retinue.chats.shelf`) mixes the shelved rows in,
+  subdued, in a section of their own after the Desk's. The **Bin** is a view
+  of its own (the *Bin* button beside the checkboxes, *‹ Desk* back), with
+  each row's shred date and Restore / Shred.
+- **Search** (the field under the head, which takes dictation) covers the
+  Desk and the Shelf alike whatever the checkbox, and the Bin only with
+  *Search the Bin*; results are one list, newest first, shelved and binned
+  rows subdued.
+- **The Desk is always sorted**, by the stored sorting (`GET /chats/triage`,
+  asked with every refresh; opening the page starts nothing), into sections:
+
+  | Section | Holds |
+  |---|---|
+  | **Starred** | starred chats, outside the sorting (also one waiting on the other side): something new — an unread message, a passed answer-by — first, then by activity. Its heading collapses it (remembered per device); collapsed it keeps a count and a dot while something in it is new. No section action touches a starred row. |
+  | **Needs you** | the sorting's `action`; a chat whose `expect_by` passed with no answer (`no_answer`, its row saying so); an unread conversation with Ara |
+  | **Proposed for the Shelf** | `archive`, with **Shelve all** |
+  | **Proposed for the Bin** | `delete` (a person's chat never: it is shown as a Shelf proposal), with **Bin all** |
+  | **New arrivals** | a Desk chat with no fresh sorting: none yet, a failed one, a message since (`inbound_seq`), or the user wrote in it since |
+  | **With Ara** | a read conversation with Ara still on the Desk: never swept, never proposed, so it sits quietly after the sorted sections rather than among New arrivals |
+
+  Each section's heading closes and opens it (remembered per device,
+  `retinue.chats.triage.closed`). Rows carry the sorting's one-line note,
+  and where follow-ups write Ara's note on an action chat, that note, the
+  row opening the chat on Ara's pane. *Shelve all* and *Bin all* each have
+  one Undo; nothing a section offers erases. The **Triage** button runs a
+  sorting now (`POST /chats/triage`); the small **Sorting** disclosure says
+  how the last run went — or the scheduled sweep's `sweep.running`,
+  `last_at` and `next_at`, where the gateway states them — and holds *Sort
+  again* and the feedback on the sorting. There is no separate triage view:
+  a `#triage` link lands on the Desk.
+- **The list holds still while the user reads it.** A refresh changes rows in
+  place (a count, a preview) but inserts, removes and reorders nothing: new
+  arrivals and rows the sorting moved wait behind a pill at the top (*3 new
+  · show*); a row taken away elsewhere (shelved on another device, binned,
+  answered) greys out with a short reason; a row the sorting moved stays put,
+  saying where it now belongs. The pill, or leaving the page and coming back,
+  merges everything; merged rows carry a *new* mark until the next merge. What
+  the user does to a row from here shows at once, and moves that row alone.
+  Section actions act on the snapshot: they send the ids of the rows on
+  screen, never what the section holds by now, and while held-back rows
+  touch the section the button says so (*Bin 14 shown — 2 new not
+  included*). The same holds in the Bin view.
+- **＋** starts a new conversation: *New conversation with Ara* (the thread
+  composer, `conversations.html#new`) and what `GET /chats/compose` offers
+  (*New e-mail*).
+- **Rules** opens the user's standing rules ("bin everything from X") in a
+  panel: `<retinue-chat-rules>`, loaded on demand
+  (`components/chat-rules.js`); where it is not there the panel says *Rules
+  are not available*.
+
+**Whose turn** decides between Desk and Shelf for a read chat:
 one whose newest message is the user's own waits on the other side
 (`waiting`, with `waiting_since`) and is on the Shelf, its row saying since
 when. Under the composer, while the user's message is the newest, the chat
@@ -1288,27 +1348,27 @@ page offers **Expect an answer within 1 · 4 · 7 days** (`POST
 /chats/<id>/expect {days|null}` sets the chat's `expect_by`; the user's act,
 same origin). An answer ends the wait — it is unread, on the Desk — and
 clears the date, and so does a new message of the user's; a date that passes
-with no answer brings the chat back to the Desk, the row saying none came
-(`no_answer`). `waiting` is a word beside `list_group`, which stays `read`;
-the payload's `waiting` counts them. Not yet: such chats on the home list's
-*Waiting on others*.
+with no answer brings the chat back to the Desk, under *Needs you*, the row
+saying none came (`no_answer`). `waiting` is a word beside `list_group`, which
+stays `read`; the payload's `waiting` counts them. Not yet: such chats on the
+home list's *Waiting on others*.
 
 **Conversations with Ara are chats** (issue #505, step 4b, first part).
 `GET /chats` lists every dashboard thread of kind `chat` beside the
 messengers' chats: channel `ara` (the mark *A*), id `ara:<thread id>`, its
-title as the name, `href` to its page, and the same places — Desk (unread,
-then read), Shelf (archived; and waiting while Ara's turn runs), Bin — with
-the same swipes and tray. Nothing moves: the thread stays a thread, and
+title as the name, `href` to its page, and the same places — Desk (unread
+under *Needs you*, read under *With Ara*), Shelf (archived; and waiting
+while Ara's turn runs), Bin — with the same swipes and tray. Nothing moves: the thread stays a thread, and
 `POST /chats/ara:<id>/flags|read|delete` is the thread's own flags, read and
-delete. Edit, cowork and companion threads are hidden, as they are from the
-Threads page. They are added in the GET handler only
+delete. Edit, cowork and companion threads are hidden (edit and cowork threads are
+listed on `conversations.html?list=edits|cowork`). They are added in the GET handler only
 (`_chats_page_payload`): triage and the attention list, which has threads as
 items of its own, read the messengers' chats alone.
 
 **Conversations about a conversation** (step 4b, second part). A thread has
 companions too, as a chat has: side conversations with Ara about it — "why
-did you propose that?", "why did that take so long?". On the Threads page
-the thread bar's **About this** button shows or hides them beside the thread
+did you propose that?", "why did that take so long?". On a thread's own
+page (`conversations.html#conversation-<id>`) the thread bar's **About this** button shows or hides them beside the thread
 (a second column on a wide screen, the lower part of the page on a phone;
 remembered on the device). The panel is `<retinue-companions>`
 (`components/companions.js`) and works like the chat page's: one open
@@ -1319,15 +1379,14 @@ turns carry a note with that thread's newest messages and where its turns
 are logged. `GET /conversations/<id>/companion` reads the panel, `POST`
 mints the open one, `…/close` and `…/open {id}` work it (the user's act,
 same origin). One level only; deleting the thread, by hand or by the
-Shredder, deletes them. The Threads page itself stays for now, beside the
-Ara rows on the Chats page. Underneath, every chat is in one of four groups,
+Shredder, deletes them. Underneath, every chat is in one of four groups,
 **Unread · Read · Archived · Bin**, and the gateway says which: every chat in
 `GET /chats` carries `list_group`, `unread` and `inbound_seq` (the count of
-arrivals the summary includes), and the payload `counts` — chats per group,
-for the tabs. (`group` on a chat is the boolean "a group chat", as before.)
+arrivals the summary includes), and the payload `counts` — chats per group
+(the Desk's unread count, the Bin's count). (`group` on a chat is the boolean "a group chat", as before.)
 
-Within each group (starred chats first) the list is ordered by **last
-activity**, newest first: the summary's `active`, the later of the chat's own
+Within each section the list is ordered by **last activity**, newest first
+(on the Desk unread rows first; on the dashboard card starred first): the summary's `active`, the later of the chat's own
 last message — inbound or outbound, the user's or a send of Ara's — and the
 user's exchange with Ara in its companion thread: the user's messages there
 and Ara's replies to them. Ara's unprompted companion turns (the note on an
@@ -1335,11 +1394,9 @@ arrival, a triage follow-up; marked `arrival`) and the thread's opening line
 do not count, so neither a Triage press nor opening the pane reorders the
 list. `last` still says what the row previews and when.
 
-Beside the tabs, **Triage** sorts the *Unread* tab on the user's press into
-action (see Ara), proposed archive and proposed delete, with *Archive all* /
-*Delete all* per section and, where follow-ups are switched on
-(`CHAT_TRIAGE_FOLLOWUPS`, off by default), Ara's note on each action chat
-from a follow-up in its companion — [chat-triage.md](chat-triage.md).
+How the sorting itself runs — the press, the follow-ups
+(`CHAT_TRIAGE_FOLLOWUPS`, off by default) and their notes — is
+[chat-triage.md](chat-triage.md).
 
 - A chat is **unread** while its latest inbound message has neither been
   replied to nor marked read, and **read** once it has — by a reply from the
@@ -1362,30 +1419,32 @@ from a follow-up in its companion — [chat-triage.md](chat-triage.md).
   clock). A message is one arrival however often its channel delivers it,
   and one a fast clock stamped a little ahead of the mark that read it stays
   read. An agent's own outbound message changes nothing: it is no reply.
-- On the page's rows a **swipe right marks as read** (on *Unread*), a
-  **swipe left reveals the tray** (on *Unread* and *Read*; however far or
-  fast, a swipe left never archives — Archive is a tap on the tray); on the
-  *Archived* tab a swipe right restores and a swipe left reveals the tray.
-  The tray is the
-  same on every tab and every channel — Star, on *Unread* Mark read, Archive
-  and Mute (on *Archived* Restore and Mute or Unmute), Spam and Delete — with
-  one exception: **Spam** is for mail threads only (a messenger has no junk
-  folder; mute the chat instead). Right-click and the context-menu key open
-  the tray too, so a keyboard reaches what a swipe does.
-- **Delete** takes two taps (the armed button says what the second does:
-  "Delete for good?", "Move mails to Trash?" on mail) and has no Undo. Every
+- On the page's rows a **swipe right marks as read** (an unread row), a
+  **swipe left reveals the tray** (however far or fast, a swipe left never
+  shelves — Archive is a tap on the tray); on a shelved row a swipe right
+  restores it to the Desk, in the Bin it takes the row out of the Bin. The
+  tray is the same on every row and every channel — Star, on an unread row
+  Mark read, Archive and Mute (on a shelved row Restore and Mute or Unmute),
+  Spam and Bin; in the Bin Restore and Shred — with one exception: **Spam**
+  is for mail threads only (a messenger has no junk folder; mute the chat
+  instead). Right-click and the context-menu key open the tray too, so a
+  keyboard reaches what a swipe does.
+- **Shred** (the Bin's alone) takes two taps (the armed button says what the
+  second does: "Shred for good?"; on mail the mails move to the Trash) and
+  has no Undo. Every
   other action that takes a chat out of view offers **Undo for 15 s**; Spam
   is deferred — nothing is sent until the window ends, and a page hidden or
   left sends it at once (`keepalive`). A failed action brings the row back
   with the server's own reason.
 - **Multi-select**: a long press starts it (a tap then toggles a row, Space
   on a focused row, Shift-click a range on a wide screen); a bar offers the
-  tab's actions for every selected chat — Spam only when all are mail — with
+  rows' tray actions for every selected chat — Spam only when all are mail — with
   one request per chat, one Undo for the batch, failures counted and each
-  failed row saying why, and a bulk Delete in two taps. Esc, Cancel, the
-  back gesture or a tab switch end it. The triage view selects the same way
-  ([chat-triage.md](chat-triage.md)).
-- **The Chats filter**: under the tabs, one choice of four narrows the tab.
+  failed row saying why, and a bulk Shred in two taps. Esc, Cancel, the back
+  gesture, a switch of view, Shelf or filter end it. While selecting, each
+  Desk section offers *Select all* in place of its own action; a closed
+  section's rows are in no selection.
+- **The filter**: under the search, one choice of four narrows the list.
   **The mode in force** — the choice carries its name, "Chores" or "Focused
   on customers", and is changed on the home, never here — shows the chats
   that mode admits, by the home list's own rule (`attention.admitted`: the
@@ -1400,8 +1459,8 @@ from a follow-up in its companion — [chat-triage.md](chat-triage.md).
   is every chat. `GET /chats` says each per chat (`in_focus`,
   `participated`, `in_contacts`) and names the mode (`focus`); the page
   derives nothing. What to know about it:
-  - a filter never hides unsaid: the line under it counts the chats of the
-    tab it hides, with *Show all*; the tabs' own counts stay unfiltered;
+  - a filter never hides unsaid: the line under it counts the conversations
+    it hides, with *Show all*; the Desk's unread count stays unfiltered;
   - the mode choice is off while the mode admits everything (focus switched
     off on the instance) or is not known, and the list is then unfiltered;
     a mode that admits little (Rest) shows little, and when the schedule
@@ -1411,15 +1470,15 @@ from a follow-up in its companion — [chat-triage.md](chat-triage.md).
     customers* — file the contact, or correct the sphere on the home;
   - participation is what the ledger holds: a mailbox or messenger mirrored
     only from some day on knows nothing of what was written before;
-  - the choice is remembered per device; the dashboard card and the triage
-    view are not filtered.
+  - the choice is remembered per device; the dashboard card and a search
+    are not filtered.
 - **Spam** (`POST /chats/<id>/spam`, mail only) moves the thread's inbound
   mails to the mailbox's Junk folder (`MAIL_JUNK_FOLDER`), and only then mutes
   and archives the chat. Restore or Unmute bring it back like any muted
   chat; the mails stay in Junk — the mailbox follows the chat, never back
   (docs/mail-chats.md).
 - The badge on a row is the number of messages that have arrived since the
-  user last dealt with the chat; the *Unread* tab carries the number of
+  user last dealt with the chat; the *Desk* checkbox carries the number of
   unread chats.
 - *Mark as read* settles the chat's attention item as *Mark handled* does and
   offers **Undo** for a few seconds. The undo
@@ -2478,7 +2537,7 @@ asks for that" — with the gateway's sentence as one bounded line, and the
 thread is badged and woken as for a failure, since the user has not seen
 the end of it.
 
-**A new mail.** `GET /chats/compose` answers what the ＋ of the Chats page
+**A new mail.** `GET /chats/compose` answers what the ＋ of the Conversations page
 can offer: `{"channels": [{"channel": "email", "label": "E-mail",
 "accounts": ["me@example.org"]}]}` — a channel for each whose gateway takes a
 new conversation (today e-mail), with the mailboxes whose gateway is up; no
@@ -2574,7 +2633,7 @@ existed. The opt-out is the separate **`muted`** flag: a muted thread stays
 where it is, however much arrives. These are the chats' flags, with the
 chats' words:
 
-- **Archive** — the thread bar's button and the Threads page's swipe right
+- **Archive** — the thread bar's button and the Conversations page's tray
   (`POST /conversations/<id>/archive`, or `…/flags` `{archived: true}`): out of
   the list until something new is filed into it. `muted` is untouched.
 - **Mute** — the tray's (`…/flags` `{archived: true, muted: true}`): out of the
@@ -2583,7 +2642,7 @@ chats' words:
   tray sends both.
 - **Unmute** — the next message brings the thread back; until then it stays
   archived.
-- **Restore** — the swipe right on the Archived tab, the tray's, and the
+- **Restore** — the swipe right on a shelved row, the tray's, and the
   thread bar's *Unarchive* alike: back in the list, and `muted` cleared, so
   the ways back in never disagree.
 - **Star** (`starred`) — the user's mark: the thread sorts above the rest of
@@ -2593,7 +2652,7 @@ chats' words:
   attention signal: no importance, no delivery, nothing on the home. Chats
   carry the same flag (`POST /chats/<id>/flags`).
 - **Bin** (`…/flags` `{binned: true}`; issue #505) — the tray's, on the
-  Desk and the Shelf (the Threads page's Active and Archived tabs), never for
+  Desk and the Shelf, never for
   a starred thread nor a chat's companion (409: it goes with its chat).
   Binning archives and unstars and stamps `binned_at`; the thread is kept
   whole under the **Bin** tab (`GET /conversations?bin=1`, each with its
