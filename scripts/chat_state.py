@@ -862,10 +862,9 @@ class ChatStateStore:
             # is back on the Desk. An arrival clears it (count_arrival).
             "expect_by": None,
             # Which of the user's rules (scripts/chat_rules.py, issue #505)
-            # put the chat where it is: ``{"id", "at", "target", "from"}`` —
-            # the rule, when, the place it moved the chat to (shelf, bin)
-            # and the one it came from (desk, shelf). What "restore what
-            # this rule moved" goes by. Cleared by every later move of the
+            # put the chat where it is: ``{"id", "at", "target"}`` — the
+            # rule, when, and the place it moved the chat to (shelf, bin).
+            # What "restore what this rule moved" goes by. Cleared by every later move of the
             # chat (set_flags, an arrival that brings it back); None for a
             # chat no rule moved.
             "placed_by_rule": None,
