@@ -232,7 +232,9 @@ export function pickWakeThread(entries, now, windowMs = WAKE_WINDOW_MS) {
 //                               per take): play the warning tone
 //   {type: 'noise'}             what began as speech was the room getting
 //                               louder: back to waiting, nothing was heard
-//   {type: 'end', reason}       the take is over: 'silence' after speech;
+//   {type: 'end', reason}       the take is over: 'silence' after speech
+//                               (carrying lastVoiceAt, the last voiced
+//                               frame's time, see keepThrough);
 //                               'max' when it ran to the length cap; or
 //                               'unsure' when the no-speech window closed
 //                               after a run was taken back as the room. Only
@@ -376,7 +378,7 @@ export class Vad {
     } else {
       this._dipped = true;
       this._learn(lv);
-      if (now - this._lastVoice >= o.silenceMs) return this._done({ type: 'end', reason: 'silence' });
+      if (now - this._lastVoice >= o.silenceMs) return this._done({ type: 'end', reason: 'silence', lastVoiceAt: this._lastVoice });
     }
     return null;
   }
@@ -404,6 +406,32 @@ export class Vad {
     this.state = 'done';
     return ev;
   }
+}
+
+// ── Trailing silence ─────────────────────────────────────────────────────────
+// A take that ends on a pause carries that pause (silenceMs, up to seconds) at
+// its end, and silence is where Whisper invents text: a subtitle-style line,
+// or an echo of the last words ("one, two, three" + "one, three"). The
+// recorder hands over its audio in slices, each stamped with the time it
+// arrived; the slices that arrived more than TAIL_KEEP_MS after the last
+// voiced frame hold nothing but that pause, and are left out of the upload.
+// The margin keeps the last syllable's decay and the encoder's own lag.
+// Truncating the container at a slice boundary is what the page already does
+// when it hands a take over on leaving (_handOffRecording): the decoder reads
+// it as a stream that ended there.
+export const TAIL_KEEP_MS = 600;
+
+// How many of the slices (their arrival times, in order) to keep for a take
+// whose last voiced frame was at `lastVoiceAt`: every slice up to and
+// including the first that arrived `keepMs` after it. All of them when the
+// time is unknown, or when no slice arrived that late.
+export function keepThrough(stamps, lastVoiceAt, keepMs = TAIL_KEEP_MS) {
+  const n = (stamps && stamps.length) || 0;
+  if (!Number.isFinite(lastVoiceAt)) return n;
+  for (let i = 0; i < n; i++) {
+    if (stamps[i] >= lastVoiceAt + keepMs) return i + 1;
+  }
+  return n;
 }
 
 // RMS of one block of time-domain samples (floats in -1..1).
