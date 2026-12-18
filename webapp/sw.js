@@ -58,6 +58,7 @@ const SHELL_ASSETS = [
   '/components/projects.js',
   '/components/project-page.js',
   '/components/chats.js',
+  '/components/chat-rules.js',
   '/components/chat-page.js',
   '/components/compose-sheet.js',
   '/components/news.js',
