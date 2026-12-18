@@ -131,7 +131,7 @@ import { shelf, goLive, takeRestore, threadFacts } from './shelf-store.js';
 import {
   isContinuous, setContinuous, touchContinuous, forgetContinuous, voiceTimeouts, Vad, VAD_DEFAULTS, LevelMeter,
   modeEntries, endedByAra, noteAraOff,
-  chime, primeAudio, cue, takeCue,
+  chime, primeAudio, cue, takeCue, keepThrough,
 } from './continuous.js';
 import {
   setVoiceActive, canPlaceCall, placeCall, onCall,
@@ -1232,6 +1232,9 @@ class RetinueConversation extends HTMLElement {
     // element, its job (see VOICE_JOBS) belongs to the conversation.
     this._recState = 'idle'; // idle | acquiring | recording
     this._recChunks = [];
+    this._recStamps = [];     // each slice's arrival time (Date.now), in order
+    this._recStartedAt = null; // when the recorder started (Date.now)
+    this._recLastVoiceAt = null; // the detector's last voiced frame, on a pause end
     this._mediaRecorder = null;
     this._recStream = null;
     this._recKey = '';       // the key the recording under way was started for
@@ -2803,13 +2806,17 @@ class RetinueConversation extends HTMLElement {
       }
       this._recStream = stream;
       this._recChunks = [];
+      this._recStamps = [];
+      this._recLastVoiceAt = null;
       this._recIntent = null;
       this._recAborted = false;
       VOICE_ERRORS.delete(key);
       const mr = new MediaRecorder(stream);
       this._mediaRecorder = mr;
       mr.addEventListener('dataavailable', (e) => {
-        if (e.data && e.data.size) this._recChunks.push(e.data);
+        // Stamped on arrival, on the clock the detector reads (Date.now), so
+        // a take that ended on a pause can leave that pause out (keepThrough).
+        if (e.data && e.data.size) { this._recChunks.push(e.data); this._recStamps.push(Date.now()); }
       });
       // The job belongs to the conversation it was recorded in — the key,
       // the seed and the model choice are captured now, so a navigation
@@ -2824,6 +2831,7 @@ class RetinueConversation extends HTMLElement {
       // In slices, so what has been said is already in hand should the page
       // be left before the recorder can flush (see _handOffRecording).
       mr.start(REC_SLICE_MS);
+      this._recStartedAt = Date.now();
       this._recState = 'recording';
       this._recKey = key;
       this._attachError = '';
@@ -2863,6 +2871,9 @@ class RetinueConversation extends HTMLElement {
   }
 
   _stopRecording() {
+    // The detector stops with the take, not once the recorder has flushed:
+    // nothing it hears after a tap may still decide how the take ends.
+    if (this._meter) this._meter.stop();
     try {
       if (this._mediaRecorder && this._mediaRecorder.state !== 'inactive') {
         this._mediaRecorder.stop();
@@ -2897,6 +2908,7 @@ class RetinueConversation extends HTMLElement {
     const heard = !this._contRec || this._vadHeard || this._vadLive === false;
     this._recAborted = true;  // the recorder's own stop, if it ever comes, does nothing
     this._recChunks = [];
+    this._recStamps = [];
     this._stopRecording();
     this._stopStream();
     if (!heard || !chunks.length) return;
@@ -2920,8 +2932,17 @@ class RetinueConversation extends HTMLElement {
     this._vadHeard = false;
     this._vadLive = null;
     this._stopStream();
-    const chunks = this._recChunks || [];
+    // A take the detector ended on a pause drops the slices that hold only
+    // that pause: silence at the end is where Whisper makes text up
+    // (continuous.js, "Trailing silence"). The first slice stays whole — it
+    // carries the container's header.
+    const all = this._recChunks || [];
+    const keep = Math.max(1, keepThrough(this._recStamps || [], this._recLastVoiceAt, undefined,
+      { sliceMs: REC_SLICE_MS, startedAt: this._recStartedAt }));
+    const chunks = all.slice(0, keep);
     this._recChunks = [];
+    this._recStamps = [];
+    this._recLastVoiceAt = null;
     const type = (this._mediaRecorder && this._mediaRecorder.mimeType)
       || (chunks[0] && chunks[0].type) || 'audio/webm';
     this._mediaRecorder = null;
@@ -3555,6 +3576,12 @@ class RetinueConversation extends HTMLElement {
     // the call; but not at the cap, nor with text or files in the box,
     // which go to review as above (the call staying cancelled).
     else if (ev.type === 'end') {
+      // Ended on a pause: the upload is cut a little after the last voice —
+      // but only if this pause is what ends the take. A tick that was queued
+      // when the user tapped ✓/➤ (or ✕) comes too late: that take was ended
+      // by hand, and uploads whole.
+      const ending = this._recState === 'recording' && !this._recIntent && !this._recAborted;
+      if (ending && ev.reason === 'silence' && Number.isFinite(ev.lastVoiceAt)) this._recLastVoiceAt = ev.lastVoiceAt;
       const cancelled = CANCELLED_CALLS.has(this._key());
       const send = ev.reason === 'silence' || (cancelled && ev.reason !== 'max');
       this._finishRecording(send && !this._draftHasInput() ? 'send' : 'review');

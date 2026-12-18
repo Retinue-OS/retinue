@@ -32,6 +32,7 @@ import {
   voiceTimeouts, setVoiceTimeouts, DEFAULT_SILENCE_MS, DEFAULT_NO_SPEECH_MS, DEFAULT_MAX_TAKE_MS,
   endedByAra, noteAraOff, ARA_OFF_SKEW_MS,
   takeCue, TAKE_CUES, TAKE_WARN_BEFORE_MS,
+  keepThrough, TAIL_KEEP_MS, SLICE_LAG_FACTOR,
 } from './continuous.mjs';
 
 // ── A scripted localStorage ──────────────────────────────────────────────────
@@ -59,6 +60,54 @@ const QUIET = 0.004;
 const SPEECH = 0.15;
 
 // ── The detector ─────────────────────────────────────────────────────────────
+ok('a pause end carries the last voiced frame', () => {
+  const vad = new Vad({ silenceMs: 2500, noSpeechMs: 8000 });
+  run(vad, 0, 1000, QUIET);
+  run(vad, 1000, 3000, SPEECH);
+  const evs = run(vad, 3000, 7000, QUIET);
+  assert.equal(evs.length, 1);
+  assert.equal(evs[0].reason, 'silence');
+  assert.equal(evs[0].lastVoiceAt, 2950);
+});
+
+ok('keepThrough drops the slices that hold only the closing pause', () => {
+  // 250 ms slices from t=250; last voice at 2950, a 2.5 s pause after it.
+  const stamps = [];
+  for (let t = 250; t <= 5500; t += 250) stamps.push(t);
+  const keep = keepThrough(stamps, 2950);
+  // Every slice up to the first that arrived TAIL_KEEP_MS after the voice.
+  assert.equal(stamps[keep - 1], 3750);
+  assert.ok(stamps[keep - 1] >= 2950 + TAIL_KEEP_MS);
+  assert.ok(stamps[keep - 2] < 2950 + TAIL_KEEP_MS);
+  assert.ok(keep < stamps.length);
+  // Unknown end (✓, ➤, the cap): everything stays.
+  assert.equal(keepThrough(stamps, null), stamps.length);
+  assert.equal(keepThrough(stamps, undefined), stamps.length);
+  // No slice that late yet: everything stays.
+  assert.equal(keepThrough([250, 500, 750], 600), 3);
+  assert.equal(keepThrough([], 600), 0);
+});
+
+ok('keepThrough cuts nothing when slices came late or coalesced', () => {
+  const opts = { sliceMs: 250, startedAt: 0 };
+  // Regular delivery: cut as usual.
+  const regular = [];
+  for (let t = 250; t <= 5500; t += 250) regular.push(t);
+  assert.equal(regular[keepThrough(regular, 2950, undefined, opts) - 1], 3750);
+  // A busy page: one slice a second late before the cut — whole take.
+  const late = regular.filter((t) => t !== 2500 && t !== 2750 && t !== 3000);
+  assert.equal(keepThrough(late, 2950, undefined, opts), late.length);
+  // A late first slice (the gap from the recorder's start counts too).
+  const slow = regular.slice(3);
+  assert.equal(keepThrough(slow, 2950, undefined, opts), slow.length);
+  // A gap only after the cut does not matter: nothing past it is kept anyway.
+  const after = regular.filter((t) => t !== 4500 && t !== 4750);
+  assert.equal(after[keepThrough(after, 2950, undefined, opts) - 1], 3750);
+  // Exactly SLICE_LAG_FACTOR timeslices apart still counts as regular.
+  const edge = [250, 250 + 250 * SLICE_LAG_FACTOR, 1000, 1250, 1500];
+  assert.equal(keepThrough(edge, 600, undefined, opts), 4);
+});
+
 ok('speech then a pause of silenceMs ends the take', () => {
   const vad = new Vad({ silenceMs: 1500, noSpeechMs: 8000 });
   let evs = run(vad, 0, 1000, QUIET);
@@ -625,6 +674,7 @@ const thread = { id: A, title: 'Loop', pending: false, model: '', messages: [
 ] };
 let transcript = 'Wie wird das Wetter morgen?';
 let transcribeFails = false;
+let uploaded = null; // the last audio sent to be transcribed
 let postAnswer = null;   // settles the held POST: (ok: boolean) => void
 let posts = 0;
 const answer = (body) => Promise.resolve({ ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(body)) });
@@ -645,6 +695,7 @@ globalThis.fetch = (url, opts = {}) => {
   }
   if (url === '/conversation-models') return answer({ models: [] });
   if (url.startsWith('/conversations/transcribe') && method === 'POST') {
+    uploaded = opts && opts.body;
     if (transcribeFails) return Promise.resolve({ ok: false, status: 500, json: async () => ({}) });
     return answer({ text: transcript });
   }
@@ -710,6 +761,98 @@ await ok('a take kept for review (the length cap) gets the whistle at once', asy
   await job;
   assert.equal(posts, n, 'never sent');
   assert.deepEqual(cues, ['kept'], 'and only once');
+});
+
+await ok('a take ended on a pause uploads no audio from the closing pause', async () => {
+  transcript = 'Eins, zwei, drei';
+  el._contRec = true;
+  // 250 ms slices; the last voice at 2950, the pause ran on to 5500.
+  const slices = [], stamps = [];
+  for (let t = 250; t <= 5500; t += 250) { slices.push(new Blob(['s' + t], { type: 'audio/webm' })); stamps.push(t); }
+  el._recChunks = slices;
+  el._recStamps = stamps;
+  el._recLastVoiceAt = 2950;
+  el._recIntent = 'send';
+  const job = el._onRecordingStopped(A, null, '', null);
+  await until(() => postAnswer, 'the take went on the wire');
+  postAnswer(true);
+  await job;
+  const text = await uploaded.text();
+  assert.ok(text.endsWith('s3750'), `cut just after the margin: ${text.slice(-12)}`);
+  assert.ok(!text.includes('s4000'), 'nothing of the pause beyond it');
+  assert.equal(el._recLastVoiceAt, null, 'reset for the next take');
+});
+
+// ── Through the real recorder path: getUserMedia → MediaRecorder slices →
+// the detector's end → the upload ────────────────────────────────────────────
+class FakeRecorder {
+  constructor(stream) { this.stream = stream; this.state = 'inactive'; this.mimeType = 'audio/webm'; this._l = {}; }
+  addEventListener(t, fn) { (this._l[t] = this._l[t] || []).push(fn); }
+  emit(t, e = {}) { (this._l[t] || []).forEach((fn) => fn(e)); }
+  start() { this.state = 'recording'; FakeRecorder.last = this; }
+  stop() { this.state = 'inactive'; setTimeout(() => this.emit('stop'), 0); }
+  slice(body) { this.emit('dataavailable', { data: new Blob([body], { type: 'audio/webm' }) }); }
+}
+const fakeStream = { getTracks: () => [{ stop() {} }] };
+
+// Opens a take the way the mic button does, outside the loop's own meter:
+// the test feeds the detector's events in itself, at times it controls.
+async function openTake() {
+  globalThis.MediaRecorder = FakeRecorder;
+  navigator.mediaDevices = { getUserMedia: async () => fakeStream };
+  el._contOn = () => false;
+  // The live waveform draws on animation frames, which Node has not.
+  el._wave.start = () => {};
+  el._wave.stop = () => {};
+  await el._startRecording();
+  assert.equal(el._recState, 'recording', el._attachError);
+  return FakeRecorder.last;
+}
+// Each slice arrives at the clock time given.
+const realNow = Date.now;
+function sliceAt(mr, t, body) { Date.now = () => t; try { mr.slice(body); } finally { Date.now = realNow; } }
+
+await ok('recorder slices and the detector\'s pause end cut the upload after the voice', async () => {
+  transcript = 'Eins, zwei, drei';
+  const mr = await openTake();
+  el._contRec = true;
+  for (let t = 250; t <= 5500; t += 250) sliceAt(mr, t, 's' + t);
+  el._onVad({ type: 'end', reason: 'silence', lastVoiceAt: 2950 }, mr);
+  await until(() => postAnswer, 'the take went on the wire');
+  postAnswer(true);
+  await until(() => el._recState === 'idle' && !postAnswer, 'the take is done');
+  await new Promise((r) => setTimeout(r, 20));
+  const text = await uploaded.text();
+  assert.ok(text.endsWith('s3750'), `cut after the margin: ${text.slice(-12)}`);
+  assert.ok(!text.includes('s4000'));
+});
+
+await ok('a pause end queued behind a tap on ➤ does not cut the take', async () => {
+  transcript = 'Von Hand gesendet';
+  const mr = await openTake();
+  el._contRec = true;
+  for (let t = 250; t <= 2000; t += 250) sliceAt(mr, t, 's' + t);
+  el._finishRecording('send');
+  // The detector's tick that was already on its way.
+  el._onVad({ type: 'end', reason: 'silence', lastVoiceAt: 300 }, mr);
+  await until(() => postAnswer, 'the take went on the wire');
+  postAnswer(true);
+  await until(() => el._recState === 'idle' && !postAnswer, 'the take is done');
+  await new Promise((r) => setTimeout(r, 20));
+  const text = await uploaded.text();
+  assert.ok(text.endsWith('s2000'), `uploaded whole: ${text}`);
+  delete el._contOn;
+});
+
+await ok('a take not ended by the detector (the cap, ✓, ➤) uploads all of it', async () => {
+  transcript = 'Ein langer Monolog';
+  el._contRec = true;
+  el._recChunks = [new Blob(['a'], { type: 'audio/webm' }), new Blob(['b'], { type: 'audio/webm' })];
+  el._recStamps = [250, 500];
+  el._recLastVoiceAt = null;
+  el._recIntent = 'review';
+  await el._onRecordingStopped(A, null, '', null);
+  assert.equal(await uploaded.text(), 'ab');
 });
 
 console.log(`${passed} checks passed`);
