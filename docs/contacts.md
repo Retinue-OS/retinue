@@ -125,6 +125,7 @@ and the `kb:` terms the rest of Retinue already uses.
 | Focus modes they may interrupt | `kb:permit <urn:retinue:mode:<id>>` | `kb:` |
 | VIP | `kb:vip "true"^^xsd:boolean` | `kb:` |
 | Standing instruction for their messages | `kb:instruction "…"` (free text) | `kb:` |
+| When the instruction is worked | `kb:instructionTiming "arrival"` or `"sweep"` (none: `arrival`) | `kb:` |
 | When the person was filed | `dcterms:created` | Dublin Core Terms |
 
 **Identifiers.**
@@ -345,8 +346,8 @@ that turn's verdict. When a message arrives from a person with an instruction:
 3. **The turn's verdict sets attention through the attention model.** It ends
    with `scripts/chat-verdict.py --chat <id> --importance <0–5> --triage
    <action|archive|delete> --triage-note … [--due …] [--action …] [--flag …]`
-   (the triage word is how the Conversations page's Triage lists the chat, so the
-   next press does not judge it again: docs/chat-triage.md, "Arrival
+   (the triage word is where the Conversations page proposes the chat, so
+   the next sweep does not judge it again: docs/chat-triage.md, "Arrival
    turns"). Importance and deadline are all it sets for attention; whether
    the message then rings now, waits for the digest or is only listed is the
    attention model's decision in the Focus mode in force, as for any message
@@ -370,6 +371,32 @@ that turn's verdict. When a message arrives from a person with an instruction:
 
 A user who would rather be rung only once the draft is ready sets the
 instruction without VIP and has it ask for a high importance.
+
+**When the turn runs: the instruction's timing.** An instruction carries a
+timing (`kb:instructionTiming`; `contacts.py update <id> --instruction-timing
+arrival|sweep`, `'' ` clears it; `instruction_timing` on `POST
+/contacts/<id>`):
+
+- **`arrival`** — the turn runs the moment the message lands, as described
+  above. **No timing filed means `arrival`**: every instruction written
+  before the field existed is worked as it always was, until the user
+  decides otherwise (Ara may propose a timing for each; the user sets it).
+- **`sweep`** — the message waits for the next **sweep** of the
+  Conversations page (docs/chat-triage.md, "When it runs": hourly in the
+  working day by default, on the Triage press, and after every urgent turn).
+  Nothing runs or rings on arrival; the chat shows the message among the
+  new arrivals. The sweep then runs exactly the turn described above — the
+  brief, the limits, the verdict, the ring the verdict decides, the failure
+  rule — batched with whatever else came in. Right for senders whose
+  messages are seldom urgent (a newsletter-like sender with a filing rule, a
+  shop's receipts): one turn per sweep instead of one per message, and no
+  turn at night.
+
+A VIP is always worked on arrival, whatever the timing. Where sweeps do not
+run by themselves (`CHAT_SWEEP_SCHEDULE=off`, or `CHAT_TRIAGE=0`) a `sweep`
+timing is worked on arrival as well. `contacts.py` shows the timing under
+the instruction (`timing: arrival (none filed)` where none is filed). The
+contact card does not offer it yet; it keeps a timing it does not show.
 
 **What the system holds, whatever the instruction says:**
 

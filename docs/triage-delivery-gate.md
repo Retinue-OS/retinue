@@ -46,7 +46,7 @@ arrives.
 | Class | On arrival | Owed afterwards |
 |---|---|---|
 | **VIP sender**, any group | the chat shows it, **and** a model turn runs; it pushes unless the group is quieted/ignored | nothing |
-| **instructed sender** (not a VIP), any group | the chat shows it silently, **and** a model turn runs by the user's instruction; the turn's verdict decides the push (a failed or slow turn pushes), unless the group is quieted/ignored | nothing |
+| **instructed sender** (not a VIP), any group | the chat shows it silently, **and** a model turn runs by the user's instruction — on arrival, or at the next sweep where the instruction is timed `sweep`; the turn's verdict decides the push (a failed or slow turn pushes), unless the group is quieted/ignored | nothing |
 | a non-VIP, normal group | the chat shows it and pushes | nothing |
 | a non-VIP, **quieted** group | the chat shows it, silently | held `delivered:false` — a recovery sweep can find it |
 | a non-VIP, **ignored** group | the chat shows it, silently | nothing, ever |
@@ -117,14 +117,16 @@ on a contact themselves. Glob support is deliberately minimal — `*@domain` and
 | Sender | On arrival | A model turn |
 |---|---|---|
 | **VIP** | the chat shows the mail and it rings | yes, in the chat's companion |
-| **instructed** (not a VIP) | the chat shows it silently; the turn's verdict decides the ring (a failed or slow turn rings) | yes, briefed by the instruction |
-| anyone else | the chat shows it under *Unread*; **nothing is pushed** | no |
+| **instructed** (not a VIP) | the chat shows it silently; the turn's verdict decides the ring (a failed or slow turn rings) | yes, briefed by the instruction — on arrival, or at the next sweep (timing `sweep`) |
+| anyone else | the chat shows it on the Desk; **nothing is pushed** | no; the next sweep sorts it, tool-less |
 
 The last row is where mail differs from a messenger, on purpose: an arriving
 mail **pushes nothing by default**, and a contact can say otherwise — the VIP
 flag, an instruction, or the person's importance prior and permits in the
-attention model. There is no sweep for the rest: mail from a sender who is
-neither VIP nor instructed is listed and judged by nobody.
+attention model. Mail from a sender who is neither VIP nor instructed buys
+no turn and rings nothing; the next **sweep** of the Conversations page
+sorts it — a tool-less pass, many chats per call ([chat-triage.md](chat-triage.md),
+"When it runs") — and only proposes where it belongs.
 
 **The group axis: the mailing list.** A mailing list is not a sender. The
 people who post to a list change; the list does not, and it is the list one
@@ -214,6 +216,17 @@ wildcards needed there. Two flags live on it:
   under the `…:contacts` subject); there is nothing to set by hand, since the
   words live with the person. Independent of VIP: a handle carrying both rings
   at once and is worked as instructed in the same single turn.
+
+  **When** the turn runs is the instruction's **timing**, also the person's
+  (`kb:instructionTiming`, [contacts.md](contacts.md#the-instruction)) and
+  not projected into the gate — the gate says *instructed*, the web gateway
+  reads the timing when the arrival comes: `arrival` (the default, and
+  what an instruction with no timing gets) works the message at once;
+  `sweep` accepts it on the rail with no job — the message is delivered, the
+  turn owed durably (`sweep-deferred.json`) — and the next sweep runs that
+  same turn, whose verdict may ring then ([chat-triage.md](chat-triage.md),
+  "Instructed senders: when the instruction is worked"). A VIP is always
+  worked on arrival.
 
 The handle is **the person who wrote**, which in a shared chat is the poster and
 never the room: a group is matched on the group axis, and only there. Each
@@ -377,7 +390,10 @@ the messengers' inbound flow ([messenger-chats.md](messenger-chats.md),
 4. **Notify the chat rail** with a handover. The rail's acceptance marks the
    record delivered; for a VIP or an instructed sender it also starts the
    turn in the chat's companion and the gateway waits on that job, exactly as
-   a messenger gateway does. Attachments ride along only for those two.
+   a messenger gateway does. Attachments ride along only for those two. For
+   an instruction timed `sweep` the rail accepts with no job: the record is
+   delivered at once, and the web gateway owes the turn itself, with the
+   attachments it stored, until the next sweep runs it.
 
 Three things differ from a messenger, all deliberate:
 
@@ -387,8 +403,9 @@ Three things differ from a messenger, all deliberate:
   no answer, an uncertain answer, no acceptance — stays `delivered: false`
   and the gateway offers it again on later polls. No session is spawned for
   it, and the mail gateway has no `GET /undelivered`.
-- **No daily sweep.** Nothing reads the mail of senders who are neither VIP
-  nor instructed.
+- **No model turn for everyone else.** The mail of senders who are neither
+  VIP nor instructed buys no turn with tools; only the tool-less sorting of
+  the next sweep reads it, to propose where it belongs.
 
 E-mail triage — the scheduler-gated poller that used to stand here, its
 frequent and daily runs, the whitelist, the omnibus, the status store and the

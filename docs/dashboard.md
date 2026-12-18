@@ -1394,9 +1394,12 @@ arrival, a triage follow-up; marked `arrival`) and the thread's opening line
 do not count, so neither a Triage press nor opening the pane reorders the
 list. `last` still says what the row previews and when.
 
-How the sorting itself runs — the press, the follow-ups
-(`CHAT_TRIAGE_FOLLOWUPS`, off by default) and their notes — is
-[chat-triage.md](chat-triage.md).
+The **Triage** button runs a sweep now: it sorts every Desk chat (read
+ones too, never a starred one) that has no fresh sorting into the Desk's
+sections. Sweeps also run by themselves — on `CHAT_SWEEP_SCHEDULE`, skipped
+when nothing is new, and after every urgent arrival turn — on the frontier
+tier. How the sorting runs, the follow-ups (`CHAT_TRIAGE_FOLLOWUPS`, off by
+default) and their notes: [chat-triage.md](chat-triage.md), "When it runs".
 
 - A chat is **unread** while its latest inbound message has neither been
   replied to nor marked read, and **read** once it has — by a reply from the

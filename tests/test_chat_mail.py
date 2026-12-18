@@ -439,6 +439,10 @@ def _load_gateway(tmp: Path, sparql_port: int):
         "web_gateway_mail_under_test", SCRIPTS_DIR / "web-gateway.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    # Every urgent arrival turn starts a sweep once it is over (a frontier
+    # sorting call); no test here may spawn `claude` — the sweep has its own
+    # tests (tests/test_chat_triage_gateway.py).
+    mod._sweep_request = lambda reason: None
     # The mail gateway's token, as compose hands it to both sides: what an
     # e-mail event on the chats rail is taken with (RAIL_TOKEN).
     mod.MAIL_GATEWAY_TOKEN = RAIL_TOKEN
