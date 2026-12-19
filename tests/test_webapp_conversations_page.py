@@ -8,7 +8,9 @@ tests/test_webapp_chat_list.py. Pins:
     Needs you, Proposed for the Shelf, Proposed for the Bin, New arrivals
     and With Ara; a passed answer-by (`no_answer`) under Needs you; an
     unread conversation with Ara under Needs you, a read one under With
-    Ara, never in a proposal; the Shelf's rows only with the checkbox;
+    Ara, never in a proposal; the Shelf's rows only with the checkbox, and
+    then New arrivals, With Ara and the Shelf as one section, newest first,
+    under the action-oriented sections;
   * the list holds still (holdStill, mergeLayout): a new arrival and a row
     the sorting moved wait behind the pill ("N new · show"), a row taken
     away elsewhere greys out with its reason and leaves on the next merge;
@@ -17,8 +19,8 @@ tests/test_webapp_chat_list.py. Pins:
   * section actions act on the snapshot: Shelve all / Bin all send the ids
     on screen, and while held-back rows touch the section the button says
     "Bin 1 shown — 1 new not included";
-  * the Shelf checkbox mixes shelved rows in, subdued, remembered per
-    device; the Bin is a view of its own with Restore / Shred and when each
+  * the Shelf checkbox mixes shelved rows in — one newest-first section
+    with the rest of the Desk — subdued, remembered per device; the Bin is a view of its own with Restore / Shred and when each
     is shredded;
   * Starred collapses on its heading, remembered, keeping a count and a dot
     while something in it is new;
@@ -63,7 +65,8 @@ const ARA = 'a'.repeat(32);
 // ── Pure: the placement ─────────────────────────────────────────────────────
 await ok('the sections, top to bottom, as the contract names them', async () => {
   assert.deepEqual(DESK_SECTIONS.map((s) => s.title),
-    ['Starred', 'Needs you', 'Proposed for the Shelf', 'Proposed for the Bin', 'New arrivals', 'With Ara', 'On the Shelf']);
+    ['Starred', 'Needs you', 'Proposed for the Shelf', 'Proposed for the Bin', 'New arrivals', 'With Ara',
+      'Desk and Shelf, newest first']);
 });
 
 await ok('deskPlacement: buckets, starred, answer-by, Ara, Shelf behind the checkbox, Bin never', async () => {
@@ -99,10 +102,26 @@ await ok('deskPlacement: buckets, starred, answer-by, Ara, Shelf behind the chec
   assert.deepEqual(p.ids.delete, ['bnp']);
   assert.deepEqual(p.ids.fresh, ['new', 'old']);
   assert.deepEqual(p.ids.ara, ['ara:' + 'b'.repeat(32)], 'a read conversation with Ara: quiet, never proposed');
-  assert.deepEqual(p.ids.shelf, [], 'the Shelf only with the checkbox');
+  assert.deepEqual(p.ids.recent, [], 'the Shelf only with the checkbox');
+  assert.ok(!p.order.includes('recent'), 'no mixed section without it');
   assert.ok(!Object.values(p.ids).flat().includes('bin'));
   p = deskPlacement(clone(chats), entries, { shelf: true });
-  assert.deepEqual(p.ids.shelf, ['shf', 'wai'], 'shelved and waiting, with the checkbox');
+  // The Shelf mixes in: the action-oriented sections stay as they are; New
+  // arrivals, With Ara and the Shelf are one section, newest first.
+  assert.deepEqual(p.order, ['starred', 'action', 'archive', 'delete', 'recent']);
+  assert.deepEqual(p.ids.starred, ['st2', 'st1', 'st3']);
+  assert.deepEqual(p.ids.action, ['act', 'nan', 'ara:' + ARA]);
+  assert.deepEqual(p.ids.archive, ['shp']);
+  assert.deepEqual(p.ids.delete, ['bnp']);
+  assert.deepEqual(p.ids.recent, ['new', 'old', 'ara:' + 'b'.repeat(32), 'shf', 'wai'],
+    'Desk rows and shelved ones together, by activity alone');
+  assert.deepEqual([p.ids.fresh, p.ids.ara], [[], []]);
+  assert.ok(p.meta.shf.shelved && p.meta.wai.shelved && !p.meta.new.shelved, 'the shelved rows are marked');
+  // An unread Desk row is not hoisted over a newer shelved one: one time line.
+  const mix = [chat('shN', at(9, { list_group: 'archived', archived: true })),
+    chat('unO', at(1, { unread: 1, list_group: 'unread', inbound_seq: 1 })),
+    chat('rdM', at(5, { unread: 0, list_group: 'read', inbound_seq: 1 }))];
+  assert.deepEqual(deskPlacement(mix, {}, { shelf: true }).ids.recent, ['shN', 'rdM', 'unO']);
   p = deskPlacement(clone(chats), entries, { passes: (c) => c.id !== 'act' });
   assert.ok(!p.ids.action.includes('act'), 'the filter applies');
 });
@@ -303,8 +322,16 @@ await ok('the Shelf checkbox: shelved rows mixed in, subdued, remembered; off ag
   assert.equal(stored.get(SHELF_KEY), '1');
   let h = html(el);
   assert.ok(h.includes('<input type="checkbox" data-shelf-box checked> Shelf'), 'checked');
-  assert.deepEqual(allRowIds(sectionOf(h, 'shelf')), ['sh']);
+  assert.ok(!h.includes('tri-sec fresh') && !h.includes('tri-sec shelf'), 'no section of its own any more');
+  const mixed = allRowIds(sectionOf(h, 'recent'));
+  assert.ok(mixed.includes('sh'), h);
+  assert.equal(mixed[mixed.length - 1], 'sh', 'the oldest last: one list by activity');
+  assert.ok(h.includes('>Desk and Shelf, newest first '), 'the mixed section\'s heading');
+  assert.ok(h.indexOf('tri-sec recent') > h.indexOf('tri-sec delete'), 'under the proposals');
   assert.ok(liOf(h, 'sh').startsWith('<li class="swipe shelved'), 'subdued');
+  for (const id of mixed.filter((x) => x !== 'sh')) {
+    assert.ok(!liOf(h, id).startsWith('<li class="swipe shelved'), `a Desk row stays as it is: ${id}`);
+  }
   assert.deepEqual(trayOf(h, 'sh'), ['star', 'restore', 'mute', 'bin'], 'a shelved row\'s own tray');
   const again = await mount(payload(list), SORTED);
   assert.equal(again._shelfOn, false, 'mount() clears it; a stored "1" turns it on:');
@@ -315,6 +342,7 @@ await ok('the Shelf checkbox: shelved rows mixed in, subdued, remembered; off ag
   el._setShelf(false);
   h = html(el);
   assert.ok(!allRowIds(h).includes('sh'));
+  assert.ok(!h.includes('tri-sec recent'), 'off: the Desk\'s own sections again');
 });
 
 await ok('the Bin view: its rows, when each is shredded, Restore and Shred, and back to the Desk', async () => {

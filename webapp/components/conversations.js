@@ -655,10 +655,18 @@ class RetinueConversations extends HTMLElement {
   _onArchived(detail) {
     const id = detail.id;
     const archived = !!detail.archived;
+    const binned = !!detail.binned;
     const scope = this._full ? this._scope : 'active';
-    const leaves = (scope === 'active' && archived) || (scope === 'archived' && !archived);
+    // Desk · Shelf · Bin (the thread bar's place buttons): a thread leaves
+    // the list showing when it is no longer in that list's place.
+    const leaves = (scope === 'active' && archived) || (scope === 'archived' && (!archived || binned))
+      || (scope === 'bin' && !binned);
     if (id && leaves) this._threads = this._threads.filter((t) => t.id !== id);
-    else if (id) this._threads.forEach((t) => { if (t.id === id) t.archived = archived; });
+    else if (id) {
+      this._threads.forEach((t) => {
+        if (t.id === id) { t.archived = archived; t.binned_at = binned ? (t.binned_at || new Date().toISOString()) : null; }
+      });
+    }
     this._openList();
     this._changed();
   }

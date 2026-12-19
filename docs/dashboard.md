@@ -54,7 +54,7 @@ Conversations page (a step back where it was opened from there, else in
 place). A project being edited goes back
 like any other page — the edit is kept on the device and the editor opens
 again with it on the next visit; only the editor's own × drops the changes
-(back used to cancel the edit). The page's own bar (title, Archive, minimize, model picker, menu)
+(back used to cancel the edit). The page's own bar (title, Desk · Shelf · Bin, minimize, model picker, menu)
 stays as a second row under it. A tab always goes, whatever the page
 holds: a typed message, an unsaved project edit or a dictation on its way is
 kept on the device and waits in its field for the user to come back to the
@@ -88,8 +88,9 @@ foot of the Conversations page, whose tiles swipe by the mechanism the
 Conversations page's rows use (`components/swipe-rows.js`): a swipe right
 archives an active thread or restores an archived one at once, a swipe left
 (or a long press) opens a tray of Star · Archive · Mute, or Star · Restore ·
-Mute/Unmute · Delete. The open thread's bar keeps its Archive button and has
-a ☆/★ beside it; what each action means is in "Archived, muted, starred,
+Mute/Unmute · Delete. The open thread's bar carries the three place buttons
+(Desk · Shelf · Bin, "Desk · Shelf · Bin on every conversation" below) and
+a ☆/★ before its title; what each action means is in "Archived, muted, starred,
 deleted" below.
 
 Shell updates apply themselves: the service worker versions itself from a
@@ -467,11 +468,12 @@ next digest, rung at once where the sender holds a permit), a group is chatter
 dashboard, or from the phone on the channels that echo it — not SMS), *Mark
 handled*, *Mark as read* or archiving the chat settles it. Undoing a *Mark as
 read* reopens the item only where that mark settled it.
-The chat page carries **Archive** and **Mute** switches in its header's ⋮ menu
-— buttons in the header itself where it is wide enough, next to Spam and
-Delete; Star is the star before the chat's name —
-(`POST /chats/<id>/flags {archived?, muted?}`), with the thread flags'
-meaning: an archived chat leaves the chats list and comes back when a
+The chat page carries the **Desk · Shelf · Bin** buttons in its header
+("Desk · Shelf · Bin on every conversation") and a **Mute** switch in its ⋮
+menu — a button in the header itself where it is wide enough, next to Spam;
+Star is the star before the chat's name —
+(`POST /chats/<id>/flags {archived?, muted?, binned?}`), with the thread flags'
+meaning: a shelved (archived) chat leaves the Desk and comes back when a
 message arrives unless it is muted, and muted also silences its push;
 unarchiving reopens the item only where archiving settled it — for a chat as
 for a thread, so one the user had marked done stays done. A project's properties
@@ -1291,9 +1293,15 @@ and the **Bin** (thrown out, shredded after `CHAT_BIN_DAYS`;
 
 - **One list with two checkboxes.** *Desk* is always on; *Shelf* (on or off,
   remembered per device, `retinue.chats.shelf`) mixes the shelved rows in,
-  subdued, in a section of their own after the Desk's. The **Bin** is a view
-  of its own (the *Bin* button beside the checkboxes, *‹ Desk* back), with
-  each row's shred date and Restore / Shred.
+  subdued: the sections that ask something of the user — Starred, Needs you,
+  Proposed for the Shelf, Proposed for the Bin — stay on top as they are,
+  and the rest of the Desk (New arrivals, With Ara) and the Shelf become one
+  section, **Desk and Shelf, newest first**, ordered by activity alone (an
+  unread Desk row is not lifted above a newer shelved one). Each Desk row in
+  it keeps its triage note; a shelved row is never marked *new*. With the
+  box off the Desk's sections are as below. The **Bin** is a view of its own
+  (the *Bin* button beside the checkboxes, *‹ Desk* back), with each row's
+  shred date and Restore / Shred.
 - **Search** (the field under the head, which takes dictation) covers the
   Desk and the Shelf alike whatever the checkbox, and the Bin only with
   *Search the Bin*; results are one list, newest first, shelved and binned
@@ -1309,6 +1317,7 @@ and the **Bin** (thrown out, shredded after `CHAT_BIN_DAYS`;
   | **Proposed for the Bin** | `delete` (a person's chat never: it is shown as a Shelf proposal), with **Bin all** |
   | **New arrivals** | a Desk chat with no fresh sorting: none yet, a failed one, a message since (`inbound_seq`), or the user wrote in it since |
   | **With Ara** | a read conversation with Ara still on the Desk: never swept, never proposed, so it sits quietly after the sorted sections rather than among New arrivals |
+  | **Desk and Shelf, newest first** | only with the *Shelf* box on, in place of New arrivals and With Ara: their rows and the Shelf's, one list by activity, the shelved rows subdued |
 
   Each section's heading closes and opens it (remembered per device,
   `retinue.chats.triage.closed`). Rows carry the sorting's one-line note,
@@ -1340,6 +1349,45 @@ and the **Bin** (thrown out, shredded after `CHAT_BIN_DAYS`;
   (`components/chat-rules.js`); where it is not there the panel says *Rules
   are not available*.
 
+<a id="place-buttons"></a>
+**Desk · Shelf · Bin on every conversation.** Every single conversation view
+carries the same three icon buttons — **Desk**, **Shelf**, **Bin**
+(`components/place-buttons.js`: inline icons, each named by `aria-label` and
+`title`) — whatever place it is in now. The button of the current place is
+marked (`aria-current="true"`, `aria-pressed="true"`) and disabled: it does
+nothing; the other two move it.
+
+| View | Desk | Shelf | Bin |
+|---|---|---|---|
+| A chat's page (`chat.html`), in its header — on a phone on the second row, beside the pane tabs, never in the ⋮ | `POST /chats/<id>/flags {binned: false, archived: false, muted: false}` | `… {archived: true, binned: false}` | `… {binned: true}`, then back to the list (the chat waits in the Bin view, one tap from Restore) |
+| A thread with Ara (the thread bar, in place of the old Archive pill) | `POST /conversations/<id>/flags {archived: false, muted: false, binned: false}` | `POST /conversations/<id>/archive` (`muted` untouched); from the Bin `…/flags {archived: true, binned: false}` | `…/flags {binned: true}`; the host returns to its list |
+| A project's page (under the title) | `POST /projects/place {action: desk}` | `{action: shelve}` | `{action: bin}`; in the Bin **Shred** stands beside them |
+
+What else to know:
+
+- **Binning a starred item unstars it** — a chat as a thread
+  (`chat_state.set_flags`, the thread flags handler): a star is never in the
+  Bin. The Bin button's title says so on a starred one; the list's tray and
+  multi-select still offer no Bin for a starred row, where a slip of the
+  finger would be easier.
+- **A chat waiting on the other side** (whose turn, below) is on the Shelf
+  without being archived. Its Desk button keeps it on the Desk while it
+  waits (`kept` on the chat, a stamp), its answer-by untouched. Shelf puts
+  it back where a waiting chat lives: the keeping ends (`{kept: false}`, and
+  the plain archive does the same on a kept chat), it is not archived, and it
+  comes back at that same answer-by. Only an answer ends the wait; a new
+  message of the user's (from any device) starts a new one; mute and Bin end
+  the keeping and put it away. A starred one stays on the Desk.
+- **A chat's companion thread** goes with its chat (its Bin answers 409):
+  it carries no place buttons, in the chat page's pane as on its own.
+- The chat page's ⋮ keeps *Attention details*, **Mute**, **Spam** (mail
+  only) and, in the Bin, **Shred**; the old Archive switch and the *Bin* /
+  *Restore from Bin* items are gone — the buttons are both. Its dot shows a
+  muted chat.
+- The Projects and Threads lists are unchanged: the Projects page's Shelf
+  rows still follow the Desk's (sorted by title), and the Threads page keeps
+  its Desk / Shelf tabs; neither shares the chat list's sections.
+
 **Whose turn** decides between Desk and Shelf for a read chat:
 one whose newest message is the user's own waits on the other side
 (`waiting`, with `waiting_since`) and is on the Shelf, its row saying since
@@ -1349,7 +1397,11 @@ page offers **Expect an answer within 1 · 4 · 7 days** (`POST
 same origin). An answer ends the wait — it is unread, on the Desk — and
 clears the date, and so does a new message of the user's; a date that passes
 with no answer brings the chat back to the Desk, under *Needs you*, the row
-saying none came (`no_answer`). `waiting` is a word beside `list_group`, which
+saying none came (`no_answer`). Brought to the Desk by hand while it waits
+(its Desk button: `{archived: false, kept: true}`), a chat is `kept` there: `waiting` is false, `expect_by` stays,
+and Shelf (`{kept: false}`, or `{archived: true}` on a kept chat) sends it back
+to waiting — shelving never ends a wait.
+`waiting` is a word beside `list_group`, which
 stays `read`; the payload's `waiting` counts them. Not yet: such chats on the
 home list's *Waiting on others*.
 
@@ -2651,7 +2703,7 @@ existed. The opt-out is the separate **`muted`** flag: a muted thread stays
 where it is, however much arrives. These are the chats' flags, with the
 chats' words:
 
-- **Archive** — the thread bar's button and the Conversations page's tray
+- **Archive** — the thread bar's **Shelf** button and the Conversations page's tray
   (`POST /conversations/<id>/archive`, or `…/flags` `{archived: true}`): out of
   the list until something new is filed into it. `muted` is untouched.
 - **Mute** — the tray's (`…/flags` `{archived: true, muted: true}`): out of the
@@ -2661,8 +2713,9 @@ chats' words:
 - **Unmute** — the next message brings the thread back; until then it stays
   archived.
 - **Restore** — the swipe right on a shelved row, the tray's, and the
-  thread bar's *Unarchive* alike: back in the list, and `muted` cleared, so
-  the ways back in never disagree.
+  thread bar's **Desk** button alike: back in the list, and `muted` cleared
+  (the Desk button also takes it out of the Bin), so the ways back in never
+  disagree.
 - **Star** (`starred`) — the user's mark: the thread sorts above the rest of
   whichever list it is in (Active, Archived, Edits, Cowork, the project
   page's), each group still newest first. It is independent of everything
@@ -2860,10 +2913,11 @@ swipe like the Conversations list (`swipe-rows.js`): right shelves a Desk
 row or takes a Shelf row back to the Desk, left bins it — all the way, or
 the tray — and in the Bin, right restores. Each move offers Undo.
 
-**The project page** says where the project is, under its title, with the
-moves that fit: *On the Desk* (Shelve, Bin), *On the Shelf — waiting on
-Anna until 3 Jan* (Back to the Desk, Bin), *In the Bin since …* (Restore,
-Shred).
+**The project page** says where the project is, under its title — *On the
+Desk*, *On the Shelf — waiting on Anna until 3 Jan*, *In the Bin since …* —
+with the three place buttons every conversation carries (Desk · Shelf · Bin,
+the current one marked and off; "Desk · Shelf · Bin on every conversation")
+and, in the Bin, Shred.
 
 **Bin proposals.** An agent that finds a project has lost its use —
 superseded by another project, or obsolete (its goal dropped or moot) —

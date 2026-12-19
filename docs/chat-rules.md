@@ -64,7 +64,7 @@ period (`CHAT_BIN_DAYS`), and the Shredder erases it only after that
 
 A chat with a person is protected (`_chat_protected`, the guard of
 [chat-triage.md](chat-triage.md)): a one-to-one messenger chat, a chat the
-user wrote in, or a chat with somebody in the address book. Rules treat them
+user wrote in (a contact entry alone protects nothing). Rules treat them
 like this:
 
 - A **subject or domain rule** does not name the person, so it skips a

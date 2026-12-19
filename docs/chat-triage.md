@@ -344,9 +344,12 @@ ledger, media and companion at once — not the message that was judged. So a
 chat with a person is never proposed for *delete*, whoever judged it:
 
 - **protected** (`protected` on every GET /chats row, `_chat_protected`): a
-  one-to-one messenger chat, a chat the user wrote in (or an agent for them —
-  `participated`), or a chat with somebody in the address book
-  (`in_contacts`);
+  one-to-one messenger chat, or a chat the user wrote in (or an agent for
+  them — `participated`). Being in the address book (`in_contacts`) is **not**
+  protection: a contact is often only the hook for an instruction ("put it on
+  the notice board, then propose the Bin"), so who is never to be binned is
+  the user's word — a contact instruction ("never propose binning mail from
+  family and friends") or a rule — not a hard rule of the framework;
 - the sorting pass is told so, and whatever it answers, a protected chat's
   `delete` is stored as `archive` with `guarded: true`
   (`chat_triage.guard`);

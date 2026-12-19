@@ -657,13 +657,14 @@ def test_chat_list_filter_facts(base, wg):
         # One-to-one messenger chats: protected from a delete proposal
         # (issue #505) even with nobody in the book and no reply.
         assert rows[cid]["protected"] is (not rows[cid]["group"]), rows[cid]
-    # Protected: a person — 1:1 messenger, participated, or in the book. A
-    # mail thread or group nobody took part in, with nobody known, is not.
+    # Protected: a person — 1:1 messenger, or participated. A mail thread or
+    # group nobody took part in is not, address book or not.
     assert wg._chat_protected({"channel": "signal", "group": False}) is True
     assert wg._chat_protected({"channel": "signal", "group": True}) is False
     assert wg._chat_protected({"channel": "email", "group": False}) is False
     assert wg._chat_protected({"channel": "email", "participated": True}) is True
-    assert wg._chat_protected({"channel": "email", "in_contacts": True}) is True
+    assert wg._chat_protected({"channel": "email", "in_contacts": True}) is False, \
+        "a contact entry alone protects nothing"
     assert {"id", "name", "label", "admits_all"} <= set(body["focus"]), body["focus"]
     assert body["focus"]["admits_all"] is False
 
@@ -2638,11 +2639,11 @@ def test_whose_turn(base, wg):
     f = wg._chat_waiting_fields
     last = {"direction": "out", "ts": "2026-12-01T10:00:00Z"}
     assert f({"expect_by": soon}, "read", last) == \
-        {"waiting": True, "waiting_since": "2026-12-01T10:00:00Z", "expect_by": soon, "no_answer": False}
+        {"waiting": True, "waiting_since": "2026-12-01T10:00:00Z", "expect_by": soon, "kept": False, "no_answer": False}
     late = f({"expect_by": past}, "read", last)
     assert late["waiting"] is False and late["no_answer"] is True, late
     assert f({"expect_by": past}, "read", {"direction": "in"}) == \
-        {"waiting": False, "waiting_since": None, "expect_by": None, "no_answer": False}
+        {"waiting": False, "waiting_since": None, "expect_by": None, "kept": False, "no_answer": False}
 
     rail = "/internal/chats/inbound"
     key = "+41790007777"
@@ -2660,6 +2661,33 @@ def test_whose_turn(base, wg):
     due = datetime.fromisoformat(body["expect_by"].replace("Z", "+00:00"))
     assert timedelta(days=3, hours=23) < due - now < timedelta(days=4, hours=1), due
     assert wg._CHAT_STATE.get(cid)["expect_by"] == body["expect_by"]
+    # Desk while it waits: kept there, the answer-by untouched; Shelf
+    # ({kept: false}) waits again until that same date.
+    flags = "/chats/" + _quote(cid) + "/flags"
+    by = wg._CHAT_STATE.get(cid)["expect_by"]
+    status, body = _http(base, "POST", flags, {"archived": False, "muted": False, "binned": False,
+                                               "kept": True})
+    assert status == 200 and body["kept"] is True, body
+    doc = wg._CHAT_STATE.get(cid)
+    assert doc["expect_by"] == by and doc["kept"], doc
+    out_before = {"direction": "out", "ts": "2026-12-01T10:00:00Z"}
+    fields = wg._chat_waiting_fields(doc, "read", out_before)
+    assert fields["waiting"] is False and fields["kept"] is True and fields["no_answer"] is False, fields
+    # A message of the user's sent after the keeping (any device): a new wait.
+    later = {"direction": "out", "ts": "2099-01-01T10:00:00Z"}
+    assert wg._chat_waiting_fields(doc, "read", later)["waiting"] is True
+    # Shelf on a kept chat — {kept: false} or the plain archive — is the
+    # Shelf a waiting chat lives on: not archived, waiting until the same date.
+    for shelve in ({"kept": False}, {"archived": True}):
+        status, body = _http(base, "POST", flags, shelve)
+        assert status == 200 and body["kept"] is False and body["archived"] is False, (shelve, body)
+        doc = wg._CHAT_STATE.get(cid)
+        assert doc["expect_by"] == by, "the answer-by stays"
+        assert wg._chat_waiting_fields(doc, "read", out_before)["waiting"] is True
+        _http(base, "POST", flags, {"archived": False, "kept": True})
+    status, body = _http(base, "POST", flags, {"muted": True})
+    assert body["kept"] is False and body["muted"] is True, "muted: no longer kept"
+    _http(base, "POST", flags, {"archived": False, "muted": False})
     status, body = _http(base, "POST", expect, {"days": None})
     assert status == 200 and body["expect_by"] is None, body
     _http(base, "POST", expect, {"days": 1})
@@ -2667,6 +2695,7 @@ def test_whose_turn(base, wg):
     assert status == 403, "the user's act, same origin"
     _http(base, "POST", rail, dict(event, message_id="t2", text="answer"))
     assert wg._CHAT_STATE.get(cid)["expect_by"] is None, "an answer meets what was expected"
+    assert wg._CHAT_STATE.get(cid)["kept"] is False, "an answer ends the keeping"
     wg._chats_cache_clear()
     _status, listing = _http(base, "GET", "/chats")
     assert isinstance(listing.get("waiting"), int), "the Shelf's share of the read chats"
@@ -2740,6 +2769,18 @@ def test_the_bin(base, wg):
     row = next(c for c in listing["chats"] if c["id"] == cid)
     assert row["list_group"] == "bin" and row["binned_at"] and row["shred_at"], row
     assert listing["counts"]["bin"] >= 1, listing["counts"]
+    # The chat page's place buttons (docs/dashboard.md, "Desk · Shelf · Bin on
+    # every conversation"), as they send them: Shelf from the Bin, Desk from
+    # the Bin (unmuted too), and Bin of a starred chat, which unstars it.
+    status, body = _http(base, "POST", flags, {"archived": True, "binned": False})
+    assert status == 200 and body["archived"] is True and not body["binned_at"], body
+    _http(base, "POST", flags, {"muted": True})
+    _http(base, "POST", flags, {"binned": True})
+    status, body = _http(base, "POST", flags, {"binned": False, "archived": False, "muted": False})
+    assert status == 200 and not body["archived"] and not body["muted"] and not body["binned_at"], body
+    _http(base, "POST", flags, {"starred": True})
+    status, body = _http(base, "POST", flags, {"binned": True})
+    assert status == 200 and body["binned_at"] and body["starred"] is False, body
     # A person's new message brings it back out of the Bin.
     _http(base, "POST", rail, dict(event, message_id="b2", text="one more"))
     doc = wg._CHAT_STATE.get(cid)

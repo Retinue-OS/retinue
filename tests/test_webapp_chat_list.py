@@ -179,19 +179,20 @@ const payload = (chats, counts) => JSON.parse(JSON.stringify(
   { generated: '2026-11-20T10:00:00Z', ...(counts ? { counts } : {}), chats }));
 const allRowIds = (html) => [...html.matchAll(/<li class="swipe[^"]*" data-id="([^"]*)"/g)].map((m) => m[1]);
 // The page is one list (issue #505): the Desk in sections, the Shelf's rows
-// in a section of their own behind the checkbox, the Bin a view. `tab()`
-// looks at one place, and `rowIds` reads the rows of the place looked at.
+// mixed in behind the checkbox (subdued: li.shelved), the Bin a view.
+// `tab()` looks at one place, and `rowIds` reads the rows of the place
+// looked at.
 let viewing = 'desk';
 const sectionHtml = (html, sec) => {
   const start = html.indexOf(`<section class="tri-sec ${sec}`);
   if (start < 0) return '';
   return html.slice(start, html.indexOf('</section>', start));
 };
+const shelvedRowIds = (html) => [...html.matchAll(/<li class="swipe[^"]*\bshelved\b[^"]*" data-id="([^"]*)"/g)].map((m) => m[1]);
 const rowIds = (html) => {
-  if (viewing === 'shelf') return allRowIds(sectionHtml(html, 'shelf'));
   if (viewing === 'bin' || html.includes('class="found"')) return allRowIds(html);
-  const shelf = sectionHtml(html, 'shelf');
-  return allRowIds(shelf ? html.replace(shelf, '') : html);
+  const shelved = new Set(shelvedRowIds(html));
+  return allRowIds(html).filter((id) => (viewing === 'shelf') === shelved.has(id));
 };
 const rowAttrs = (html, id) => {
   const m = new RegExp(`<li class="swipe[^"]*" data-id="${id}"([^>]*)>`).exec(html);

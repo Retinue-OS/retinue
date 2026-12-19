@@ -42,8 +42,7 @@ group. A messenger chat or group is matched by sender rules only (sender, and
 contact with ``messengers``), never by a subject or a domain.
 
 **Protected chats.** A chat with a person (a one-to-one messenger chat, one
-the user wrote in, one with somebody in the address book —
-``_chat_protected`` in the web gateway) is never caught by a rule that does
+the user wrote in — ``_chat_protected`` in the web gateway) is never caught by a rule that does
 not name the person: a *subject* or *domain* rule skips it unless the user
 said ``include_protected`` when making it (``guarded``). A sender or contact
 rule names the person, and is the user's word about them: it applies.

@@ -1162,16 +1162,17 @@ await ok('a chat a merge absorbed: the page follows it, quietly', async () => {
   assert.ok(!page._pollTimer);
 });
 
-await ok('the chat page\'s menu: Spam (mail only) hands over to the list; Bin, and in the Bin Restore or Shred', async () => {
+await ok('the chat page\'s menu: Mute, Spam (mail only) hands over to the list; in the Bin Shred', async () => {
   const el = await open();
   const m = el._menuHtml();
   const acts = [...m.matchAll(/data-chat-act="([a-z]+)"/g)].map((x) => x[1]);
-  assert.deepEqual(acts, ['spam', 'bin'], m);
-  assert.ok(m.indexOf('data-flag="muted"') < m.indexOf('data-chat-act="spam"'), 'under Archive, Mute');
+  assert.deepEqual(acts, ['spam'], m);
+  assert.ok(!m.includes('data-flag="archived"'), 'no Archive switch: the place buttons replace it');
+  assert.ok(m.indexOf('data-flag="muted"') < m.indexOf('data-chat-act="spam"'), 'Mute, then Spam');
   assert.ok(m.includes(`title="Moves the thread's mails to the Junk folder of me@example.org, then mutes and archives the chat">Spam</button>`), m);
-  // A messenger chat: no Spam.
+  // A messenger chat: no Spam, nothing under Mute.
   const sig = await open({ channel: 'signal', account: '+41000', participants: undefined });
-  assert.deepEqual([...sig._menuHtml().matchAll(/data-chat-act="([a-z]+)"/g)].map((x) => x[1]), ['bin']);
+  assert.deepEqual([...sig._menuHtml().matchAll(/data-chat-act="([a-z]+)"/g)].map((x) => x[1]), []);
   await sig._chatAct('spam');
   assert.deepEqual(replaced, [], 'nothing for a messenger chat');
   // Spam: handed to the list, which carries it out with its Undo — nothing sent here.
@@ -1183,18 +1184,95 @@ await ok('the chat page\'s menu: Spam (mail only) hands over to the list; Bin, a
   assert.deepEqual([h.id, h.kind, h.name], [ID, 'spam', 'Quarterly numbers']);
   assert.ok(!wire.some((w) => w.method === 'POST'), 'nothing sent from the page');
   store.delete(chats.HANDOFF_KEY);
+});
+
+await ok('the chat page\'s header: Desk · Shelf · Bin, the current one marked and off; each move', async () => {
+  const placeOf = (html) => Object.fromEntries([...html.matchAll(/<button type="button" class="place-btn ([a-z]+)[^"]*"[^>]*>/g)]
+    .map((x) => [x[1], { current: x[0].includes('aria-current="true"'), disabled: / disabled>$/.test(x[0]),
+      label: (x[0].match(/aria-label="([^"]+)"/) || [])[1] }]));
+  const el = await open();
+  const head = el._headHtml();
+  assert.ok(head.includes('role="group" aria-label="Place of this chat"'), head);
+  assert.ok(head.indexOf('data-place-group') < head.indexOf('data-menu-wrap'), 'in the header, not in the ⋮ menu');
+  assert.ok(!el._menuHtml().includes('data-place-to'), 'not in the menu');
+  let p = placeOf(head);
+  assert.deepEqual(Object.keys(p), ['desk', 'shelf', 'bin']);
+  assert.deepEqual([p.desk.label, p.shelf.label, p.bin.label], ['Desk', 'Shelf', 'Bin']);
+  assert.ok(p.desk.current && p.desk.disabled && !p.shelf.disabled && !p.bin.disabled, JSON.stringify(p));
+  // Shelf: archived and out of the Bin; the page stays, Shelf now current.
+  const shelving = el._moveTo('shelf');
+  let flag = take((w) => w.method === 'POST', 'the shelf');
+  assert.equal(flag.url, `/chats/${ENC}/flags`);
+  assert.deepEqual(flag.body, { archived: true, binned: false });
+  flag.answer({ archived: true, muted: false, starred: false, binned_at: null });
+  await shelving;
+  assert.deepEqual(replaced, [], 'shelved: the page stays');
+  p = placeOf(el._placeHtml());
+  assert.ok(p.shelf.current && p.shelf.disabled && !p.desk.disabled);
+  // Desk: out of the Bin, unarchived and unmuted.
+  const desking = el._moveTo('desk');
+  flag = take((w) => w.method === 'POST', 'the desk');
+  assert.deepEqual(flag.body, { binned: false, archived: false, muted: false });
+  flag.answer({ archived: false, muted: false, starred: false, binned_at: null });
+  await desking;
+  assert.ok(placeOf(el._placeHtml()).desk.current);
+  // The current place does nothing.
+  await el._moveTo('desk');
+  assert.ok(!wire.some((w) => w.method === 'POST'), 'nothing sent for the current place');
+  // A starred chat may be binned: the server unstars it, the title says so.
+  const st = await open({ starred: true });
+  assert.ok(/data-place-to="bin"[^>]*\(unstars it\)/.test(st._placeHtml()), st._placeHtml());
+  assert.ok(!placeOf(st._placeHtml()).bin.disabled);
+  // Waiting on the other side: on the Shelf, not archived. Desk keeps it
+  // there (its answer-by untouched); Shelf then only ends the keeping.
+  const w = await open({ waiting: true, expect_by: '2099-01-10T10:00:00Z' });
+  p = placeOf(w._placeHtml());
+  assert.ok(p.shelf.current && !p.desk.disabled && !p.bin.disabled, JSON.stringify(p));
+  const keeping = w._moveTo('desk');
+  let kf = take((x) => x.method === 'POST', 'keep on the Desk');
+  assert.equal(kf.url, `/chats/${ENC}/flags`);
+  assert.deepEqual(kf.body, { binned: false, archived: false, muted: false, kept: true });
+  kf.answer({ archived: false, muted: false, starred: false, binned_at: null, kept: true });
+  await keeping;
+  assert.ok(placeOf(w._placeHtml()).desk.current, w._placeHtml());
+  assert.equal(w._chat.expect_by, '2099-01-10T10:00:00Z', 'the answer-by stays');
+  const rewait = w._moveTo('shelf');
+  kf = take((x) => x.method === 'POST', 'back to waiting');
+  assert.deepEqual(kf.body, { kept: false }, 'not archived: it waits again');
+  kf.answer({ archived: false, muted: false, starred: false, binned_at: null, kept: false });
+  await rewait;
+  assert.ok(placeOf(w._placeHtml()).shelf.current, w._placeHtml());
   // Bin: one tap, the flag, back to the list.
   replaced.length = 0;
-  const binning = el._chatAct('bin');
-  const flag = take((w) => w.method === 'POST', 'the bin');
+  const binning = el._moveTo('bin');
+  flag = take((w) => w.method === 'POST', 'the bin');
   assert.equal(flag.url, `/chats/${ENC}/flags`);
   assert.deepEqual(flag.body, { binned: true });
   flag.answer({ archived: true, muted: false, starred: false, binned_at: '2026-12-14T10:00:00Z' });
   await binning;
   assert.deepEqual(replaced, ['/chats.html'], 'binned: back to the list');
+  // A refusal: the note, the page stays.
+  const r = await open();
+  replaced.length = 0;
+  const refused = r._moveTo('bin');
+  take((w) => w.method === 'POST', 'the refused bin').answer({ error: 'nope' }, 409);
+  await refused;
+  assert.deepEqual(replaced, []);
+  assert.ok(placeOf(r._placeHtml()).desk.current);
+});
+
+await ok('the chat page in the Bin: Bin current, Desk and Shelf take it out; Shred in two taps', async () => {
+  const inBin = await open({ binned_at: '2026-12-14T10:00:00Z', archived: true });
+  assert.ok(/class="place-btn bin current"[^>]*aria-current="true" disabled/.test(inBin._placeHtml()), inBin._placeHtml());
+  const out = inBin._moveTo('shelf');
+  const f = take((w) => w.method === 'POST', 'out of the Bin, onto the Shelf');
+  assert.deepEqual(f.body, { archived: true, binned: false });
+  f.answer({ archived: true, muted: false, starred: false, binned_at: null });
+  await out;
+  assert.ok(!inBin._actionsHtml().includes('data-chat-act="delete"'), 'out of the Bin: no Shred');
   // In the Bin: Restore, and Shred in two taps.
   const binned = await open({ binned_at: '2026-12-14T10:00:00Z', archived: true });
-  assert.deepEqual([...binned._menuHtml().matchAll(/data-chat-act="([a-z]+)"/g)].map((x) => x[1]), ['unbin', 'delete']);
+  assert.deepEqual([...binned._menuHtml().matchAll(/data-chat-act="([a-z]+)"/g)].map((x) => x[1]), ['delete']);
   replaced.length = 0;
   await binned._chatAct('delete');
   assert.ok(!wire.some((w) => w.method === 'POST'), 'the first tap sends nothing');

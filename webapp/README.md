@@ -199,11 +199,12 @@ it so a fast swipe cannot archive a chat by accident):
 
 A long press, a right-click or the context-menu key opens the tray without
 swiping; the click a swipe ends in never opens the thread, and a tap on an
-open tile closes its tray. **Archive** is the thread bar's button (out of the
-list until something new is filed into it), **Mute** keeps it out
+open tile closes its tray. **Archive** is the thread bar's **Shelf** button
+(out of the list until something new is filed into it), **Mute** keeps it out
 (`{archived, muted}` together), **Unmute** lets the next message bring it
 back, **Restore** brings it back and clears the mute — and so does the thread
-bar's *Unarchive*. A commit that takes a row out of view offers **Undo** for
+bar's **Desk** button (Desk · Shelf · Bin, `components/place-buttons.js`,
+the current place marked and disabled; none on a chat's companion). A commit that takes a row out of view offers **Undo** for
 15 s (`UNDO_MS`; the toast stays while a finger or the pointer is on it),
 writing back exactly the flags the row had.
 **Delete** asks for a second tap and cannot be undone. **Star** keeps a thread
@@ -284,7 +285,8 @@ docstring). Pieces:
   (`retinue.chats.shelf`), the **Bin** a view of its own. The Desk is always
   sorted into sections from `GET /chats/triage` — Starred · Needs you ·
   Proposed for the Shelf (*Shelve all*) · Proposed for the Bin (*Bin all*) ·
-  New arrivals · With Ara — and holds still while it is read: new and
+  New arrivals · With Ara; with the Shelf box on, the last two and the Shelf
+  are one section, *Desk and Shelf, newest first* — and holds still while it is read: new and
   re-sorted rows wait behind a pill (*N new · show*), rows taken away
   elsewhere grey out, section actions send the ids on screen
   (docs/dashboard.md, "Conversations"; the pure functions `deskPlacement`,
@@ -416,12 +418,14 @@ docstring). Pieces:
   Back — the navigation row's button above the header — goes back where the
   chat was opened from within the app, and to the home — the attention list
   the chat is a row of — for a chat opened cold (a notification, a
-  bookmark). The header's ⋮ menu holds
+  bookmark). The header carries **Desk · Shelf · Bin**
+  (`components/place-buttons.js`, shared with the thread bar and the project
+  page: the current place marked and disabled; on a phone on a second row
+  with the pane tabs), the same `POST /chats/<id>/flags` the list's swipe
+  actions use. The header's ⋮ menu holds
   *Attention details* — the chat's attention sheet, with the contact card —
-  the **Archive** / **Mute** switches — the same
-  `POST /chats/<id>/flags` the list's swipe actions use — then **Spam** (mail
-  only) and **Delete**; a dot on the ⋮ shows an archived or muted chat with
-  the menu shut. A header at least 820px wide (a container query, so the
+  the **Mute** switch, then **Spam** (mail only) and, in the Bin, **Shred**;
+  a dot on the ⋮ shows a muted chat with the menu shut. A header at least 820px wide (a container query, so the
   header's own width decides) shows those items as a row of buttons instead
   of the ⋮. **Star** is the star before the chat's name, in every width:
   hollow (☆) to star, full (★) to unstar. What the companion pane does sits behind a **?**

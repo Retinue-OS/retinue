@@ -659,9 +659,12 @@ export function triageBusy(doc) {
 
 // ── The Desk, always sorted (issue #505) ─────────────────────────────────────
 // The full page is one list: the Desk, in sections read from the stored
-// sorting (GET /chats/triage `entries`, by the existing bucket names), and —
-// with the Shelf checkbox on — the Shelf's rows after them, subdued. The Bin
-// is a view of its own. `act`/`label`: the section's action over its rows.
+// sorting (GET /chats/triage `entries`, by the existing bucket names). With
+// the Shelf checkbox on, the Shelf's rows are mixed in, subdued: the sections
+// that ask something of the user (Starred, Needs you, the two proposals)
+// stay on top as they are, and the rest of the Desk (New arrivals, With Ara)
+// and the Shelf become one section, newest first. The Bin is a view of its
+// own. `act`/`label`: the section's action over its rows.
 export const DESK_SECTIONS = [
   // Outside the sorting: triage never proposes a starred chat, and no
   // section action touches one.
@@ -676,11 +679,14 @@ export const DESK_SECTIONS = [
   // proposed — quiet, after the sorted sections. An unread one is under
   // Needs you.
   { id: 'ara', title: 'With Ara' },
-  // The Shelf checkbox's rows: put away, shown subdued, not sorted. Their
-  // own section rather than mixed into one of the Desk's, where they would
-  // read as proposed or as new.
-  { id: 'shelf', title: 'On the Shelf' },
+  // With the Shelf checkbox on, in place of New arrivals and With Ara: those
+  // rows and the Shelf's, one list newest first, the shelved rows subdued.
+  // Never mixed into the sections above, where a shelved row would read as
+  // proposed or as needing the user.
+  { id: 'recent', title: 'Desk and Shelf, newest first' },
 ];
+// The sections the Shelf checkbox folds into `recent`.
+const MIXED_WITH_SHELF = ['fresh', 'ara'];
 export const BIN_SECTIONS = [{ id: 'bin', title: 'Bin' }];
 
 // Something new in a chat: an unread inbound message, or an answer-by that
@@ -717,11 +723,14 @@ export function sortingOf(chat, entry) {
 }
 
 // Where each chat goes on the Desk as things stand: `{order, ids: {section:
-// [chat id]}, meta: {chat id: {entry, why}}}`, each section newest first
-// (Starred, Needs you and New arrivals: something new first). `passes` is
-// the chat filter; `shelf` the checkbox; `waiting` the chats whose
-// instructed arrival waits for the next sweep (sweepWaiting): New arrivals,
-// saying so, whatever an older sorting said.
+// [chat id]}, meta: {chat id: {entry, why, shelved?}}}`, each section newest
+// first (Starred, Needs you and New arrivals: something new first). `passes`
+// is the chat filter; `shelf` the checkbox — on, New arrivals, With Ara and
+// the Shelf's rows are one section, `recent`, newest first by activity alone
+// (each Desk row keeps its note; a shelved row is `shelved` in `meta`), and
+// `order` names it in place of the two; `waiting` the chats whose instructed
+// arrival waits for the next sweep (sweepWaiting): New arrivals, saying so,
+// whatever an older sorting said.
 export function deskPlacement(chats, entries, { shelf = false, passes = () => true, waiting = null } = {}) {
   const waits = waiting instanceof Set ? waiting : new Set(Array.isArray(waiting) ? waiting : []);
   const ids = Object.fromEntries(DESK_SECTIONS.map((s) => [s.id, []]));
@@ -733,7 +742,10 @@ export function deskPlacement(chats, entries, { shelf = false, passes = () => tr
     if (tab === 'bin') continue;
     // A starred chat stays on the Desk, also while waiting on the other side.
     if (c.starred && !c.archived) { ids.starred.push(c.id); continue; }
-    if (tab === 'shelf') { if (shelf) ids.shelf.push(c.id); continue; }
+    if (tab === 'shelf') {
+      if (shelf) { meta[c.id] = { entry: null, why: '', shelved: true }; ids.recent.push(c.id); }
+      continue;
+    }
     if (isAra(c)) { (Number(c.unread) > 0 ? ids.action : ids.ara).push(c.id); continue; }
     // Its answer-by passed with no answer: the user's turn to ask again.
     if (c.no_answer) { ids.action.push(c.id); continue; }
@@ -755,7 +767,14 @@ export function deskPlacement(chats, entries, { shelf = false, passes = () => tr
     ids[sec] = [...ids[sec].filter((id) => somethingNew(byId.get(id))),
       ...ids[sec].filter((id) => !somethingNew(byId.get(id)))];
   }
-  return { order: DESK_SECTIONS.map((s) => s.id), ids, meta };
+  if (!shelf) {
+    return { order: DESK_SECTIONS.map((s) => s.id).filter((id) => id !== 'recent'), ids, meta };
+  }
+  // The Shelf mixed in: the rest of the Desk and the Shelf, newest first.
+  const mixed = new Set([...MIXED_WITH_SHELF.flatMap((sec) => ids[sec]), ...ids.recent]);
+  ids.recent = list.filter((c) => mixed.has(c.id)).map((c) => c.id);
+  for (const sec of MIXED_WITH_SHELF) ids[sec] = [];
+  return { order: DESK_SECTIONS.map((s) => s.id).filter((id) => !MIXED_WITH_SHELF.includes(id)), ids, meta };
 }
 
 // The Bin view's one section, newest first.
@@ -1662,10 +1681,24 @@ class RetinueChats extends RetinueCard {
     const was = before ? sectionMap(before) : new Map();
     const out = new Set();
     for (const sec of next.order) {
-      if (sec === 'shelf') continue;
-      for (const id of next.ids[sec] || []) if (was.get(id) !== sec) out.add(id);
+      for (const id of next.ids[sec] || []) {
+        // A shelved row mixed in is never marked new.
+        if (sec === 'recent' && this._shelvedNow(id)) continue;
+        // New arrivals and With Ara are the mixed section's Desk rows: a
+        // row that only changed between them and it (the checkbox) is not new.
+        const before = was.get(id);
+        const same = before === sec || (sec === 'recent' && MIXED_WITH_SHELF.includes(before))
+          || (before === 'recent' && MIXED_WITH_SHELF.includes(sec));
+        if (!same) out.add(id);
+      }
     }
     return out;
+  }
+
+  // Whether a chat is on the Shelf as the last answer has it.
+  _shelvedNow(id) {
+    const c = ((this._data && this._data.chats) || []).find((x) => x && x.id === id);
+    return !!c && tabOf(c) === 'shelf';
   }
 
   // What the Desk showed, kept for this tab's session: coming back to the
@@ -2028,9 +2061,11 @@ class RetinueChats extends RetinueCard {
           ? `/chat.html?id=${encodeURIComponent(c.id)}&pane=ara` : '';
         const note = (r.moved ? `<span class="tnote"><span class="tn-why">${
           esc(movedNote(live, r.id))}</span></span>` : '') +
-          (['action', 'archive', 'delete', 'fresh'].includes(sec.id) ? this._triageNoteHtml(item) : '');
+          (['action', 'archive', 'delete', 'fresh'].includes(sec.id)
+            || (sec.id === 'recent' && !meta.shelved) ? this._triageNoteHtml(item) : '');
         return this._rowHtml(c, bin ? 'bin' : listGroup(c), accountsOf, {
-          note, href, shelved: sec.id === 'shelf', fresh: (this._fresh[this._scope] || new Set()).has(r.id),
+          note, href, shelved: sec.id === 'recent' && tabOf(c) === 'shelf',
+          fresh: (this._fresh[this._scope] || new Set()).has(r.id),
         });
       }).join('');
       return `<section class="tri-sec ${sec.id}${closed ? ' closed' : ''}" aria-labelledby="tri-${sec.id}">` +
@@ -2802,7 +2837,7 @@ class RetinueChats extends RetinueCard {
       .sec-dot { display: inline-block; width: 7px; height: 7px; margin-left: 6px; border-radius: 50%;
                  background: var(--accent, #6ea8fe); vertical-align: middle; }
       .tri-sec.starred .tri-sec-head h3 { color: var(--outbound, #f0b45e); }
-      .tri-sec.ara .tri-sec-head h3, .tri-sec.shelf .tri-sec-head h3 { color: var(--muted, #8b93a3); }
+      .tri-sec.ara .tri-sec-head h3 { color: var(--muted, #8b93a3); }
       .tri-all.archive { background: var(--card-2, #1c2230); }
       .tri-all.bin { background: #d0564f; color: #fff; }
       .turn.shred { color: var(--muted, #8b93a3); }
