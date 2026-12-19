@@ -646,10 +646,13 @@ export function answeredSince(chat, entry) {
   return Number.isFinite(mine) && Number.isFinite(sorted) && mine > sorted;
 }
 
-// Whether triage has work open: a run sorting, or a note Ara still writes.
+// Whether triage has work open: a run sorting, a sweep running (its
+// sorting or the instructed turns that waited for it), or a note Ara still
+// writes.
 export function triageBusy(doc) {
   if (!doc) return false;
   if (doc.running || doc.busy || (doc.run && doc.run.state === 'running')) return true;
+  if (doc.sweep && typeof doc.sweep === 'object' && doc.sweep.running) return true;
   return Object.values(doc.entries || {}).some((e) =>
     e && e.followup && ['queued', 'working'].includes(e.followup.state));
 }
@@ -684,6 +687,14 @@ export const BIN_SECTIONS = [{ id: 'bin', title: 'Bin' }];
 // passed with no answer.
 export const somethingNew = (c) => !!c && (Number(c.unread) > 0 || !!c.no_answer);
 
+// The chats whose instructed arrival waits for the next sweep's turn
+// (GET /chats/triage `sweep.waiting`, read defensively), as a Set.
+export function sweepWaiting(tri) {
+  const s = tri && tri.sweep && typeof tri.sweep === 'object' ? tri.sweep : null;
+  return new Set(s && Array.isArray(s.waiting) ? s.waiting.filter((id) => typeof id === 'string') : []);
+}
+export const WAITS_FOR_SWEEP = 'Waits for the next sweep: its sender’s instruction is worked then.';
+
 // What a stored sorting says about a chat now: its bucket where the word is
 // fresh, else none and why (shown under the row in New arrivals). A word is
 // stale once a message came in since (`inbound_seq`), or the user wrote in
@@ -708,8 +719,11 @@ export function sortingOf(chat, entry) {
 // Where each chat goes on the Desk as things stand: `{order, ids: {section:
 // [chat id]}, meta: {chat id: {entry, why}}}`, each section newest first
 // (Starred, Needs you and New arrivals: something new first). `passes` is
-// the chat filter; `shelf` the checkbox.
-export function deskPlacement(chats, entries, { shelf = false, passes = () => true } = {}) {
+// the chat filter; `shelf` the checkbox; `waiting` the chats whose
+// instructed arrival waits for the next sweep (sweepWaiting): New arrivals,
+// saying so, whatever an older sorting said.
+export function deskPlacement(chats, entries, { shelf = false, passes = () => true, waiting = null } = {}) {
+  const waits = waiting instanceof Set ? waiting : new Set(Array.isArray(waiting) ? waiting : []);
   const ids = Object.fromEntries(DESK_SECTIONS.map((s) => [s.id, []]));
   const meta = {};
   const words = entries || {};
@@ -723,6 +737,11 @@ export function deskPlacement(chats, entries, { shelf = false, passes = () => tr
     if (isAra(c)) { (Number(c.unread) > 0 ? ids.action : ids.ara).push(c.id); continue; }
     // Its answer-by passed with no answer: the user's turn to ask again.
     if (c.no_answer) { ids.action.push(c.id); continue; }
+    if (waits.has(c.id)) {
+      meta[c.id] = { entry: null, why: WAITS_FOR_SWEEP };
+      ids.fresh.push(c.id);
+      continue;
+    }
     const entry = words[c.id] || null;
     const s = sortingOf(c, entry);
     meta[c.id] = { entry, why: s.why };
@@ -867,6 +886,8 @@ export function sweepText(tri) {
   if (s.running) return 'Sorting now…';
   const parts = [];
   if (s.last_at) parts.push(`Sorted ${fmtAge(s.last_at)}`);
+  const left = Number(s.unsorted) || 0;
+  if (left > 0) parts.push(`${left} more not sorted yet`);
   if (s.next_at && clock(s.next_at)) parts.push(`next ${clock(s.next_at)}`);
   return parts.join(' · ');
 }
@@ -1948,7 +1969,8 @@ class RetinueChats extends RetinueCard {
     const passes = (c) => this._passes(c);
     const bin = this._scope === 'bin';
     const live = bin ? binPlacement(all, { passes })
-      : deskPlacement(all, (this._tri && this._tri.entries) || {}, { shelf: this._shelfOn, passes });
+      : deskPlacement(all, (this._tri && this._tri.entries) || {},
+        { shelf: this._shelfOn, passes, waiting: sweepWaiting(this._tri) });
     const layout = this._layoutFor(this._scope, live);
     const hs = holdStill(layout, live);
     this._held = hs;

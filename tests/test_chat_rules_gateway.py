@@ -101,6 +101,18 @@ def test_preview_and_apply(base, wg):
                          {"match": {"sender": "deals@shop.example"}, "target": "shelf"})
     assert prev["count"] == 1 and prev["examples"][0]["id"] == c1, prev
     assert prev["guarded"] is False and prev["protected_count"] == 0
+    # The example says which address it matched by (on the list: the shown
+    # peer); a subject rule's examples match by no address.
+    assert prev["examples"][0]["matched"] == "deals@shop.example", prev
+    status, prev = _http(base, "POST", RULES + "/preview", rule)
+    assert all(e["matched"] == "" for e in prev["examples"]), prev
+    # A thread whose peer the gate did not take its mail for (peer_vouched
+    # false: no gate sender) is matched by no address, as on arrival.
+    wg._CHAT_STATE._write({**_state(wg, c1), "peer_vouched": False})
+    status, prev = _http(base, "POST", RULES + "/preview",
+                         {"match": {"sender": "deals@shop.example"}, "target": "shelf"})
+    assert prev["count"] == 0, prev
+    wg._CHAT_STATE._write({**_state(wg, c1), "peer_vouched": True})
     # Bad bodies.
     assert _http(base, "POST", RULES + "/preview", {"match": {"regex": "x"}, "target": "bin"})[0] == 400
     assert _http(base, "POST", RULES + "/preview", {"match": {"sender": "a@b.c"}, "target": "desk"})[0] == 400
@@ -238,6 +250,140 @@ def test_arrival(base, wg):
         _http(base, "POST", f"{RULES}/{r['rule']['id']}/delete", {})
 
 
+def test_review_fixes(base, wg):
+    """Issue #505 review: a muted chat stays the user's; every writer of the
+    place clears `placed_by_rule`; a rule's move drops what waited for the
+    sweep; with the arrival turns off a messenger's rule arrival is not
+    accepted (the switch hands every message back)."""
+    rail = "/internal/chats/inbound"
+
+    def sig(number, mid, text="hi"):
+        return {"direction": "in", "channel": "signal", "chat": number, "sender": number,
+                "sender_name": "X", "group": False, "message_id": mid, "text": text,
+                "handover": True, "gate": dict(OPEN)}
+
+    # A muted chat: no rule moves it (not even a Bin rule), so no restore
+    # can leave it unarchived but muted.
+    mkey = "+41790003301"
+    mchat = "signal:" + mkey
+    assert _http(base, "POST", rail, sig(mkey, "m-1"))[0] == 200
+    _http(base, "POST", f"/chats/{_quote(mchat)}/flags", {"muted": True})
+    out = _create(base, {"match": {"sender": mkey}, "target": "bin", "apply": True})
+    rid = out["rule"]["id"]
+    assert out["moved"] == 0, out
+    doc = _state(wg, mchat)
+    assert doc["muted"] and doc["archived"] and not doc["binned_at"] and not doc["placed_by_rule"]
+    status, body = _http(base, "POST", rail, sig(mkey, "m-2"))
+    assert body.get("rule") == rid and not _state(wg, mchat)["binned_at"], body
+    # Muted after a rule's move: restore leaves it where it is, muted.
+    _http(base, "POST", f"/chats/{_quote(mchat)}/flags", {"muted": False})
+    assert _http(base, "POST", f"/chats/{_quote(mchat)}/flags",
+                 {"archived": False})[0] == 200
+    assert _create(base, {"match": {"sender": mkey}, "target": "bin", "apply": True})["moved"] == 1
+    doc = wg._CHAT_STATE.get(mchat)
+    wg._CHAT_STATE._write({**doc, "muted": True})  # as a mute that kept the note would
+    status, out2 = _http(base, "POST", f"{RULES}/{rid}/restore", {})
+    assert out2["restored"] == 0, out2
+    doc = _state(wg, mchat)
+    assert doc["muted"] and doc["archived"], doc
+    _http(base, "POST", f"{RULES}/{rid}/delete", {})
+
+    # Every other writer of the place clears the note: the attention timer's
+    # archive, a turn's archive, a merge that changes the place.
+    akey = "+41790003302"
+    achat = "signal:" + akey
+    _http(base, "POST", rail, sig(akey, "a-1"))
+    out = _create(base, {"match": {"sender": akey}, "target": "shelf", "apply": True})
+    assert _state(wg, achat)["placed_by_rule"]
+    _http(base, "POST", f"/chats/{_quote(achat)}/flags", {"archived": False})
+    doc = wg._CHAT_STATE.get(achat)
+    wg._CHAT_STATE._write({**doc, "placed_by_rule": {"id": out["rule"]["id"], "at": "x",
+                                                     "target": "shelf"},
+                           "attended_seq": doc.get("inbound_seq")})
+    wg._CHAT_STATE.archive_unless_arrived(achat)
+    assert _state(wg, achat)["archived"] and _state(wg, achat)["placed_by_rule"] is None
+    _http(base, "POST", f"/chats/{_quote(achat)}/flags", {"archived": False})
+    doc = wg._CHAT_STATE.get(achat)
+    wg._CHAT_STATE._write({**doc, "placed_by_rule": {"id": out["rule"]["id"], "at": "x",
+                                                     "target": "shelf"}})
+    wg._CHAT_STATE.archive_through(achat, int(doc.get("inbound_seq") or 0))
+    assert _state(wg, achat)["placed_by_rule"] is None
+    _http(base, "POST", f"{RULES}/{out['rule']['id']}/delete", {})
+    # The merge: a survivor a rule shelved, merged with a Desk half, is on
+    # the Desk — no rule put the whole there.
+    s_id, g_id = "signal:+41790003303", "signal:+41790003304"
+    for n, cid in (("+41790003303", s_id), ("+41790003304", g_id)):
+        _http(base, "POST", rail, sig(n, "mg-" + n))
+    wg._CHAT_STATE.set_flags(s_id, archived=True,
+                             placed={"id": "r-000000000001", "at": "x", "target": "shelf"})
+    survivor, _gone = wg._CHAT_STATE.merge(g_id, s_id)
+    assert not survivor["archived"] and survivor["placed_by_rule"] is None, survivor
+
+    # A rule's move drops the arrival that waited for the sweep's turn.
+    wkey = "+41790003305"
+    wchat = "signal:" + wkey
+    _http(base, "POST", rail, sig(wkey, "w-0"))
+    wg._SWEEP_DEFERRED.add(wchat, {"message_id": "w-1", "entry": {"text": "later"}, "seq": 1,
+                                   "read_seq": 0, "ring": True, "told": False, "mail": False})
+    assert wchat in wg._SWEEP_DEFERRED.chats()
+    out = _create(base, {"match": {"sender": wkey}, "target": "shelf", "apply": True})
+    assert out["moved"] == 1 and wchat not in wg._SWEEP_DEFERRED.chats()
+    # … and on arrival too.
+    wg._SWEEP_DEFERRED.add(wchat, {"message_id": "w-2", "entry": {"text": "later"}, "seq": 2,
+                                   "read_seq": 0, "ring": True, "told": False, "mail": False})
+    status, body = _http(base, "POST", rail, sig(wkey, "w-3"))
+    assert body.get("rule") == out["rule"]["id"] and wchat not in wg._SWEEP_DEFERRED.chats()
+    # The user's own archive drops it as well.
+    _http(base, "POST", f"{RULES}/{out['rule']['id']}/delete", {})
+    _http(base, "POST", f"/chats/{_quote(wchat)}/flags", {"archived": False})
+    wg._SWEEP_DEFERRED.add(wchat, {"message_id": "w-4", "entry": {"text": "later"}, "seq": 3,
+                                   "read_seq": 0, "ring": True, "told": False, "mail": False})
+    _http(base, "POST", f"/chats/{_quote(wchat)}/flags", {"archived": True})
+    assert wchat not in wg._SWEEP_DEFERRED.chats()
+
+    # Binning by the agent door (POST /internal/chats/<id>/flags) needs the
+    # proof of a dashboard turn the user started: without it, 403.
+    bkey = "+41790003307"
+    bchat = "signal:" + bkey
+    _http(base, "POST", rail, sig(bkey, "b-1"))
+    flags = "/internal/chats/" + _quote(bchat) + "/flags"
+    status, body = _http(base, "POST", flags, {"binned": True}, AGENT)
+    assert status == 403 and "user" in body["error"], body
+    assert not _state(wg, bchat)["binned_at"]
+    status, body = _http(base, "POST", flags, {"binned": True},
+                         dict(AGENT, **{"X-User-Turn": "invented"}))
+    assert status == 403, body
+    # Archiving needs no proof, as before.
+    assert _http(base, "POST", flags, {"archived": True}, AGENT)[0] == 200
+    _http(base, "POST", f"/chats/{_quote(bchat)}/flags", {"archived": False})
+
+    def bin_it():
+        return _http(base, "POST", flags, {"binned": True},
+                     dict(AGENT, **{"X-User-Turn": gate._TURN.user}))
+
+    (status, body), _proof = gate._as_the_user(base, wg, bin_it, "Bin that chat.")
+    assert status == 200 and body["binned_at"], body
+
+    # With the arrival turns off, a messenger's rule arrival is not accepted
+    # (its gateway forwards it, as the switch means); a mail's still is.
+    tkey = "+41790003306"
+    out = _create(base, {"match": {"sender": tkey}, "target": "shelf"})
+    wg.CHAT_ARRIVAL_TURNS = False
+    try:
+        status, body = _http(base, "POST", rail, sig(tkey, "t-1"))
+        assert status == 200 and body.get("rule") == out["rule"]["id"], body
+        assert "accepted" not in body, body
+        mrule = _create(base, {"match": {"sender": "off@turns.example"}, "target": "shelf"})
+        status, body, _m, _t = _arrive(base, "off-1@turns.example", "off@turns.example", "x")
+        assert body.get("rule") == mrule["rule"]["id"] and body.get("accepted") is True, body
+    finally:
+        wg.CHAT_ARRIVAL_TURNS = True
+    status, body = _http(base, "POST", rail, sig(tkey, "t-2"))
+    assert body.get("accepted") is True, body
+    for r in (out, mrule):
+        _http(base, "POST", f"{RULES}/{r['rule']['id']}/delete", {})
+
+
 def test_contact_rule(base, wg):
     person = wg._CONTACTS.create("private", "Carla Contact",
                                  [("email", "carla@c.example"), ("telegram", "777123")])
@@ -369,7 +515,7 @@ def main():
         threading.Thread(target=server.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{server.server_address[1]}"
         try:
-            for fn in (test_preview_and_apply, test_arrival, test_contact_rule,
+            for fn in (test_preview_and_apply, test_arrival, test_review_fixes, test_contact_rule,
                        test_user_act_only, test_internal_and_cli):
                 fn(base, wg)
                 print(f"ok  {fn.__name__}")

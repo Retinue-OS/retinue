@@ -162,6 +162,7 @@ await ok('the form: preview before create, protected apart, include them', async
   let h = html(el);
   assert.match(h, /2 conversations on the Desk or the Shelf match now/);
   assert.ok(h.includes('Your &lt;i&gt;weekly&lt;/i&gt; digest'), 'escaped example');
+  assert.ok(!h.includes('matched '), 'a subject rule matches by no address');
   assert.match(h, /1 more is a conversation with people/);
   assert.match(h, /data-set="include"/);
   assert.match(h, /1 starred stays/);
@@ -208,10 +209,12 @@ await ok('on a contact card', async () => {
   click(el, 'from-contact', { 'data-v': 'bin' });
   const p = take((w) => w.url === '/chats/rules/preview', 'a preview at once');
   assert.deepEqual(p.body, { match: { contact: 'anna', messengers: false }, target: 'bin', include_protected: false });
-  p.answer({ count: 4, examples: [], protected_count: 0, protected_examples: [] });
+  p.answer({ count: 4, examples: [{ id: 'email:x', name: 'Invoice', last: {}, matched: 'anna@example.org' }],
+    protected_count: 0, protected_examples: [] });
   await settle();
   h = html(el);
   assert.match(h, /4 conversations/);
+  assert.ok(h.includes('matched anna@example.org'), 'the example says which address matched');
   assert.ok(h.includes('Anna &lt;Muster&gt;'), 'the name, escaped');
   assert.ok(!h.includes('data-set="kind"'), 'the kind is the contact');
   // Re-connecting (the card re-slots it) does not fetch again.

@@ -32,11 +32,11 @@ hours in the evening and at weekends, nothing at night — is
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import threading
-import time
 from datetime import date, datetime, time as dtime, timedelta, tzinfo
 from pathlib import Path
 
@@ -188,6 +188,20 @@ def due(rules: list[Rule], now: datetime, handled: datetime | None) -> datetime 
 
 # ── Instructed arrivals that wait for the sweep ──────────────────────────────
 
+def fingerprint(chat_id: str, entry: dict) -> str:
+    """A stable key for an arrival that carries no message id: the chat and
+    what the message is — sender, stamp, text, attachments. A retried POST
+    of the same event gives the same key (its place in the chat's count
+    would not: a message without an id is counted again). Two messages
+    identical in all of that, to the second, are one."""
+    what = {"chat": str(chat_id), "sender": entry.get("sender") or "",
+            "ts": entry.get("ts") or "", "text": entry.get("text") or "",
+            "attachments": list(entry.get("attachments") or [])}
+    digest = hashlib.sha256(json.dumps(what, sort_keys=True, ensure_ascii=False)
+                            .encode("utf-8")).hexdigest()
+    return f"nomid-{digest[:24]}"
+
+
 class DeferredTurns:
     """The instructed arrivals whose sender's instruction is timed ``sweep``
     (docs/contacts.md, "The instruction"): accepted on arrival, rung by
@@ -199,7 +213,9 @@ class DeferredTurns:
     Per chat, a list of records ``{key, message_id, entry, files, seq,
     read_seq, quiet, at, attempts, told}``: what the arrival turn would have
     been started with, and what the ring that waits on it needs. ``key`` is
-    the message id, or one minted for a message without one."""
+    the message id, or for a message without one a fingerprint of the
+    message itself (``fingerprint``), so a retried POST of it is no second
+    record."""
 
     def __init__(self, path):
         self.path = Path(path)
@@ -234,7 +250,7 @@ class DeferredTurns:
         record = dict(record)
         if not record.get("key"):
             record["key"] = (str(record.get("message_id") or "")
-                             or f"nomid-{int(time.time() * 1000):x}{os.urandom(3).hex()}")
+                             or fingerprint(chat_id, record.get("entry") or {}))
         record.setdefault("attempts", 0)
         with self.lock:
             have = self._doc["chats"].setdefault(chat_id, [])

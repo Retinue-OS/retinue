@@ -82,8 +82,12 @@ it at once with the existing erase (`POST /chats/<id>/delete`).
   stays in the Bin. A muted chat stays where it is either way.
 - **A starred chat** is never binned: the tray and the bar offer no Bin for
   one, and binning unstars.
-- Binning is the user's act: an arrival turn's `--bin` is refused like its
-  mute (`_turn_flags`).
+- Binning is the user's act: `binned: true` on the agent door
+  (`POST /internal/chats/<id>/flags`) needs the proof of a dashboard
+  thread's turn the user started (`X-User-Turn`, `RETINUE_USER_TURN`), and
+  is refused (`403`) without it — a scheduled job, a triage follow-up, any
+  other session. An arrival turn's bin is refused like its mute
+  (`_turn_flags`).
 
 The sections fill as soon as the sorting pass has answered — a few minutes
 for several dozen chats — while Ara's notes are still being written; the
@@ -121,9 +125,11 @@ runs:
   weekday evenings until 22:00 and at weekends from 08:00 to 22:00, and
   nothing at night: the 07:00 sweep (08:00 at weekends) picks up the night.
   **A scheduled slot with nothing new since the last sweep is skipped**:
-  no model call at all. One slot is swept however many passed while the
-  gateway was down, and the slot handled last is kept (`triage.json`,
-  `sweep.slot`), so a restart neither repeats nor loses one.
+  no model call at all, and the last sort the page shows (`sweep.last_at`)
+  stays the last real one — a skipped slot sorted nothing. One slot is swept
+  however many passed while the gateway was down, and the slot handled last
+  is kept (`triage.json`, `sweep.slot`), so a restart neither repeats nor
+  loses one.
 - **After every urgent turn.** When an arrival turn started on arrival — a
   VIP's, or an instruction timed *arrival* — has **completed**, a sweep
   starts at once, at any hour, night included. It resets the sweep clock:
@@ -158,6 +164,9 @@ now. Left out:
   "whose turn");
 - a chat whose instructed arrival **waits for this sweep's turn**: that turn
   gives its word (*Arrival turns*), not the pass;
+- a chat whose expected answer **did not come in time** (`no_answer`): the
+  page puts it under *Needs you* whatever a sorting says, so it is not
+  sorted;
 - conversations with Ara (`ara:<id>` rows): never swept or proposed.
 
 The freshness rules stay: a chat sorted before is not sorted again until a
@@ -171,7 +180,11 @@ sorted. A sweep the schedule or an urgent turn starts sorts at most
 `CHAT_SWEEP_MAX` (96) of them, the newest first, in batches of
 `CHAT_TRIAGE_BATCH` (12), `CHAT_TRIAGE_CONCURRENCY` (4) calls at once; the
 rest are still new at the next slot, so a backlog of a few hundred is worked
-off within a few hours of the first morning. The press sorts all of them.
+off within a few hours of the first morning. The press sorts at most
+`CHAT_SWEEP_PRESS_MAX` (200), also the newest first, so the first press after
+an upgrade cannot spend without bound; the rest are taken by the next press
+or sweeps. How many a capped sweep left is `sweep.unsorted`, and the page's
+Sorting line says "N more not sorted yet".
 What it costs: one frontier call per 12 chats, each a prompt of at most
 2400 characters of messages per chat plus the instruction — roughly 10k
 input tokens and 1k output tokens a call. A backlog of 300 chats is 25
@@ -215,6 +228,17 @@ fails is tried again at the next sweep (the failure rule has rung it, so the
 retry rings nothing), at most three times. Where the user has taken the
 instruction away meanwhile, the waiting message is delivered as anyone's —
 listed by the attention model — and no turn runs.
+
+**Put away meanwhile, it is owed nothing.** Where the chat left the Desk
+before the sweep — the user binned or shelved (archived or muted) it, or a
+rule took it — the waiting arrival is dropped and noted as told: no turn
+runs, nothing rings, and the chat is not brought back. The user's act and a
+rule's move drop the record at once (`_sweep_drop_deferred`); the sweep
+checks again before it starts a turn (in the Bin, or archived since the
+arrival was deferred: `_sweep_start_turn`), and a ring the sweep's turn
+still owes is not delivered into a chat that is in the Bin or was put on the
+Shelf by the user (`_instructed_deliver`). A chat that was already archived
+(muted) when the message came stays quiet as ever.
 
 ## How it works
 
@@ -407,8 +431,9 @@ taking that one back.
 failed, interrupted; `total`, `sorted`, `failed`, times) per chat
 `{bucket, note, reply, seq, at, run, error?, followup?: {state, text?}}`,
 the feedback notes `[{id, text, at}]`, and the sweeps `{last_at, reason,
-slot}` (the last sweep, what started it — `press`, `schedule`, `urgent` — and
-the newest scheduled slot handled). Beside it, `sweep-deferred.json` holds
+slot, deferred}` (the last sweep that sorted, what started it — `press`,
+`schedule`, `urgent` — the newest scheduled slot handled, and how many it
+left for its cap). Beside it, `sweep-deferred.json` holds
 the instructed arrivals waiting for a sweep (*When it runs*).
 Atomic writes; a run or follow-up a dead process left running reads as
 interrupted; entries of chats that are gone — deleted (no state document)
@@ -421,11 +446,13 @@ follow-up writes only onto the entry of its own run.
 
 - `GET /chats/triage` → `{enabled, running, busy, model, run, entries, notes,
   sweep}` (`running`: sorting; `busy`: sorting or a follow-up still open;
-  `sweep`: `{running, last_at, next_at, schedule, waiting}` — a sweep is
-  sorting or running waiting turns, when the last one ran, the next
-  scheduled slot as an ISO time in the display zone (null with no schedule),
-  the schedule in force (`off` for none), and the chats whose instructed
-  arrival waits for the next sweep). Which
+  `sweep`: `{running, last_at, next_at, schedule, waiting, unsorted}` — a
+  sweep is sorting or running waiting turns, when the last sweep really
+  sorted (a skipped slot leaves it), the next scheduled slot as an ISO time
+  in the display zone (null with no schedule), the schedule in force (`off`
+  for none), the chats whose instructed arrival waits for the next sweep
+  (shown under *New arrivals*, saying so), and how many Desk chats the last
+  sweep left for its cap). Which
   entries are shown is the page's to decide against its list (archived chats
   and chats with a newer `inbound_seq` are not in a bucket; nor is a chat
   whose newest message is the user's own, sent after the sorting — the
@@ -461,7 +488,8 @@ logged and the default is used. Examples: `mon-fri 08-18/2h`,
 | `CHAT_TRIAGE` | `1` | `0`/`false`/`no`/`off` switches the sorting off — the button's endpoint and the scheduled sweeps |
 | `CHAT_TRIAGE_MODEL` | frontier tier (`RETINUE_FRONTIER_MODEL`), else `RETINUE_CLAUDE_MODEL` | the sorting pass; never the router tier |
 | `CHAT_SWEEP_SCHEDULE` | `mon-fri 07-19/1h; mon-fri 19-22/3h; sat-sun 08-22/3h` | when sweeps run by themselves, in `RETINUE_DISPLAY_TZ`; `off` for none (the button and urgent turns still sweep) |
-| `CHAT_SWEEP_MAX` | `96` | chats one scheduled or urgent sweep sorts at most (the press: all) |
+| `CHAT_SWEEP_MAX` | `96` | chats one scheduled or urgent sweep sorts at most, the newest first |
+| `CHAT_SWEEP_PRESS_MAX` | `200` | chats one Triage press sorts at most, the newest first (the rest: the next press or sweeps) |
 | `CHAT_SWEEP_TURN_CONCURRENCY` | `2` | waiting instructed turns a sweep runs at once |
 | `CHAT_TRIAGE_FOLLOWUP_MODEL` | frontier tier, else the companion's | the follow-up turns |
 | `CHAT_TRIAGE_BATCH` | `12` | chats per call |

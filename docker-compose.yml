@@ -579,10 +579,13 @@ services:
       # When sweeps run by themselves, in RETINUE_DISPLAY_TZ (default
       # "mon-fri 07-19/1h; mon-fri 19-22/3h; sat-sun 08-22/3h"; "off" leaves
       # the Triage button and urgent turns), how many chats one scheduled or
-      # urgent sweep sorts at most (96), and the instructed turns timed
-      # `sweep` it runs at once (2) (docs/chat-triage.md, "When it runs").
+      # urgent sweep sorts at most (96), how many one Triage press sorts at
+      # most (200, the newest first; the rest wait for the next press or
+      # sweep), and the instructed turns timed `sweep` it runs at once (2)
+      # (docs/chat-triage.md, "When it runs").
       - CHAT_SWEEP_SCHEDULE
       - CHAT_SWEEP_MAX
+      - CHAT_SWEEP_PRESS_MAX
       - CHAT_SWEEP_TURN_CONCURRENCY
       - GATEWAY_HEALTH_TIMEOUT
       # Gateway auth (scripts/gateway_auth.py) beyond the three above.

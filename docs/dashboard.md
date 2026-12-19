@@ -2036,7 +2036,7 @@ adopts). What the web gateway does with the event, by who sent the mail:
   gate; **archiving the thread** with `scripts/chat-flags.py`; and, last,
   the verdict (`scripts/chat-verdict.py`). Nothing deletes or pays.
 - **`POST /internal/chats/<id>/flags`** — body `{archived?, muted?,
-  starred?}`, token-gated like the internal draft
+  starred?, binned?}`, token-gated like the internal draft
   (`X-Conversation-Backend-Token`) — is the user's `POST /chats/<id>/flags`
   by another door: one function sets the flags for both
   (`_set_chat_flags`), so muting archives, archiving settles the attention
@@ -2044,7 +2044,9 @@ adopts). What the web gateway does with the event, by who sent the mail:
   queue of owed calls. `scripts/chat-flags.py --chat <id> --archive |
   --unarchive | --mute | --unmute` is its CLI (`--star` / `--unstar` only on
   the user's word, as for a thread). There is no delete: erasing a chat is
-  the user's own act. A merged thread's id answers `410` here as everywhere
+  the user's own act. `binned: true` is taken only with a valid user-turn
+  proof (`X-User-Turn`, below) and refused `403` otherwise, whoever calls:
+  binning is the user's act, and the Shredder erases the Bin. A merged thread's id answers `410` here as everywhere
   — unless a running turn answers to it (below).
 - **Who is asking** is the web gateway's to decide, not the turn's
   cooperation. It hands each arrival turn's session a token of its own

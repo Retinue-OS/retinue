@@ -9535,13 +9535,15 @@ def _project_place(pid: str, action: str, fields: dict | None = None) -> tuple[i
     if action == "shred":
         chamber = CHAMBERS_DIR / rel.split("/", 1)[0]
         inner = str(full.relative_to(chamber))
-        # The projects that link to it get a note on their log first, so
-        # their link does not dangle silently (_project_shred_link_notes).
-        noted = _project_shred_link_notes(pid, rel)
+        # The projects that link to it get a note on their log, so their
+        # link does not dangle silently — planned now, written only once the
+        # file is gone (a failed delete notes nothing).
+        planned = _project_shred_link_notes(pid, rel)
         try:
             full.unlink()
         except OSError as exc:
             return 500, {"error": f"the project file could not be deleted ({exc})"}
+        noted = _project_shred_write_notes(planned)
         def commit() -> None:
             try:
                 subprocess.run(["git", "-C", str(chamber), "rm", "--cached", "--quiet",
@@ -9553,13 +9555,12 @@ def _project_place(pid: str, action: str, fields: dict | None = None) -> tuple[i
                                check=True, capture_output=True, timeout=120)
             except (subprocess.SubprocessError, OSError) as exc:
                 print(f"[web-gateway] project shred commit failed for {rel}: {exc}", flush=True)
-            for note_full, note_rel in noted:
-                _commit_project_file(note_full, note_rel)
+            # (The notes are committed by the editor's write that made them.)
         threading.Thread(target=commit, name="project-shred", daemon=True).start()
         _attention_projects_cache_invalidate()
         body = {"id": pid, "shredded": True, "history": True}
         if noted:
-            body["noted"] = [note_rel for _full, note_rel in noted]
+            body["noted"] = noted
         return 200, body
     stamp = (datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
              if action == "bin" else None)
@@ -9762,6 +9763,23 @@ def _fetch_projects_places(payload: dict, rows: list[dict], *, shelf: bool, bin_
     return payload
 
 
+def _project_undo_value_ok(value) -> bool:
+    """Whether a value an Undo writes back into a project's frontmatter is
+    one plain scalar: text of one line by every line-break rule Python knows
+    (``splitlines``: also U+2028, NEL, form feed …), no control character,
+    no YAML block-scalar indicator (``|``, ``>``) to start it, at most 200
+    characters. Anything else could write a key of its own into the file."""
+    if not isinstance(value, str) or len(value) > 200:
+        return False
+    if len(value.splitlines()) > 1:
+        return False
+    # Control characters (a trailing line break among them, which
+    # splitlines leaves one line) and the line and paragraph separators.
+    if any(unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in value):
+        return False
+    return not value.lstrip().startswith(("|", ">"))
+
+
 def _project_place_more(pid: str, action: str, current: str,
                         fields: dict | None = None) -> tuple[int, dict]:
     """The Shelf's half of POST /projects/place, an agent's Bin proposal
@@ -9816,9 +9834,8 @@ def _project_place_more(pid: str, action: str, current: str,
         for key, value in fields.items():
             if key not in _PROJECT_PLACE_KEYS:
                 return 400, {"error": f"{key} is not a place field"}
-            if value is not None and (not isinstance(value, str) or "\n" in value
-                                      or "\r" in value or len(value) > 200):
-                return 400, {"error": f"{key} must be one line of text, or null"}
+            if value is not None and not _project_undo_value_ok(value):
+                return 400, {"error": f"{key} must be one line of plain text, or null"}
         changes = dict(fields)
     previous = {}
     for key in changes:
@@ -9852,13 +9869,15 @@ def _project_item_place(markdown: str) -> dict:
     return info
 
 
-def _project_shred_link_notes(pid: str, rel: str) -> list[tuple[Path, str]]:
-    """Before a project is shredded: a note on the log of every project that
-    links to it — ``superseded_by`` or a wiki link ``[[…]]`` — so the link
-    does not dangle silently. Returns ``[(file, relative path)]`` of the
-    files noted, for the shred's commit; nothing when the store cannot say
-    which projects there are (the shred goes on — the links were never
-    guaranteed)."""
+def _project_shred_link_notes(pid: str, rel: str) -> list[tuple[str, str, str]]:
+    """Before a project is shredded: which projects link to it —
+    ``superseded_by`` or a wiki link ``[[…]]`` — and the note each one's
+    log gets, so the link does not dangle silently. Only planned here (the
+    shredded file's title is read while it is still there); nothing is
+    written until the file is gone (_project_shred_write_notes). Returns
+    ``[(project id, relative path, note line)]``; nothing when the store
+    cannot say which projects there are (the shred goes on — the links were
+    never guaranteed)."""
     names = project_places.project_names(pid, rel)
     try:
         bindings = _sparql_bindings(_PROJECTS_ALL_SPARQL)
@@ -9872,11 +9891,12 @@ def _project_shred_link_notes(pid: str, rel: str) -> list[tuple[Path, str]]:
         fm = {}
     title = fm.get("title") if isinstance(fm.get("title"), str) else ""
     chamber = rel.split("/", 1)[0]
-    noted, done = [], set()
+    planned, done = [], set()
     for b in bindings:
         graph = (b.get("g") or {}).get("value")
+        other_pid = (b.get("p") or {}).get("value") or ""
         found = _project_graph_file(graph)
-        if found is None or found[0] == rel or found[0] in done:
+        if not other_pid or found is None or found[0] == rel or found[0] in done:
             continue
         other_rel, other = found
         done.add(other_rel)
@@ -9893,14 +9913,37 @@ def _project_shred_link_notes(pid: str, rel: str) -> list[tuple[Path, str]]:
                 f"{f' ({title})' if title else ''}, which this one names in {what}, was shredded "
                 f"from the Bin; the link no longer leads anywhere. Its content stays in the "
                 f"git history of the {chamber} chamber ({rel.split('/', 1)[-1]}).")
-        try:
-            tmp = other.with_suffix(other.suffix + ".tmp")
-            tmp.write_text(project_places.append_log_note(text, line), encoding="utf-8")
-            os.replace(tmp, other)
-        except OSError as exc:
-            print(f"[web-gateway] project shred: no note on {other_rel} ({exc})", flush=True)
-            continue
-        noted.append((other, other_rel))
+        planned.append((other_pid, other_rel, line))
+    return planned
+
+
+def _project_shred_write_notes(planned: list[tuple[str, str, str]]) -> list[str]:
+    """After the shredded file is gone: write each planned note through the
+    editor's own write (_write_project_file: its size limit, its sha guard
+    against an edit made meanwhile — read again and tried once more — and
+    its commit). Returns the relative paths noted."""
+    noted = []
+    for other_pid, other_rel, line in planned:
+        for _attempt in range(2):
+            src = _resolve_project_source(other_pid)
+            if src is None or src[0] != other_rel:
+                status = 404
+                break
+            try:
+                raw = src[1].read_bytes()
+                text = raw.decode("utf-8")
+            except (OSError, UnicodeDecodeError):
+                status = 404
+                break
+            status, _body = _write_project_file(
+                other_pid, project_places.append_log_note(text, line),
+                hashlib.sha256(raw).hexdigest())
+            if status != 409:
+                break
+        if status == 200:
+            noted.append(other_rel)
+        else:
+            print(f"[web-gateway] project shred: no note on {other_rel} ({status})", flush=True)
     return noted
 
 
@@ -13406,7 +13449,8 @@ def _start_chat_arrival_turn(chat_id: str, entry: dict, *,
                                          "inbound_seq": ring.get("inbound_seq"),
                                          "message_id": message_id or None,
                                          "timeout": timeout,
-                                         "timer": timer, "job": job_id}
+                                         "timer": timer, "job": job_id,
+                                         "swept": bool(swept)}
             arrival["ring"] = job_id
             timer.start()
         arrival["job"] = job_id
@@ -13710,6 +13754,17 @@ def _instructed_deliver(ring: dict, verdict: dict | None, why: str, *,
     doc = _CHAT_STATE.get(chat_id)
     if doc.get("muted"):
         out = {"delivery": "quiet", "reason": "the chat is muted"}
+    elif doc.get("binned_at"):
+        # In the Bin — the user's or their rule's act, never a turn's: a
+        # ring would reopen an item for a chat they threw away.
+        out = {"delivery": "quiet", "reason": "the chat is in the Bin"}
+    elif ring.get("swept") and doc.get("archived") and not _ring_turn_archived(ring):
+        # A ring that waited for the sweep, on a chat put on the Shelf since
+        # it was deferred (an archived chat's arrival owes no ring at all):
+        # by the user or a rule — a turn's own archive is left to the rules
+        # for it (_instructed_settle, _instructed_ring_timeout). The Shelf is
+        # the answer, and the ring must not undo it.
+        out = {"delivery": "quiet", "reason": "the chat was put on the Shelf"}
     elif _instructed_read_since(doc, ring):
         # A ring would tell the user nothing new, and putting the message
         # through the attention model now would reopen the item their reply
@@ -13749,6 +13804,17 @@ def _instructed_deliver(ring: dict, verdict: dict | None, why: str, *,
         _instructed_note(chat_id, jobs={ring.get("job")}, **out)
     _arrival_told(chat_id, ring.get("message_id") or entry.get("message_id"))
     return out
+
+
+def _ring_turn_archived(ring: dict) -> bool:
+    """Whether the turn this ring waits on archived the chat itself (its
+    record's ``flags``, which the user's own flags take the archive off)."""
+    job = ring.get("job")
+    if not job:
+        return False
+    with _chat_turns_lock:
+        record = _turn_of_job(job)
+        return record is not None and "archived" in record["flags"]
 
 
 def _instructed_read_since(doc: dict, ring: dict) -> bool:
@@ -16214,6 +16280,10 @@ def _set_chat_flags(chat_id: str, flags: dict[str, bool], *, user: bool = False,
     if flags.get("binned") and "archived" not in flags:
         flags = {**flags, "archived": True}
     _turn_flags_overruled(chat_id, flags)
+    if user and (flags.get("archived") or flags.get("muted")) and doc.get("archived"):
+        # Put away on the user's word (or their rule's): what waited in the
+        # chat for the next sweep's turn is answered by that (issue #505).
+        _sweep_drop_deferred(chat_id, "the chat was put away")
     return _chat_flags_follow(chat_id, flags, before, doc, scope=scope)
 
 
@@ -16503,13 +16573,22 @@ def _rules_owns(cache: dict):
     return owns
 
 
-def _rules_chat_facts(chat: dict) -> dict:
+def _rules_chat_facts(chat: dict, doc: dict | None = None) -> dict:
     """What a rule is matched against for a chat on the list (a
     ChatSummary): a mail thread by its peer and its subject; a messenger
-    chat by its key — the peer of a one-to-one chat, a group's own id."""
+    chat by its key — the peer of a one-to-one chat, a group's own id.
+
+    A mail thread's peer is the address its latest mail was shown as from;
+    an arrival is matched by the gate sender instead (_chat_rule_arrival),
+    which the chat state does not keep per thread. Where the state says the
+    gate did not take the peer's mail for that address (``peer_vouched``
+    false: no gate sender), the address is only shown, and is no sender a
+    rule matches — as on arrival. docs/chat-rules.md, "Retroactive"."""
     channel = chat.get("channel") or ""
     if _is_mail(channel):
         peer = (chat.get("peer") or {}).get("address") or ""
+        if doc is not None and doc.get("peer_vouched") is False:
+            peer = ""
         return {"channel": channel, "mail": True, "sender": peer,
                 "subject": chat.get("name") or ""}
     return {"channel": channel, "mail": False, "sender": chat.get("key") or ""}
@@ -16523,11 +16602,17 @@ def _rules_scan(rule: dict) -> dict:
     but leaves alone (star > rule). Raises where the list cannot be built."""
     owns = _rules_owns({})
     out: dict = {"hits": [], "protected": [], "starred": []}
+    docs = _CHAT_STATE.all()
     for chat in _chats_payload()["chats"]:
         if chat.get("binned_at") or chat.get("list_group") == "bin":
             continue
-        if not chat_rules.matches(rule, _rules_chat_facts(chat), owns):
+        facts = _rules_chat_facts(chat, docs.get(chat["id"]))
+        if not chat_rules.matches(rule, facts, owns):
             continue
+        # What it matched by, for the preview's examples (a subject rule
+        # matches by the subject alone).
+        by_sender = chat_rules.kind(rule.get("match") or {}) != "subject"
+        chat = {**chat, "_matched": (facts.get("sender") or "") if by_sender else ""}
         if chat.get("starred"):
             out["starred"].append(chat)
         elif chat_rules.guarded(rule) and chat.get("protected"):
@@ -16538,9 +16623,13 @@ def _rules_scan(rule: dict) -> dict:
 
 
 def _rules_example(chat: dict) -> dict:
+    # ``matched``: the address or handle the rule matched the chat by (a
+    # mail thread's shown peer, a messenger chat's key); "" for a subject
+    # rule's match alone.
     return {"id": chat["id"], "name": chat.get("name") or chat["id"],
             "channel": chat.get("channel"), "last": chat.get("last"),
-            "list_group": chat.get("list_group")}
+            "list_group": chat.get("list_group"),
+            "matched": chat.get("_matched") or ""}
 
 
 def _rules_preview(rule: dict) -> dict:
@@ -16562,9 +16651,13 @@ def _rules_target_flags(target: str) -> dict:
 
 def _rules_already_away(doc: dict, rule: dict) -> bool:
     """Whether the chat is where the rule puts it, or further away: in the
-    Bin for any rule, on the Shelf for a Shelf rule."""
-    return bool(doc.get("binned_at")) or (rule["target"] == "shelf"
-                                          and bool(doc.get("archived")))
+    Bin for any rule, on the Shelf for a Shelf rule — and muted for any
+    rule. A muted chat is the user's own "out of my way, and quiet": a Bin
+    rule leaves it where it is, so that restoring the rule's chats never
+    meets one (a restore would unarchive it and leave it muted, a state no
+    place describes)."""
+    return (bool(doc.get("binned_at")) or bool(doc.get("muted"))
+            or (rule["target"] == "shelf" and bool(doc.get("archived"))))
 
 
 def _rules_move(chat_id: str, rule: dict) -> bool:
@@ -16577,6 +16670,7 @@ def _rules_move(chat_id: str, rule: dict) -> bool:
         return False
     if _rules_already_away(doc, rule):
         return False
+    # (_set_chat_flags drops what waited for the sweep's turn in the chat.)
     _set_chat_flags(chat_id, _rules_target_flags(rule["target"]), user=True,
                     placed=chat_rules.placement(rule))
     return True
@@ -16603,6 +16697,10 @@ def _rules_moved(docs: dict | None = None) -> dict[str, list[str]]:
     out: dict[str, list[str]] = {}
     for chat_id, doc in (docs if docs is not None else _CHAT_STATE.all()).items():
         placed = doc.get("placed_by_rule")
+        # A muted chat is the user's own place, whatever note it carries (a
+        # rule never moves one: _rules_already_away): restore leaves it be.
+        if doc.get("muted"):
+            continue
         if chat_rules.still_placed(placed, None, bool(doc.get("archived")),
                                    bool(doc.get("binned_at"))):
             out.setdefault(placed["id"], []).append(chat_id)
@@ -16716,6 +16814,10 @@ def _chat_rule_arrival(chat_id: str, entry: dict, doc: dict, *, move: bool = Tru
                                          _rules_owns({}))
         if rule is None:
             return None
+        if move:
+            # Whatever the arrival or the chat had waiting for the next
+            # sweep's turn is not owed any more: the rule took the chat.
+            _sweep_drop_deferred(chat_id, "a rule took the chat")
         if move and not _rules_already_away(doc, rule):
             _set_chat_flags(chat_id, _rules_target_flags(rule["target"]), user=True,
                             placed=chat_rules.placement(rule))
@@ -18072,8 +18174,12 @@ except ValueError as _exc:
 # How many chats one automatic sweep (the schedule, an urgent turn) sorts at
 # most, the newest first; the rest are still new at the next slot. Bounds the
 # first sweeps after a deployment, which meet every read chat never sorted.
-# The press sorts them all.
 CHAT_SWEEP_MAX = max(1, int(os.environ.get("CHAT_SWEEP_MAX", "96")))
+# …and how many one Triage press sorts at most, the newest first: generous,
+# but a bound on what the first press after an upgrade (every read Desk chat
+# never sorted) can spend. The rest are sorted by the next press or sweeps;
+# the page says how many are left (`sweep.unsorted`).
+CHAT_SWEEP_PRESS_MAX = max(1, int(os.environ.get("CHAT_SWEEP_PRESS_MAX", "200")))
 # Instructed turns a sweep runs at once (each a full companion turn), and how
 # many times one waiting arrival is tried before it is given up on.
 CHAT_SWEEP_TURN_CONCURRENCY = max(1, int(os.environ.get("CHAT_SWEEP_TURN_CONCURRENCY", "2")))
@@ -18102,7 +18208,7 @@ def _sweep_timing_allows() -> bool:
 
 def _sweep_defer(chat_id: str, entry: dict, files, person: dict | None, *, mail: bool,
                  quiet: bool, again: bool, untold: bool, seq: int | None,
-                 read_seq) -> bool:
+                 read_seq, stamp: str | None = None) -> bool:
     """An instructed arrival (not a VIP's) whose instruction is timed
     `sweep`: owe it a turn at the next sweep instead of one now. True where
     it is owed (now, or already — a repeated offer), False where it is to be
@@ -18136,7 +18242,17 @@ def _sweep_defer(chat_id: str, entry: dict, files, person: dict | None, *, mail:
         "seq": seq, "read_seq": int(read_seq or 0),
         "ring": bool(ring), "told": bool(waits and not ring), "mail": bool(mail),
         "at": chat_state_mod.iso_z(),
+        # Where the chat stood when the arrival was deferred: an archive
+        # since (the user's Shelf, a rule's) cancels the turn
+        # (_sweep_start_turn). A muted chat stays archived on arrival.
+        "archived": bool(_CHAT_STATE.get(chat_id).get("archived")),
     }
+    if not mid:
+        # No message id: keyed by the message itself, by the stamp as the
+        # event carried it (``ts`` may have been taken as now for a clock
+        # running fast, which a retry would take anew) — so a retried POST
+        # is no second record (chat_sweep.fingerprint).
+        record["key"] = chat_sweep.fingerprint(chat_id, {**entry, "ts": stamp or entry.get("ts")})
     try:
         added = _SWEEP_DEFERRED.add(chat_id, record)
     except OSError as exc:
@@ -18155,14 +18271,16 @@ def _sweep_scope(chats: list[dict]) -> list[dict]:
     waits on the other side (the user wrote last: the Shelf, until an
     answer comes or the date it was expected by passes), and a chat whose
     instructed arrival waits for this sweep's turn (that turn gives its
-    word). Newest first, as the list is."""
+    word), and a chat whose expected answer did not come (``no_answer``:
+    the page puts it under Needs you whatever a sorting says, so sorting it
+    would buy nothing). Newest first, as the list is."""
     waiting = _SWEEP_DEFERRED.chats()
     return [{"id": c["id"], "seq": c.get("inbound_seq"), "replied": _triage_replied(c),
              "protected": bool(c.get("protected"))}
             for c in chats
             if c.get("list_group") in ("unread", "read") and not c.get("archived")
             and not c.get("binned_at") and not c.get("starred") and not c.get("waiting")
-            and c["id"] not in waiting]
+            and not c.get("no_answer") and c["id"] not in waiting]
 
 
 def _sweep_unsorted(scope: list[dict]) -> bool:
@@ -18210,17 +18328,28 @@ def _sweep_start(reason: str, *, again: bool = False, limit: int | None = None,
         _sweep_prune(chats)
     scope = _sweep_scope(chats)
     if reason != "press" and not _TRIAGE.busy and not _sweep_unsorted(scope):
-        # Nothing to sort: the clock is reset, and nothing is spent — not
-        # even the run record the page shows is rewritten. (Waiting
-        # instructed turns, if any, were started above.)
-        _TRIAGE_STORE.set_sweep(last_at=chat_state_mod.iso_z(), reason=reason)
+        # Nothing to sort: nothing is spent — not even the run record the
+        # page shows is rewritten, nor the last sort it names (`last_at`:
+        # a skipped slot sorted nothing). The slot itself is noted by the
+        # tick (`slot`). (Waiting instructed turns, if any, were started
+        # above.) Nothing is left unsorted either, whatever a capped sweep
+        # left before.
+        if _TRIAGE_STORE.sweep().get("deferred"):
+            _TRIAGE_STORE.set_sweep(deferred=0)
         return {"started": False, "total": 0, "nothing_new": not turns, "turns": turns}
+    if limit is None and reason == "press":
+        # Even the press sorts at most CHAT_SWEEP_PRESS_MAX, the newest
+        # first: the first press after an upgrade meets every read chat
+        # never sorted. The rest are the next press's or sweep's
+        # (``deferred``, shown on the page as not sorted yet).
+        limit = CHAT_SWEEP_PRESS_MAX
     # Follow-ups (off by default) only for the press: they are full-tool
     # turns on a correspondent's words, which only the user's press buys.
     started = _TRIAGE.start(scope, again=again, limit=limit,
                             followups=reason == "press")
     if started.get("started"):
-        _TRIAGE_STORE.set_sweep(last_at=chat_state_mod.iso_z(), reason=reason)
+        _TRIAGE_STORE.set_sweep(last_at=chat_state_mod.iso_z(), reason=reason,
+                                deferred=int(started.get("deferred") or 0))
     elif reason != "press":
         _sweep_follow(reason)
     return started
@@ -18362,7 +18491,8 @@ def _sweep_turn_failed(chat_id: str, record: dict, why: str, *, rang: bool = Tru
               f"{attempts} attempts ({why})", flush=True)
         if record.get("ring") and not rang:
             _instructed_deliver({"chat_id": live, "entry": dict(record["entry"], chat_id=live),
-                                 "inbound_seq": record.get("seq"), "message_id": mid},
+                                 "inbound_seq": record.get("seq"), "message_id": mid,
+                                 "swept": True},
                                 None, why, note=False)
         _SWEEP_DEFERRED.remove(chat_id, record["key"])
         return
@@ -18372,11 +18502,48 @@ def _sweep_turn_failed(chat_id: str, record: dict, why: str, *, rang: bool = Tru
     _SWEEP_DEFERRED.update(chat_id, record["key"], **fields)
 
 
+def _sweep_drop_deferred(chat_id: str, why: str) -> int:
+    """Drop every arrival of the chat that waits for the next sweep's turn,
+    each noted as told (_arrival_told): the chat has left the Desk — a rule
+    took it, the user binned or shelved it — and that is the answer to
+    those messages; no turn runs for them and nothing rings. Returns how
+    many were dropped. A turn already started for one runs on."""
+    live = _live_chat(chat_id)
+    dropped = 0
+    for cid, record in _SWEEP_DEFERRED.pending():
+        if cid != chat_id and _live_chat(cid) != live:
+            continue
+        _SWEEP_DEFERRED.remove(cid, record["key"])
+        _arrival_told(live, str(record.get("message_id") or "") or None)
+        dropped += 1
+    if dropped:
+        print(f"[web-gateway] sweep: {dropped} waiting arrival(s) in {live} dropped ({why})",
+              flush=True)
+    return dropped
+
+
+def _sweep_moved_away(doc: dict, record: dict) -> str | None:
+    """Why a waiting arrival is owed no turn any more because of where its
+    chat is now, or None: the chat is in the Bin, or was put on the Shelf
+    since the arrival was deferred (by the user or a rule). For a record
+    from before the place was kept, a muted chat counts as one that was
+    away already (muting is the one archive an arrival does not undo)."""
+    if doc.get("binned_at"):
+        return "the chat is in the Bin"
+    was = record.get("archived")
+    if was is None:
+        was = bool(doc.get("muted"))
+    if doc.get("archived") and not was:
+        return "the chat was put on the Shelf since"
+    return None
+
+
 def _sweep_start_turn(chat_id: str, record: dict) -> str | None:
     """Start the turn one waiting arrival is owed: the job path; "" where
-    nothing is owed any more (the chat or the message is gone, or the
-    instruction was taken away and the message was delivered as anyone's);
-    None where it could not start (retried at the next sweep)."""
+    nothing is owed any more (the chat or the message is gone, the chat
+    left the Desk since — binned, or shelved by the user or a rule — or
+    the instruction was taken away and the message was delivered as
+    anyone's); None where it could not start (retried at the next sweep)."""
     live = _live_chat(chat_id)
     mid = str(record.get("message_id") or "") or None
     if (not _CHAT_STATE.exists(live)
@@ -18384,12 +18551,20 @@ def _sweep_start_turn(chat_id: str, record: dict) -> str | None:
         return ""
     entry = dict(record["entry"], chat_id=live)
     doc = _CHAT_STATE.get(live)
+    away = _sweep_moved_away(doc, record)
+    if away:
+        # The user's (or their rule's) answer to the chat: no turn, no
+        # ring, and the arrival owes nothing more.
+        print(f"[web-gateway] sweep: the waiting arrival in {live} gets no turn ({away})",
+              flush=True)
+        _arrival_told(live, mid)
+        return ""
     if record.get("mail") and chat_state_mod.turn_done(doc, mid):
         # Its turn completed before a restart that came before this record
         # could be dropped: nothing more is owed but, where it could not go
         # out, its ring.
         if _arrival_untold(doc, mid, record.get("seq")):
-            _instructed_deliver({"chat_id": live, "entry": entry,
+            _instructed_deliver({"chat_id": live, "entry": entry, "swept": True,
                                  "inbound_seq": record.get("seq"), "message_id": mid},
                                 None, "the turn it waited on is over", note=False)
         return ""
@@ -18425,8 +18600,8 @@ def _sweep_start_turn(chat_id: str, record: dict) -> str | None:
     if job_url is None:
         if ring is not None:
             _instructed_deliver({"chat_id": live, "entry": entry, "inbound_seq": seq,
-                                 "message_id": mid}, None, "no turn could be started",
-                                note=False)
+                                 "message_id": mid, "swept": True},
+                                None, "no turn could be started", note=False)
         _sweep_turn_failed(chat_id, record, "no turn could be started", rang=ring is not None)
     return job_url
 
@@ -18452,7 +18627,11 @@ def _sweep_payload() -> dict:
             "schedule": CHAT_SWEEP_SCHEDULE_TEXT if CHAT_SWEEP_RULES else "off",
             # The chats whose instructed arrival waits for the next sweep's
             # turn (shown under New arrivals until it has given its word).
-            "waiting": sorted(_SWEEP_DEFERRED.chats())}
+            "waiting": sorted(_SWEEP_DEFERRED.chats()),
+            # How many Desk chats the last sweep left unsorted for its cap
+            # (CHAT_SWEEP_MAX, CHAT_SWEEP_PRESS_MAX): the next press or
+            # sweep takes them.
+            "unsorted": int(rec.get("deferred") or 0)}
 
 
 def _sweep_tick(now: datetime | None = None) -> str | None:
@@ -23006,8 +23185,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(200, _rules_listing())
 
     def _handle_internal_chat_flags(self, raw_id: str) -> None:
-        """An agent sets a chat's flags (body {archived?, muted?, starred?},
-        scripts/chat-flags.py): what a turn does that a standing instruction
+        """An agent sets a chat's flags (body {archived?, muted?, starred?,
+        binned?}, scripts/chat-flags.py): what a turn does that a standing instruction
         told to "file the document, then archive the mail"
         (docs/mail-chats.md, "The gate"), and what Ara does when the user
         asks her to archive or mute a chat.
@@ -23053,6 +23232,10 @@ class Handler(BaseHTTPRequestHandler):
         stands between a turn and the user's word is this, not the turn's
         cooperation. A merged id answers 410.
 
+        ``binned: true`` needs the user-turn proof whatever the chat: without
+        it the call is refused (403) and changes nothing — binning is the
+        user's act, and what lies in the Bin is shredded.
+
         This holds on the turn's own chat while the turn runs, and no
         further: an arrival turn's session holds the backend token every
         agent session holds, so a call it makes without its token about
@@ -23090,6 +23273,16 @@ class Handler(BaseHTTPRequestHandler):
             flags = _read_chat_flags(payload)
         except ValueError as exc:
             self._send_json(400, {"error": str(exc)})
+            return
+        if record is None and flags.get("binned") is True and not users:
+            # Binning is the user's act alone (issue #505): the Shredder
+            # erases what lies in the Bin. Only a call that proves it speaks
+            # for them — a dashboard thread's turn they started, running now
+            # — may bin; a scheduled job, a follow-up or any other session
+            # proposes instead. (A turn's own call is refused in _turn_flags.)
+            self._send_json(403, {"error": "binning is the user's act: only a dashboard "
+                                           "thread's turn the user started may bin a chat "
+                                           "(RETINUE_USER_TURN); propose it instead"})
             return
         extra: dict = {}
         if record is not None:
@@ -24944,7 +25137,12 @@ class Handler(BaseHTTPRequestHandler):
                 if untold:
                     _arrival_told(chat_id, entry["message_id"])
                 body = {"ok": True, "id": chat_id, "pushed": False, "rule": ruled["id"]}
-                if payload.get("handover") is True:
+                # Accepted as the normal path accepts (below): where this
+                # rail takes handovers (CHAT_ARRIVAL_TURNS), and a mail
+                # always — its gateway has nowhere else to forward it to.
+                # With the turns off a messenger's gateway forwards it on,
+                # as the switch means it to.
+                if payload.get("handover") is True and (CHAT_ARRIVAL_TURNS or mail):
                     body["accepted"] = True
                 self._send_json(200, body)
                 return
@@ -25072,7 +25270,7 @@ class Handler(BaseHTTPRequestHandler):
                 if defer and _sweep_defer(chat_id, entry, payload.get("files"), person,
                                           mail=mail, quiet=quiet, again=again,
                                           untold=untold, seq=inbound_seq,
-                                          read_seq=doc.get("read_seq")):
+                                          read_seq=doc.get("read_seq"), stamp=stamp):
                     # An instruction timed `sweep`: the turn waits for the
                     # next sweep, owed durably (_SWEEP_DEFERRED), and so does
                     # the ring. Accepted now — the chat has the message.

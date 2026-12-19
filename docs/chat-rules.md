@@ -46,8 +46,9 @@ period (`CHAT_BIN_DAYS`), and the Shredder erases it only after that
   took the mail for, `docs/mail-chats.md`, "Who the sender is"), never by a
   display name or a `Sender` header. A mail with no gate sender is caught
   only by a subject rule. The subject is checked against the mail's own
-  subject and the thread's name. On the list, a mail thread is matched by
-  its peer and its name.
+  subject and the thread's name. On the list (preview and `apply`), a mail
+  thread is matched by its peer and its name — see *Retroactive* for how
+  that differs.
 
 ## Precedence: star > rule > triage
 
@@ -81,7 +82,22 @@ like this:
 Shelf; the Bin is left out) and moves nothing. `POST /chats/rules` with
 `apply: true` moves the current matches at once. Without `apply`, the rule acts
 only on what arrives from now on. A chat that is already where the rule would
-put it, or further away (in the Bin, for a Shelf rule), stays where it is.
+put it, or further away (in the Bin, for a Shelf rule), stays where it is. A
+**muted** chat counts as further away for every rule, a Bin rule included: the
+user put it away and silenced it themselves, so no rule moves it (and no
+restore can meet one muted and bring it back half — unarchived but muted).
+
+**What an existing mail thread is matched by.** An arrival is matched by its
+gate sender. The chat state does not keep the gate sender of a thread's mails,
+so on the list a mail thread is matched by its **peer**: the address its latest
+mail with an address is shown as from (`From`). The two agree for every mail
+the gate took for its `From` address. They differ where the gate took a mail
+for nobody (no single readable `From`): the chat state then says the peer is
+not vouched for (`peer_vouched` false), and the preview and `apply` match such
+a thread by no address, as an arrival would. A thread whose older mails came
+from someone else is matched by its latest correspondent only. Each preview
+example says which address it matched (`matched`; empty for a subject rule),
+so the user sees what the rule caught before creating it.
 
 ## How a move is made
 
@@ -99,15 +115,23 @@ Each move a rule makes is noted on the chat state in a new, additive field:
 
 Any later change of the chat's place clears it: the user's archive, restore,
 bin or unbin (any `set_flags` that touches `archived`, `muted` or `binned`),
-and an arrival that brings the chat back. `placed_by_rule` therefore always
-means "the rule put it here, and it has not moved since". Code that predates
-this field ignores it.
+an arrival that brings the chat back (`unarchive_unless_muted`), a turn's or
+the attention timer's archive (`archive_through`, `archive_unless_arrived`),
+and a merge that changes the surviving chat's place. `placed_by_rule`
+therefore always means "the rule put it here, and it has not moved since".
+Code that predates this field ignores it.
+
+A rule's move (on arrival or by `apply`), like the user's own archive, mute
+or bin, also drops what the chat had waiting for the next sweep's turn (an
+instructed sender timed `sweep`, [chat-triage.md](chat-triage.md)): the
+message is noted as told, no turn runs and nothing rings.
 
 **Restore what it moved** (`POST /chats/rules/<id>/restore`) brings back to
 the Desk every chat whose `placed_by_rule` names the rule and that is still
 where the rule put it. It uses the user's own unarchive/unbin, so the
 attention item reopens as after their Restore. A chat the user moved since is
-left alone. **Remove** (`POST /chats/rules/<id>/delete`) drops the rule and
+left alone, and so is a muted one: a rule never moves a muted chat, so one
+that is muted now was muted by the user after the move, and stays put. **Remove** (`POST /chats/rules/<id>/delete`) drops the rule and
 moves nothing back. The chats it moved keep their note, but no restore can
 name a removed rule any more.
 
@@ -128,7 +152,10 @@ attention step, the push and the arrival turn. When a rule applies:
 - no un-archive, no attention arrival, no push, no model turn (a VIP's and
   an instructed sender's neither), no triage;
 - the handover is accepted (`{"accepted": true, "rule": "<id>"}`), so the
-  gateway marks the message delivered and forwards it nowhere;
+  gateway marks the message delivered and forwards it nowhere — as on the
+  normal path, only where this rail takes handovers (`CHAT_ARRIVAL_TURNS`)
+  or the message is a mail; with the turns off a messenger's gateway
+  forwards it as the switch means it to;
 - a mail the mail gateway offers again is asked again without a move. If a
   rule takes it, it gets no turn on the second offer either.
 

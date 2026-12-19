@@ -401,9 +401,12 @@ def sweep_phase(wg, base, tmp) -> None:
 
     # ── A scheduled slot with nothing new: no model call at all. ──
     calls = len(CALLS)
+    last_sorted = wg._TRIAGE_STORE.sweep().get("last_at")
     assert wg._sweep_tick(monday.replace(hour=9, minute=5)) == "skipped"
     assert len(CALLS) == calls, "nothing new: no model call"
     assert wg._TRIAGE_STORE.sweep()["slot"] == monday.replace(hour=9).isoformat()
+    # A skipped slot sorted nothing: the last sort shown stays the real one.
+    assert wg._TRIAGE_STORE.sweep().get("last_at") == last_sorted
     assert wg._sweep_tick(monday.replace(hour=9, minute=40)) is None, "the slot is handled"
     # At night no slot comes due (the 22:00 one was the last).
     wg._TRIAGE_STORE.set_sweep(slot=monday.replace(hour=22).isoformat())
@@ -556,7 +559,97 @@ def sweep_phase(wg, base, tmp) -> None:
     finally:
         wg.CHAT_SWEEP_RULES = rules
     wait_for(lambda: not triage()["busy"], "idle")
+    review_phase(wg, base, person, turns, triage)
     print("sweep phase passed")
+
+
+def review_phase(wg, base, person, turns, triage) -> None:
+    """Issue #505 review: a waiting arrival in a chat put away since gets no
+    turn; `no_answer` chats are not swept; the press is capped."""
+    chat = "signal:+41790000103"
+    wg._CONTACTS.update(person["key"], instruction_timing="sweep", vip=False)
+    real_kick = wg._sweep_turns_kick
+    wg._sweep_turns_kick = lambda: None
+    try:
+        for n, how in ((5, {"binned": True}), (6, {"archived": True})):
+            mid = f"s{n}"
+            status, body = mail._http(base, "POST", RAIL, signal_event(
+                "+41790000103", mid, f"Message {n}", instructed=True))
+            assert status == 200 and "job_url" not in body, body
+            records = [r for c, r in wg._SWEEP_DEFERRED.pending() if c == chat]
+            assert [r["message_id"] for r in records] == [mid], records
+            record = records[0]
+            assert record["archived"] is False, record
+            # The place changes behind the user's flags' back (as a crash
+            # between the flag and the drop would leave it): the sweep's own
+            # check still refuses the turn.
+            wg._CHAT_STATE.set_flags(chat, **how)
+            before = len(turns)
+            assert wg._sweep_start_turn(chat, record) == "", how
+            assert len(turns) == before, "no turn for a chat put away"
+            doc = wg._CHAT_STATE.get(chat)
+            assert doc["archived"], "not brought back"
+            wg._SWEEP_DEFERRED.remove(chat, record["key"])
+            wg._CHAT_STATE.set_flags(chat, archived=False, binned=False)
+        # Through the user's own endpoint the record is dropped at once.
+        status, body = mail._http(base, "POST", RAIL, signal_event(
+            "+41790000103", "s7", "Message 7", instructed=True))
+        assert chat in wg._SWEEP_DEFERRED.chats()
+        status, _ = mail._http(base, "POST", "/chats/" + mail._quote(chat) + "/flags",
+                               {"binned": True})
+        assert status == 200 and chat not in wg._SWEEP_DEFERRED.chats()
+        mail._http(base, "POST", "/chats/" + mail._quote(chat) + "/flags",
+                   {"binned": False, "archived": False})
+        # A ring the sweep's turn owes is not delivered into the Bin.
+        out = wg._instructed_deliver({"chat_id": chat, "entry": {"text": "x", "ts": "2026-12-18T10:00:00Z"},
+                                      "inbound_seq": 1, "message_id": None, "swept": True},
+                                     None, "test", note=False)
+        assert out["delivery"] != "quiet", out
+        wg._CHAT_STATE.set_flags(chat, binned=True)
+        out = wg._instructed_deliver({"chat_id": chat, "entry": {"text": "x", "ts": "2026-12-18T10:00:00Z"},
+                                      "inbound_seq": 1, "message_id": None, "swept": True},
+                                     None, "test", note=False)
+        assert out["delivery"] == "quiet" and "Bin" in out["reason"], out
+        wg._CHAT_STATE.set_flags(chat, archived=False, binned=False)
+        wg._CHAT_STATE.set_flags(chat, archived=True)
+        out = wg._instructed_deliver({"chat_id": chat, "entry": {"text": "x", "ts": "2026-12-18T10:00:00Z"},
+                                      "inbound_seq": 1, "message_id": None, "swept": True},
+                                     None, "test", note=False)
+        assert out["delivery"] == "quiet" and "Shelf" in out["reason"], out
+        assert wg._CHAT_STATE.get(chat)["archived"], "the Shelf stands"
+        wg._CHAT_STATE.set_flags(chat, archived=False)
+    finally:
+        wg._sweep_turns_kick = real_kick
+        wg._CONTACTS.update(person["key"], instruction_timing="arrival")
+
+    # A chat whose expected answer did not come is not swept (the page puts
+    # it under Needs you).
+    rows = [{"id": "a", "list_group": "read", "no_answer": True},
+            {"id": "b", "list_group": "read"}]
+    assert [c["id"] for c in wg._sweep_scope(rows)] == ["b"]
+
+    # The press is capped: the newest CHAT_SWEEP_PRESS_MAX, the rest left
+    # for later and counted in the payload.
+    wait_for(lambda: not triage()["busy"], "idle")
+    chats = wg._chats_payload()["chats"]
+    scope = wg._sweep_scope(chats)
+    assert len(scope) >= 2, scope
+    cap = wg.CHAT_SWEEP_PRESS_MAX
+    wg.CHAT_SWEEP_PRESS_MAX = 1
+    try:
+        calls = len(CALLS)
+        started = wg._sweep_start("press", again=True, chats=chats)
+        assert started["started"] and started["total"] == 1, started
+        # (`again` leaves a chat an arrival turn judged: `skipped`.)
+        left = len(scope) - started["skipped"] - 1
+        assert left >= 1 and started["deferred"] == left, (started, len(scope))
+        wg._TRIAGE.join(15)
+        assert CALLS[-1]["cmd"][-1].count("<chat n=") == 1, "one chat sorted"
+        assert len(CALLS) == calls + 1
+        assert triage()["sweep"]["unsorted"] == left, triage()["sweep"]
+    finally:
+        wg.CHAT_SWEEP_PRESS_MAX = cap
+    wait_for(lambda: not triage()["busy"], "idle")
 
 
 if __name__ == "__main__":

@@ -168,8 +168,28 @@ await ok('the sweep\'s word, where the gateway gives one, is the Sorting line', 
   const t = sweepText({ sweep: { running: false, last_at: last, next_at: next } });
   assert.ok(/^Sorted 2 h ago · next \S+/.test(t), t);
   assert.equal(sweepText({ sweep: { running: false, last_at: null, next_at: 'bogus' } }), '');
+  const capped = sweepText({ sweep: { running: false, last_at: last, next_at: null, unsorted: 37 } });
+  assert.ok(/^Sorted 2 h ago · 37 more not sorted yet$/.test(capped), capped);
   const el = await mount(payload(LIST), { ...clone(DONE), sweep: { running: true, last_at: null, next_at: null } });
-  assert.ok(html(el).includes('<span class="sorting-line">Sorting now…</span>'), html(el));
+  // A running sweep is busy (triageBusy): the line says so, and it polls.
+  assert.ok(html(el).includes('<span class="sorting-line busy">Sorting now…</span>'), html(el));
+  clearTimeout(el._triTimer); el._triTimer = null;
+});
+
+await ok('a running sweep keeps the page polling, and its end reloads the list', async () => {
+  const { triageBusy } = await import('./chats.js');
+  assert.equal(triageBusy({ entries: {}, sweep: { running: true } }), true, 'the sweep alone is busy');
+  assert.equal(triageBusy({ entries: {}, sweep: { running: false } }), false);
+  assert.equal(triageBusy({ entries: {}, sweep: 'odd' }), false, 'read defensively');
+  const el = await mount(payload(LIST), { ...clone(DONE), sweep: { running: true, last_at: null, next_at: null } });
+  assert.ok(el._triTimer, 'a poll is scheduled while the sweep runs');
+  clearTimeout(el._triTimer); el._triTimer = null;
+  el._pollTriage();
+  takeTri('GET', 'the poll').answer({ ...clone(DONE), sweep: { running: false, last_at: null, next_at: null } });
+  await settle();
+  takeList().answer(payload(LIST));  // the sweep finished: the list too
+  await settle();
+  assert.equal(el._triTimer, null, 'nothing open: no further poll');
 });
 
 await ok('Sort again presses with again; a refused press says why', async () => {

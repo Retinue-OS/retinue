@@ -433,6 +433,15 @@ def test_project_places(wg, chambers: Path):
     assert wg._project_place(pid("mine"), "undo", {"title": "x"})[0] == 400
     assert wg._project_place(pid("mine"), "undo", {"status": "a\nb: c"})[0] == 400
     assert wg._project_place(pid("mine"), "undo", None)[0] == 400
+    # Plain one-line scalars only: no line break of any kind, no control
+    # character, no YAML block scalar.
+    before = (root / "mine.md").read_text()
+    for bad in ("a\u2028b: c", "a\x85b: c", "a\x0bb", "a\x0cb", "a\x1eb", "a\u2029b",
+                "active\r", "x\x00", "| bin", "> active", "  |", "a\tb"):
+        status, body = wg._project_place(pid("mine"), "undo", {"status": bad})
+        assert status == 400, (bad, status, body)
+    assert (root / "mine.md").read_text() == before, "nothing written"
+    assert wg._project_place(pid("mine"), "undo", {"status": "active"})[0] == 200
 
     # An agent's Bin proposal: Keep drops it; Bin settles it (Undo restores it).
     status, body = wg._project_place(pid("proposed"), "keep")
@@ -455,7 +464,33 @@ def test_project_places(wg, chambers: Path):
     # A shred notes every project that links to the shredded one.
     (root / "agent.md").write_text("---\ntype: project\nid: agent\nsuperseded_by: binned\n---\nNotes\n")
     (root / "done.md").write_text("---\ntype: project\nid: done\n---\nSee [[binned|the old one]].\n\n## Log\n\n- one\n")
-    status, body = wg._project_place(pid("binned"), "shred")
+    # A delete that fails notes nothing: the notes are written only once
+    # the file is gone.
+    agent_before = (root / "agent.md").read_text()
+    real_unlink = Path.unlink
+
+    def failing_unlink(self, *a, **k):
+        if self.name == "binned.md":
+            raise OSError("read-only file system")
+        return real_unlink(self, *a, **k)
+
+    Path.unlink = failing_unlink
+    try:
+        status, body = wg._project_place(pid("binned"), "shred")
+    finally:
+        Path.unlink = real_unlink
+    assert status == 500, (status, body)
+    assert (root / "agent.md").read_text() == agent_before, "no note before the file is gone"
+    # The notes go through the editor's own write (its sha guard and commit).
+    writes = []
+    real_write = wg._write_project_file
+    wg._write_project_file = lambda p_, c_, sha_: writes.append((p_, sha_)) or real_write(p_, c_, sha_)
+    try:
+        status, body = wg._project_place(pid("binned"), "shred")
+    finally:
+        wg._write_project_file = real_write
+    assert {p_ for p_, _sha in writes} == {pid("agent"), pid("done")}, writes
+    assert all(sha_ for _p, sha_ in writes), "written against the sha read"
     assert status == 200 and sorted(body["noted"]) == ["pl/projects/agent.md", "pl/projects/done.md"], body
     agent_text = (root / "agent.md").read_text()
     assert "## Log" in agent_text and "`binned` (Binned)" in agent_text and "`superseded_by`" in agent_text, agent_text

@@ -117,7 +117,16 @@ def test_deferred_turns_survive_a_restart():
                "seq": 3, "read_seq": 1, "ring": True}
         assert q.add("email:x", rec) is True
         assert q.add("email:x", dict(rec)) is False, "a repeated offer is no second record"
-        assert q.add("signal:+41790000000", {"entry": {"text": "no id"}}) is True
+        noid = {"entry": {"sender": "+41790000000", "ts": "2026-12-18T10:00:00Z",
+                          "text": "no id"}}
+        assert q.add("signal:+41790000000", noid) is True
+        # A retried POST of a message without an id is no second record
+        # either: keyed by a fingerprint of the message, not minted afresh.
+        assert q.add("signal:+41790000000", dict(noid)) is False, "a retry without an id"
+        assert len(q.pending()) == 2
+        other = {"entry": dict(noid["entry"], text="another")}
+        assert cs.fingerprint("signal:+41790000000", other["entry"]) != \
+            cs.fingerprint("signal:+41790000000", noid["entry"])
         again = cs.DeferredTurns(path)
         pending = again.pending()
         assert [c for c, _ in pending] == ["email:x", "signal:+41790000000"], pending

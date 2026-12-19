@@ -381,6 +381,27 @@ await ok('no answer by the date: back under Needs you, saying so', async () => {
   assert.ok(sec.includes('class="turn no-answer">No answer since you wrote'), sec);
 });
 
+await ok('an arrival waiting for the sweep: New arrivals, saying so, whatever an older sorting said', async () => {
+  const chats = [chat('w1', at(5, { unread: 1, list_group: 'unread', inbound_seq: 2 })),
+    chat('w2', at(4, { unread: 0, list_group: 'read', inbound_seq: 1 }))];
+  const entries = { w2: { bucket: 'delete', seq: 1 } };
+  let p = deskPlacement(clone(chats), entries, { waiting: new Set(['w1', 'w2']) });
+  assert.deepEqual(p.ids.fresh, ['w1', 'w2']);
+  assert.deepEqual(p.ids.delete, []);
+  assert.equal(p.meta.w2.why, C.WAITS_FOR_SWEEP);
+  p = deskPlacement(clone(chats), entries, { waiting: ['w2'] });
+  assert.deepEqual(p.ids.delete, [], 'an array works too');
+  p = deskPlacement(clone(chats), entries);
+  assert.deepEqual(p.ids.delete, ['w2'], 'without it, the sorting stands');
+  assert.deepEqual([...C.sweepWaiting({ sweep: { waiting: ['a', 3, 'b'] } })], ['a', 'b']);
+  assert.equal(C.sweepWaiting({}).size, 0, 'a gateway before the sweep: none');
+  const el = await mount(payload(BASE), { ...clone(SORTED), sweep: { running: false, waiting: ['d1'] } });
+  const h = html(el);
+  assert.ok(allRowIds(sectionOf(h, 'fresh')).includes('d1'), h);
+  assert.ok(liOf(h, 'd1').includes('Waits for the next sweep'), liOf(h, 'd1'));
+  assert.ok(!allRowIds(sectionOf(h, 'delete')).includes('d1'));
+});
+
 await ok('search: the Desk and the Shelf alike, the Bin only when asked; a field that takes dictation', async () => {
   const list = [...BASE,
     chat('sh', at(0, { name: 'Invoice shelf', list_group: 'archived', archived: true })),

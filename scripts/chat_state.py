@@ -864,9 +864,11 @@ class ChatStateStore:
             # Which of the user's rules (scripts/chat_rules.py, issue #505)
             # put the chat where it is: ``{"id", "at", "target"}`` — the
             # rule, when, and the place it moved the chat to (shelf, bin).
-            # What "restore what this rule moved" goes by. Cleared by every later move of the
-            # chat (set_flags, an arrival that brings it back); None for a
-            # chat no rule moved.
+            # What "restore what this rule moved" goes by. Cleared by every
+            # later move of the chat — set_flags, an arrival that brings it
+            # back (unarchive_unless_muted), a turn's or the attention
+            # timer's archive (archive_through, archive_unless_arrived), a
+            # merge that changes the place; None for a chat no rule moved.
             "placed_by_rule": None,
             # The attention model's block for this chat (scripts/attention.py,
             # `item_from_doc`): importance, deadline, lead, sphere, tags, kind
@@ -1315,9 +1317,15 @@ class ChatStateStore:
             if doc["unread_since"] and mark and mark >= doc["unread_since"]:
                 doc["unread_since"] = None
 
+            place_before = (bool(doc.get("archived")), bool(doc.get("muted")),
+                            bool(doc.get("binned_at")))
             doc["starred"] = bool(doc.get("starred") or gone.get("starred"))
             doc["muted"] = bool(doc.get("muted") or gone.get("muted"))
             doc["archived"] = doc["muted"] or bool(doc.get("archived") and gone.get("archived"))
+            if place_before != (doc["archived"], doc["muted"], bool(doc.get("binned_at"))):
+                # The whole is not where a rule put the survivor: no rule's
+                # placement describes it now (the absorbed half's never does).
+                doc["placed_by_rule"] = None
 
             version = max(int(doc.get("draft_version") or 0),
                           int(gone.get("draft_version") or 0))
@@ -1950,6 +1958,9 @@ class ChatStateStore:
             doc = self._read(chat_id)
             if int(doc.get("inbound_seq") or 0) > int(cut) and not asked_through(doc, cut):
                 return doc, False
+            if not doc.get("archived"):
+                # Moved by a turn, not by a rule: no rule's placement.
+                doc["placed_by_rule"] = None
             doc["archived"] = True
             self._write(doc)
             return doc, True
@@ -1970,6 +1981,8 @@ class ChatStateStore:
                 return doc, False
             if not doc.get("archived"):
                 doc["archived"] = True
+                # Moved by the attention timer, not by a rule.
+                doc["placed_by_rule"] = None
                 self._write(doc)
             return doc, True
 

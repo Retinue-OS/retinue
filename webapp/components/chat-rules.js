@@ -347,7 +347,10 @@ class RetinueChatRules extends HTMLElement {
   _exampleHtml(e) {
     const last = (e && e.last) || {};
     const who = last.sender_name ? `${last.sender_name}: ` : '';
-    return `<div class="ex">${esc(e.name || e.id)}<span class="meta">${esc(who + (last.text || ''))}</span></div>`;
+    // Which address matched (a mail thread on the list: the address its
+    // latest mail is shown as from — docs/chat-rules.md, "Retroactive").
+    const by = e && e.matched ? `<span class="meta matched">matched ${esc(e.matched)}</span>` : '';
+    return `<div class="ex">${esc(e.name || e.id)}${by}<span class="meta">${esc(who + (last.text || ''))}</span></div>`;
   }
 
   _previewHtml() {
