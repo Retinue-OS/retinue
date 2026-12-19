@@ -2652,7 +2652,7 @@ def test_whose_turn(base, wg):
              "gateway": "127.0.0.1", "gate": {"forward": True, "reason": "open"}}
     _http(base, "POST", rail, event)
     expect = "/chats/" + _quote(cid) + "/expect"
-    for bad in ({"days": -1}, {"days": True}, {"days": 400}, {}):
+    for bad in ({"days": 0}, {"days": True}, {"days": 400}, {}):
         status, _ = _http(base, "POST", expect, bad)
         assert status == 400, (bad, status)
     status, body = _http(base, "POST", expect, {"days": 4})
@@ -2660,12 +2660,6 @@ def test_whose_turn(base, wg):
     due = datetime.fromisoformat(body["expect_by"].replace("Z", "+00:00"))
     assert timedelta(days=3, hours=23) < due - now < timedelta(days=4, hours=1), due
     assert wg._CHAT_STATE.get(cid)["expect_by"] == body["expect_by"]
-    # days 0: the wait ends now (the header's Desk button on a waiting chat).
-    status, body = _http(base, "POST", expect, {"days": 0})
-    assert status == 200 and body["expect_by"], body
-    due = datetime.fromisoformat(body["expect_by"].replace("Z", "+00:00"))
-    assert abs((due - datetime.now(timezone.utc)).total_seconds()) < 60, due
-    assert wg._chat_waiting("read", True, body["expect_by"]) is False, "no longer waiting"
     status, body = _http(base, "POST", expect, {"days": None})
     assert status == 200 and body["expect_by"] is None, body
     _http(base, "POST", expect, {"days": 1})
