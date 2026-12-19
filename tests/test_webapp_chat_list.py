@@ -177,7 +177,23 @@ const chat = (id, extra = {}) => ({
 // A fresh copy each time: the element writes into the rows it was given.
 const payload = (chats, counts) => JSON.parse(JSON.stringify(
   { generated: '2026-11-20T10:00:00Z', ...(counts ? { counts } : {}), chats }));
-const rowIds = (html) => [...html.matchAll(/<li class="swipe[^"]*" data-id="([^"]*)"/g)].map((m) => m[1]);
+const allRowIds = (html) => [...html.matchAll(/<li class="swipe[^"]*" data-id="([^"]*)"/g)].map((m) => m[1]);
+// The page is one list (issue #505): the Desk in sections, the Shelf's rows
+// mixed in behind the checkbox (subdued: li.shelved), the Bin a view.
+// `tab()` looks at one place, and `rowIds` reads the rows of the place
+// looked at.
+let viewing = 'desk';
+const sectionHtml = (html, sec) => {
+  const start = html.indexOf(`<section class="tri-sec ${sec}`);
+  if (start < 0) return '';
+  return html.slice(start, html.indexOf('</section>', start));
+};
+const shelvedRowIds = (html) => [...html.matchAll(/<li class="swipe[^"]*\bshelved\b[^"]*" data-id="([^"]*)"/g)].map((m) => m[1]);
+const rowIds = (html) => {
+  if (viewing === 'bin' || html.includes('class="found"')) return allRowIds(html);
+  const shelved = new Set(shelvedRowIds(html));
+  return allRowIds(html).filter((id) => (viewing === 'shelf') === shelved.has(id));
+};
 const rowAttrs = (html, id) => {
   const m = new RegExp(`<li class="swipe[^"]*" data-id="${id}"([^>]*)>`).exec(html);
   assert.ok(m, `row ${id} rendered`);
@@ -197,22 +213,32 @@ const trayOf = (html, id) => {
   return [...tray.matchAll(/data-set="([^"]*)"/g)].map((m) => m[1]);
 };
 
-async function mount(doc) {
+const takeSorting = () => take((w) => w.method === 'GET' && w.url === '/chats/triage', 'GET /chats/triage');
+async function mount(doc, sorting = { enabled: true, entries: {} }) {
   wire.length = 0;
+  viewing = 'desk';
+  stored.delete('retinue.chats.shelf');
   const el = new List();
   el.setAttribute('full', '');
-  el.setAttribute('heading', 'Chats');
+  el.setAttribute('heading', 'Conversations');
   el.connectedCallback();
   clearInterval(el._timer);  // the test drives every refresh itself
   takeList().answer(doc);
   // What ＋ offers is asked once with the first list; nothing, here
   // (tests/test_webapp_mail_writing.py covers ＋).
   take((w) => w.method === 'GET' && w.url === '/chats/compose', 'GET /chats/compose').answer({ channels: [] });
+  // The stored sorting, asked beside the list: the Desk waits for it.
+  takeSorting().answer(JSON.parse(JSON.stringify(sorting)));
   await settle();
   return el;
 }
 const html = (el) => el.shadowRoot.innerHTML;
-const tab = (el, scope) => el._setScope(scope);
+const tab = (el, place) => {
+  viewing = place;
+  if (place === 'bin') { el._setScope('bin'); return; }
+  el._setScope('desk');
+  if (el._shelfOn !== (place === 'shelf')) el._setShelf(place === 'shelf');
+};
 
 let passed = 0;
 async function ok(name, fn) { await fn(); passed += 1; console.log('  ok  ' + name); }
@@ -226,13 +252,11 @@ const LIST = [
 ];
 const COUNTS = { unread: 3, read: 1, archived: 1 };
 
-await ok('the list splits three ways by list_group, starred first then newest first', async () => {
+await ok('Desk · Shelf · Bin: the Desk holds unread then read, starred first, each newest first', async () => {
   const el = await mount(payload(LIST, COUNTS));
-  assert.equal(el._scope, 'unread', 'a fresh page opens on Unread');
-  assert.deepEqual(rowIds(html(el)), ['u2', 'u3', 'u1']);
-  tab(el, 'read');
-  assert.deepEqual(rowIds(html(el)), ['r1']);
-  tab(el, 'archived');
+  assert.equal(el._scope, 'desk', 'a fresh page opens on the Desk');
+  assert.deepEqual(rowIds(html(el)), ['u2', 'u3', 'u1', 'r1']);
+  tab(el, 'shelf');
   assert.deepEqual(rowIds(html(el)), ['a1']);
 });
 
@@ -240,26 +264,24 @@ await ok('the unread badge stays on the row, in words as well as the pill', asyn
   const el = await mount(payload(LIST, COUNTS));
   const h = html(el);
   assert.ok(h.includes('title="3 unread">3<span class="vh"> unread</span></span>'), h);
-  tab(el, 'archived');
+  tab(el, 'shelf');
   assert.ok(html(el).includes('unread muted-chat'), 'a muted archived chat keeps a quiet badge');
 });
 
-await ok('the tabs are a tablist; the Unread tab carries the number of unread chats', async () => {
-  const el = await mount(payload(LIST, { unread: 7, read: 1, archived: 1 }));
+await ok('one list: Desk always on, Shelf a checkbox, the Bin a view; the Desk carries the number of unread chats', async () => {
+  const el = await mount(payload(LIST, { unread: 7, read: 1, archived: 1, bin: 2 }));
   const h = html(el);
-  assert.ok(h.includes('role="tablist"'), h);
-  const tabs = [...h.matchAll(/<button type="button" role="tab"[^>]*data-scope="([a-z]+)">([^<]*)(?:<span class="tab-count">(\d+)<\/span>)?/g)]
-    .map((m) => [m[1], m[2].trim(), m[3] || '']);
-  assert.deepEqual(tabs, [['unread', 'Unread', '7'], ['read', 'Read', ''], ['archived', 'Archived', '']],
-    'the payload\'s counts while the list is as fetched');
-  assert.ok(/aria-selected="true"[^>]*tabindex="0" data-scope="unread"/.test(h), 'the selected tab is the tab stop');
-  assert.ok(/aria-selected="false"[^>]*tabindex="-1" data-scope="read"/.test(h));
-  assert.ok(h.includes('role="tabpanel" id="chats-panel" aria-labelledby="chats-tab-unread"'), h);
+  assert.ok(!h.includes('role="tablist"'), 'no tabs any more');
+  assert.ok(h.includes('<input type="checkbox" checked disabled aria-label="Desk (always shown)"> Desk'), h);
+  assert.ok(/Desk <span class="tab-count" title="7 unread">7<\/span>/.test(h), 'the payload\'s counts while the list is as fetched');
+  assert.ok(h.includes('<input type="checkbox" data-shelf-box> Shelf'), 'the Shelf checkbox, off');
+  assert.ok(/data-scope="bin"[^>]*>Bin <span class="bin-count">2<\/span>/.test(h), 'the way to the Bin, with its count');
+  assert.ok(h.includes('<div data-panel id="chats-panel">'), h);
 });
 
-await ok('without counts the tabs count the rows; no unread chat, no number', async () => {
+await ok('without counts the rows are counted; no unread chat, no number', async () => {
   const el = await mount(payload(LIST));
-  assert.ok(html(el).includes('<span class="tab-count">3</span>'));
+  assert.ok(html(el).includes('<span class="tab-count" title="3 unread">3</span>'));
   const none = await mount(payload([chat('r1'), chat('r2')]));
   assert.ok(!html(none).includes('<span class="tab-count">'), html(none));
 });
@@ -273,10 +295,8 @@ await ok('a payload without list_group is grouped by archived and the unread cou
   assert.equal(listGroup({ list_group: 'bogus', unread: 3 }), 'unread', 'an unknown group is derived');
   const bare = LIST.map(({ list_group, ...c }) => c);
   const el = await mount(payload(bare));
-  assert.deepEqual(rowIds(html(el)), ['u2', 'u3', 'u1']);
-  tab(el, 'read');
-  assert.deepEqual(rowIds(html(el)), ['r1']);
-  tab(el, 'archived');
+  assert.deepEqual(rowIds(html(el)), ['u2', 'u3', 'u1', 'r1']);
+  tab(el, 'shelf');
   assert.deepEqual(rowIds(html(el)), ['a1']);
 });
 
@@ -294,45 +314,62 @@ await ok('the reference document follows the contract', async () => {
   assert.deepEqual(doc.counts, n);
 });
 
-await ok('each tab has its own empty line; an empty list says one thing', async () => {
-  const el = await mount(payload([chat('r1')]));
-  assert.ok(html(el).includes('<p class="muted">Nothing unread.</p>'), html(el));
-  tab(el, 'archived');
-  assert.ok(html(el).includes('<p class="muted">No archived chats.</p>'));
-  const one = await mount(payload([chat('u1', { unread: 1 })]));
-  tab(one, 'read');
-  assert.ok(html(one).includes('<p class="muted">No read chats.</p>'));
+await ok('each place has its own empty line; an empty list says one thing', async () => {
+  const el = await mount(payload([chat('a1', { archived: true, list_group: 'archived' })]));
+  assert.ok(html(el).includes('<p class="muted">Nothing on the Desk.</p>'), html(el));
+  const one = await mount(payload([chat('b1', { archived: true, list_group: 'archived' })]));
+  tab(one, 'shelf');
+  assert.ok(!html(one).includes('<p class="muted">'), 'the Shelf\'s row is shown');
+  const none0 = await mount(payload([]));
+  tab(none0, 'shelf');
+  assert.ok(html(none0).includes('<p class="muted">No conversations yet.</p>'));
+  const u = await mount(payload([chat('u1', { unread: 1 })]));
+  tab(u, 'bin');
+  assert.ok(html(u).includes('<p class="muted">The Bin is empty.</p>'));
   const none = await mount(payload([]));
-  assert.ok(html(none).includes('<p class="muted">No chats yet.</p>'));
+  assert.ok(html(none).includes('<p class="muted">No conversations yet.</p>'));
 });
 
-await ok('the tab choice holds across a refresh', async () => {
+await ok('the Shelf choice and the view hold across a refresh', async () => {
   const el = await mount(payload(LIST, COUNTS));
-  tab(el, 'read');
+  tab(el, 'desk');
   el.load();
   takeList().answer(payload([...LIST, chat('r2', { list_group: 'read', last: { ts: '2026-11-22T00:00:00Z', direction: 'out', text: 'x' } })]));
   await settle();
-  assert.equal(el._scope, 'read');
-  assert.deepEqual(rowIds(html(el)), ['r2', 'r1']);
+  tab(el, 'shelf');
+  el.load();
+  takeSorting().answer({ entries: {} });
+  takeList().answer(payload(LIST));
+  await settle();
+  assert.equal(el._shelfOn, true);
+  assert.equal(stored.get('retinue.chats.shelf'), '1', 'remembered on this device');
+  assert.deepEqual(rowIds(html(el)), ['a1']);
+  assert.ok(liOf(html(el), 'a1').startsWith('<li class="swipe shelved'), 'a shelved row is subdued');
+  tab(el, 'bin');
+  el.load();
+  takeSorting().answer({ entries: {} });
+  takeList().answer(payload(LIST));
+  await settle();
+  assert.equal(el._scope, 'bin');
 });
 
-await ok('swipes per tab: Unread right=read, Read nothing, Archived right=restore; no left swipe commits (it opens the tray)', async () => {
+await ok('swipes per row: unread right=read, read nothing, shelved right=restore; no left swipe commits (it opens the tray)', async () => {
   const el = await mount(payload(LIST, COUNTS));
   assert.deepEqual(rowAttrs(html(el), 'u1'), { quick: 'read', left: '' });
   assert.ok(html(el).includes('<div class="quick read" aria-hidden="true">Mark read</div>'));
   assert.ok(!html(el).includes('<div class="quick-left'), 'a full swipe left never archives');
-  assert.deepEqual(trayOf(html(el), 'u1'), ['star', 'read', 'archive', 'mute', 'delete']);
-  tab(el, 'read');
+  assert.deepEqual(trayOf(html(el), 'u1'), ['star', 'read', 'archive', 'mute', 'bin']);
+  tab(el, 'desk');
   assert.deepEqual(rowAttrs(html(el), 'r1'), { quick: '', left: '' });
-  assert.ok(!html(el).includes('<div class="quick '), 'no right-hand-swipe layer where nothing commits');
-  assert.deepEqual(trayOf(html(el), 'r1'), ['star', 'archive', 'mute', 'delete']);
-  tab(el, 'archived');
+  assert.ok(!liOf(html(el), 'r1').includes('<div class="quick '), 'no right-hand-swipe layer where nothing commits');
+  assert.deepEqual(trayOf(html(el), 'r1'), ['star', 'archive', 'mute', 'bin']);
+  tab(el, 'shelf');
   assert.deepEqual(rowAttrs(html(el), 'a1'), { quick: 'restore', left: '' });
   assert.ok(!html(el).includes('<div class="quick-left'), 'the left swipe opens the tray here too');
-  assert.deepEqual(trayOf(html(el), 'a1'), ['star', 'restore', 'unmute', 'delete']);
+  assert.deepEqual(trayOf(html(el), 'a1'), ['star', 'restore', 'unmute', 'bin']);
 });
 
-await ok('swipe right on Unread marks read: POST {seen}, the row moves to Read, Undo restores', async () => {
+await ok('swipe right on an unread row marks read: POST {seen}, the row moves below the unread, Undo restores', async () => {
   const el = await mount(payload(LIST.map((c) => (c.id === 'u1' ? { ...c, inbound_seq: 12 } : c)), COUNTS));
   el._swipe._onQuick('u1', 'read', null);
   const post = take((w) => w.method === 'POST', 'the read');
@@ -340,19 +377,16 @@ await ok('swipe right on Unread marks read: POST {seen}, the row moves to Read, 
   assert.deepEqual(post.body, { seen: 12 }, 'what the row showed; the client names no instant');
   post.answer({ id: 'u1', last_read: '2026-11-20T09:00:00Z', previous: '2026-11-18T00:00:00Z', unread: 0, list_group: 'read' });
   await settle();
-  assert.deepEqual(rowIds(html(el)), ['u2', 'u3'], 'gone from Unread at once');
-  assert.ok(html(el).includes('<span class="tab-count">2</span>'), 'and the tab counts it');
-  tab(el, 'read');
-  assert.deepEqual(rowIds(html(el)), ['r1', 'u1'], 'newest first there too');
+  assert.deepEqual(rowIds(html(el)), ['u2', 'u3', 'r1', 'u1'], 'below the unread ones at once, still on the Desk');
+  assert.ok(html(el).includes('<span class="tab-count" title="2 unread">2</span>'), 'and the Desk counts it');
   assert.ok(toast && toast.text.includes('Marked read · Nu1'), 'Undo is offered');
-  tab(el, 'unread');
   toast.undo();
   const undo = take((w) => w.method === 'POST', 'the undo');
   assert.equal(undo.url, '/chats/u1/read');
   assert.deepEqual(undo.body, { restore: '2026-11-18T00:00:00Z', marked: '2026-11-20T09:00:00Z' });
   undo.answer({ id: 'u1', last_read: '2026-11-18T00:00:00Z', unread: 3, list_group: 'unread' });
   await settle();
-  assert.deepEqual(rowIds(html(el)), ['u2', 'u3', 'u1'], 'back in Unread');
+  assert.deepEqual(rowIds(html(el)), ['u2', 'u3', 'u1', 'r1'], 'back among the unread');
   assert.ok(html(el).includes('title="3 unread"'), 'with its count');
 });
 
@@ -392,7 +426,7 @@ await ok('an Undo the server refuses (409) refetches the list', async () => {
   await settle();
   takeList().answer(payload(LIST.map((c) => (c.id === 'u1' ? { ...c, unread: 0, list_group: 'read' } : c))));
   await settle();
-  assert.deepEqual(rowIds(html(el)), ['u2', 'u3'], 'the list as the server has it');
+  assert.deepEqual(rowIds(html(el)), ['u2', 'u3', 'r1', 'u1'], 'the list as the server has it');
 });
 
 await ok('a server without `previous` reads, and offers no Undo', async () => {
@@ -401,7 +435,8 @@ await ok('a server without `previous` reads, and offers no Undo', async () => {
   el._markRead('u2');
   take((w) => w.method === 'POST', 'the read').answer({ id: 'u2', last_read: 'L' });
   await settle();
-  assert.deepEqual(rowIds(html(el)), ['u3', 'u1'], 'the group follows the count it set');
+  assert.deepEqual(rowIds(html(el)), ['u2', 'u3', 'u1', 'r1'], 'starred, it stays on top');
+  assert.ok(!liOf(html(el), 'u2').includes('unread'), 'the group follows the count it set');
   assert.equal(toast, null);
 });
 
@@ -435,7 +470,7 @@ await ok('a mark the server refuses (409) leaves the row unread and refetches th
   await settle();
   assert.deepEqual(slidBack, [row, 0], 'the swiped row slides back');
   assert.equal(toast, null, 'nothing was marked, so no Undo');
-  assert.deepEqual(rowIds(html(el)), ['u2', 'u3', 'u1'], 'still in Unread');
+  assert.deepEqual(rowIds(html(el)), ['u2', 'u3', 'u1', 'r1'], 'still among the unread');
   // The list as it now is: the row shows what came in, and names it next time.
   takeList().answer(payload(LIST.map((c) => (c.id === 'u1'
     ? { ...c, unread: 4, inbound_seq: 6, last: { ts: '2026-11-22T09:00:00Z', direction: 'in', text: 'newer' } } : c)), COUNTS));
@@ -445,34 +480,33 @@ await ok('a mark the server refuses (409) leaves the row unread and refetches th
   assert.deepEqual(take((w) => w.method === 'POST', 'the read').body, { seen: 6 });
 });
 
-await ok('a failed read leaves the row in Unread', async () => {
+await ok('a failed read leaves the row unread', async () => {
   const el = await mount(payload(LIST, COUNTS));
   el._markRead('u1');
   take((w) => w.method === 'POST', 'the read').answer({}, 502);
   await settle();
-  assert.deepEqual(rowIds(html(el)), ['u2', 'u3', 'u1']);
+  assert.deepEqual(rowIds(html(el)), ['u2', 'u3', 'u1', 'r1']);
   assert.deepEqual(wire.filter((w) => w.method === 'GET'), [], 'an outage is not a reason to refetch');
 });
 
-await ok('tray Archive action: the flag is posted and the row moves to Archived', async () => {
+await ok('tray Archive action: the flag is posted and the row moves to the Shelf', async () => {
   const el = await mount(payload(LIST, COUNTS));
-  tab(el, 'read');
+  tab(el, 'desk');
   el._swipe._onQuick('r1', 'archive', null);
   const post = take((w) => w.method === 'POST', 'the flags');
   assert.equal(post.url, '/chats/r1/flags');
   assert.deepEqual(post.body, { archived: true });
   post.answer({ archived: true, muted: false, starred: false });
   await settle();
-  assert.deepEqual(rowIds(html(el)), [], 'gone from Read');
-  assert.ok(html(el).includes('No read chats.'));
+  assert.deepEqual(rowIds(html(el)), ['u2', 'u3', 'u1'], 'gone from the Desk');
   assert.ok(toast && toast.text.includes('Archived · Nr1'));
-  tab(el, 'archived');
+  tab(el, 'shelf');
   assert.deepEqual(rowIds(html(el)), ['r1', 'a1']);
   // Restore brings an unread chat back to Unread, a read one to Read.
   el._swipe._onQuick('a1', 'restore', null);
   take((w) => w.method === 'POST', 'the restore').answer({ archived: false, muted: false, starred: false });
   await settle();
-  tab(el, 'unread');
+  tab(el, 'desk');
   assert.ok(rowIds(html(el)).includes('a1'), 'unread messages: back under Unread');
 });
 
@@ -485,7 +519,40 @@ await ok('a refresh that left before a write is dropped when it answers', async 
   await settle();
   stale.answer(payload(LIST, COUNTS));
   await settle();
-  assert.deepEqual(rowIds(html(el)), ['u2', 'u3'], 'the stale list does not put the row back');
+  assert.deepEqual(rowIds(html(el)), ['u2', 'u3', 'r1', 'u1'], 'the stale list does not put the row back among the unread');
+});
+
+
+await ok('whose turn (issue #505): a read chat waiting on the other side is on the Shelf, saying since when; an answer overdue is back on the Desk', async () => {
+  const later = new Date(Date.now() + 3 * 86400000).toISOString();
+  const past = new Date(Date.now() - 3600000).toISOString();
+  const el = await mount(payload([
+    chat('w1', { unread: 0, list_group: 'read', waiting: true, waiting_since: '2026-11-19T09:00:00Z', expect_by: later,
+      last: { ts: '2026-11-19T09:00:00Z', direction: 'out', text: 'see you' } }),
+    chat('w2', { unread: 0, list_group: 'read', waiting: false, no_answer: true, expect_by: past,
+      last: { ts: '2026-11-18T09:00:00Z', direction: 'out', text: 'any news?' } }),
+    // A payload from before the flag: the row's own last message says it.
+    chat('w3', { unread: 0, list_group: 'read', last: { ts: '2026-11-17T09:00:00Z', direction: 'out', text: 'ok' } }),
+    chat('r9', { unread: 0, list_group: 'read', last: { ts: '2026-11-16T09:00:00Z', direction: 'in', text: 'thanks' } }),
+  ]));
+  assert.deepEqual(rowIds(html(el)), ['w2', 'r9'], 'the Desk: the overdue one and the chat whose last word is theirs');
+  assert.ok(liOf(html(el), 'w2').includes('class="turn no-answer"'), 'it says no answer came');
+  tab(el, 'shelf');
+  assert.deepEqual(rowIds(html(el)), ['w1', 'w3']);
+  assert.ok(/class="turn waiting">Waiting since [^<]+ · answer expected by /.test(liOf(html(el), 'w1')), liOf(html(el), 'w1'));
+});
+
+
+await ok('a conversation with Ara is a chat row (issue #505): its mark, its link to the thread, no Spam', async () => {
+  const T = 'c'.repeat(32);
+  const el = await mount(payload([
+    chat('ara:' + T, { channel: 'ara', name: 'Cancel the gym', unread: 1, list_group: 'unread', href: `/conversations.html#conversation-${T}`,
+      last: { ts: '2026-11-22T09:00:00Z', direction: 'in', text: 'Shall I cancel it?' } }),
+  ]));
+  const li = liOf(html(el), 'ara:' + T);
+  assert.ok(li.includes(`href="/conversations.html#conversation-${T}"`), li);
+  assert.ok(li.includes('title="Ara"'), 'the Ara mark');
+  assert.deepEqual(trayOf(html(el), 'ara:' + T), ['star', 'read', 'archive', 'mute', 'bin']);
 });
 
 // ── Every action on every tab; Delete in two taps; Spam for mail ─────────────
@@ -500,62 +567,85 @@ const fakeBtn = (confirm) => ({ classList: { add() {}, remove() {} }, dataset: c
 
 await ok('the same tray on every tab and channel; Spam on mail only', async () => {
   const el = await mount(payload(MIXED));
-  assert.deepEqual(trayOf(html(el), 'su'), ['star', 'read', 'archive', 'mute', 'delete']);
-  assert.deepEqual(trayOf(html(el), 'mu'), ['star', 'read', 'archive', 'mute', 'spam', 'delete']);
-  tab(el, 'read');
-  assert.deepEqual(trayOf(html(el), 'sr'), ['star', 'archive', 'mute', 'delete']);
-  assert.deepEqual(trayOf(html(el), 'mr'), ['star', 'archive', 'mute', 'spam', 'delete']);
-  tab(el, 'archived');
-  assert.deepEqual(trayOf(html(el), 'sa'), ['star', 'restore', 'mute', 'delete']);
-  assert.deepEqual(trayOf(html(el), 'ma'), ['star', 'restore', 'mute', 'spam', 'delete']);
+  assert.deepEqual(trayOf(html(el), 'su'), ['star', 'read', 'archive', 'mute', 'bin']);
+  assert.deepEqual(trayOf(html(el), 'mu'), ['star', 'read', 'archive', 'mute', 'spam', 'bin']);
+  tab(el, 'desk');
+  assert.deepEqual(trayOf(html(el), 'sr'), ['star', 'archive', 'mute', 'bin']);
+  assert.deepEqual(trayOf(html(el), 'mr'), ['star', 'archive', 'mute', 'spam', 'bin']);
+  tab(el, 'shelf');
+  assert.deepEqual(trayOf(html(el), 'sa'), ['star', 'restore', 'mute', 'bin']);
+  assert.deepEqual(trayOf(html(el), 'ma'), ['star', 'restore', 'mute', 'spam', 'bin']);
   assert.ok(liOf(html(el), 'ma').includes('title="Moves the thread&#39;s mails to the Junk folder of me@example.org, then mutes and archives the chat"'));
 });
 
-await ok('Delete takes two taps on every tab, mail and messenger alike', async () => {
-  for (const [scope, sid, mid] of [['unread', 'su', 'mu'], ['read', 'sr', 'mr'], ['archived', 'sa', 'ma']]) {
-    const el = await mount(payload(MIXED));
-    tab(el, scope);
-    const h = html(el);
-    const delOf = (id) => (/<button type="button" class="delete"[^>]*>Delete<\/button>/.exec(liOf(h, id)) || [''])[0];
-    assert.ok(delOf(mid).includes('data-confirm="Move mails to Trash?"'), delOf(mid));
-    assert.ok(delOf(mid).includes('Moves the thread&#39;s mails to the Trash of me@example.org, then erases the chat here'));
-    assert.ok(delOf(sid) && !delOf(sid).includes('data-confirm'), delOf(sid));
-    for (const id of [sid, mid]) {
-      const btn = fakeBtn(id === mid ? 'Move mails to Trash?' : '');
-      el._confirmDelete(id, btn);
-      assert.equal(btn.textContent, id === mid ? 'Move mails to Trash?' : 'Delete for good?', 'armed, and saying so');
-      await settle();
-      assert.deepEqual(wire.filter((w) => w.method === 'POST'), [], 'the first tap sends nothing');
-      el._confirmDelete(id, btn);
-      const post = take((w) => w.method === 'POST', 'the delete');
-      assert.equal(post.url, `/chats/${id}/delete`);
-      post.answer({ deleted: true });
-      await settle();
-      assert.ok(!rowIds(html(el)).includes(id), `${scope}: ${id} is gone`);
-    }
-    assert.equal(toast === null || !toast.text.includes('Deleted'), true, 'no Undo for a delete');
+await ok('Shred is the Bin\'s alone, and takes two taps, mail and messenger alike', async () => {
+  const binned = MIXED.map((c) => ({ ...c, list_group: 'bin', archived: true, binned_at: '2026-12-01T00:00:00Z' }));
+  const el = await mount(payload(binned));
+  tab(el, 'bin');
+  const h = html(el);
+  assert.deepEqual(trayOf(h, 'su'), ['unbin', 'delete']);
+  const delOf = (id) => (/<button type="button" class="delete"[^>]*>Shred<\/button>/.exec(liOf(h, id)) || [''])[0];
+  assert.ok(delOf('mu').includes('data-confirm="Shred for good?"'), delOf('mu'));
+  assert.ok(delOf('mu').includes('Moves the thread&#39;s mails to the Trash of me@example.org, then erases the chat here'));
+  for (const id of ['su', 'mu']) {
+    const btn = fakeBtn('Shred for good?');
+    el._confirmDelete(id, btn);
+    assert.equal(btn.textContent, 'Shred for good?', 'armed, and saying so');
+    await settle();
+    assert.deepEqual(wire.filter((w) => w.method === 'POST'), [], 'the first tap sends nothing');
+    el._confirmDelete(id, btn);
+    const post = take((w) => w.method === 'POST', 'the shred');
+    assert.equal(post.url, `/chats/${id}/delete`);
+    post.answer({ deleted: true });
+    await settle();
+    assert.ok(!rowIds(html(el)).includes(id), `${id} is gone`);
   }
 });
 
-await ok('a failed delete comes back with the server\'s reason and a Retry', async () => {
+await ok('Bin from the tray: binned with an Undo, listed in the Bin, restored from it', async () => {
   const el = await mount(payload(MIXED));
-  const btn = fakeBtn('Move mails to Trash?');
+  el._setFlags('su', 'bin');
+  const post = take((w) => w.method === 'POST', 'the bin');
+  assert.equal(post.url, '/chats/su/flags');
+  assert.deepEqual(post.body, { binned: true });
+  post.answer({ archived: true, muted: false, starred: false, binned_at: '2026-12-14T10:00:00Z' });
+  await settle();
+  assert.ok(!rowIds(html(el)).includes('su'), 'gone from the Desk');
+  assert.ok(toast && toast.text.includes('Moved to the Bin'), toast && toast.text);
+  tab(el, 'bin');
+  assert.deepEqual(rowIds(html(el)), ['su']);
+  el._swipe._onQuick('su', 'unbin', null);
+  const back = take((w) => w.method === 'POST', 'the restore');
+  assert.deepEqual(back.body, { binned: false, archived: false, muted: false });
+  back.answer({ archived: false, muted: false, starred: false, binned_at: null });
+  await settle();
+  assert.deepEqual(rowIds(html(el)), [], 'out of the Bin');
+});
+
+await ok('a starred chat offers no Bin', async () => {
+  const el = await mount(payload([chat('st', { unread: 1, list_group: 'unread', starred: true })]));
+  assert.ok(!trayOf(html(el), 'st').includes('bin'));
+});
+
+await ok('a failed shred comes back with the server\'s reason and a Retry', async () => {
+  const binned = MIXED.map((c) => ({ ...c, list_group: 'bin', archived: true, binned_at: '2026-12-01T00:00:00Z' }));
+  const el = await mount(payload(binned));
+  tab(el, 'bin');
+  const btn = fakeBtn('Shred for good?');
   el._confirmDelete('mu', btn);
   el._confirmDelete('mu', btn);
-  take((w) => w.method === 'POST', 'the delete').answer(
+  take((w) => w.method === 'POST', 'the shred').answer(
     { error: "the chat's messages could not be completely erased (mail-gateway: the mailbox has no Trash folder)" }, 502);
   await settle();
   const li = liOf(html(el), 'mu');
-  assert.ok(li.includes('<li class="swipe failed"') || /class="swipe failed/.test(li), li.slice(0, 80));
-  assert.ok(li.includes('Not deleted: The chat&#39;s messages could not be completely erased (mail-gateway: the mailbox has no Trash folder)'), li);
-  assert.ok(li.includes('>Retry delete</button>'), li);
-  // A deployment without the capability: 503, and no reason given.
-  el._confirmDelete('su', fakeBtn(''));
-  el._confirmDelete('su', fakeBtn(''));
-  take((w) => w.method === 'POST', 'the delete').answer({}, 503);
+  assert.ok(/class="swipe failed/.test(li), li.slice(0, 80));
+  assert.ok(li.includes('Not shredded: The chat&#39;s messages could not be completely erased (mail-gateway: the mailbox has no Trash folder)'), li);
+  assert.ok(li.includes('>Retry shred</button>'), li);
+  el._confirmDelete('su', fakeBtn('Shred for good?'));
+  el._confirmDelete('su', fakeBtn('Shred for good?'));
+  take((w) => w.method === 'POST', 'the shred').answer({}, 503);
   await settle();
-  assert.ok(liOf(html(el), 'su').includes('Not deleted: Delete not set up'));
-  assert.ok(liOf(html(el), 'su').includes('>Delete not set up</button>'));
+  assert.ok(liOf(html(el), 'su').includes('Not shredded: Delete not set up'));
 });
 
 await ok('Spam is deferred: nothing sent in the window, Undo sends nothing, its end sends it', async () => {
@@ -586,7 +676,7 @@ await ok('Spam is deferred: nothing sent in the window, Undo sends nothing, its 
   post.answer({ id: 'mu', spam: true, moved: 1, archived: true, muted: true, starred: false });
   await settle();
   assert.ok(!rowIds(html(el)).includes('mu'));
-  tab(el, 'archived');
+  tab(el, 'shelf');
   assert.ok(rowIds(html(el)).includes('mu'), 'in Archived, muted');
 });
 
@@ -693,7 +783,7 @@ await ok('a long press starts selecting with that row; a tap toggles; the bar co
   assert.equal(history.state && history.state.chatsSelect, true, 'the mode is a history entry');
   let h = html(el);
   assert.ok(barOf(h).includes('1 selected'), barOf(h));
-  assert.deepEqual(bulkActs(h), ['read', 'archive', 'mute', 'star', 'delete', 'cancel'],
+  assert.deepEqual(bulkActs(h), ['read', 'archive', 'mute', 'star', 'bin', 'cancel'],
     'what the tray offers; no Spam for messenger chats');
   assert.ok(/class="swipe selected" data-id="u1"/.test(h));
   assert.ok(liOf(h, 'u1').includes('aria-pressed="true"'));
@@ -714,10 +804,10 @@ await ok('the back gesture and a tab switch end selection; Cancel too', async ()
   history.back();
   assert.equal(el._selecting, false, 'back');
   el._swipe._onLongPress('u1');
-  tab(el, 'read');
+  tab(el, 'shelf');
   assert.equal(el._selecting, false, 'tab switch');
   assert.equal(el._selected.size, 0);
-  tab(el, 'unread');
+  tab(el, 'desk');
   el._enterSelect('u2');
   el._bulk('cancel');
   el._exitSelect();
@@ -750,17 +840,17 @@ await ok('bulk archive: one request per chat, ONE Undo that restores them all', 
   const posts = await answerAll((w) => w.method === 'POST', { archived: true, muted: false, starred: false });
   assert.deepEqual(posts.map((w) => w.url).sort(), ['/chats/u1/flags', '/chats/u2/flags', '/chats/u3/flags']);
   assert.ok(posts.every((w) => JSON.stringify(w.body) === '{"archived":true}'));
-  assert.deepEqual(rowIds(html(el)), [], 'all three out of Unread');
+  assert.deepEqual(rowIds(html(el)), ['r1'], 'all three off the Desk');
   assert.ok(toast && toast.text.includes('Archived 3'), toast && toast.text);
   toast.undo();
   const undos = await answerAll((w) => w.method === 'POST', (w) => ({ archived: false, muted: false, starred: w.url.includes('u2') }));
   assert.deepEqual(undos.map((w) => w.url).sort(), ['/chats/u1/flags', '/chats/u2/flags', '/chats/u3/flags']);
   assert.deepEqual(undos.find((w) => w.url.includes('u2')).body, { archived: false, muted: false, starred: true },
     'each chat\'s previous state, exactly');
-  assert.deepEqual(rowIds(html(el)), ['u2', 'u3', 'u1'], 'all back');
+  assert.deepEqual(rowIds(html(el)), ['u2', 'u3', 'u1', 'r1'], 'all back');
 });
 
-await ok('bulk mark read, mute, star; restore and unmute on Archived', async () => {
+await ok('bulk mark read, mute, star; restore and unmute on the Shelf', async () => {
   const el = await mount(payload(LIST, COUNTS));
   el._enterSelect('u1');
   el._toggleSelect('u3', {});
@@ -768,12 +858,12 @@ await ok('bulk mark read, mute, star; restore and unmute on Archived', async () 
   const reads = await answerAll((w) => w.method === 'POST',
     (w) => ({ id: 'x', last_read: 'L', previous: 'P', unread: 0, list_group: 'read' }));
   assert.deepEqual(reads.map((w) => [w.url, w.body]).sort(), [['/chats/u1/read', { seen: 5 }], ['/chats/u3/read', { seen: 5 }]]);
-  assert.deepEqual(rowIds(html(el)), ['u2']);
+  assert.deepEqual(rowIds(html(el)), ['u2', 'u3', 'r1', 'u1'], 'below the unread one');
   assert.ok(toast.text.includes('Marked read 2'));
   toast.undo();
   const back = await answerAll((w) => w.method === 'POST', { last_read: 'P', unread: 2, list_group: 'unread' });
   assert.ok(back.every((w) => JSON.stringify(w.body) === '{"restore":"P","marked":"L"}'));
-  assert.deepEqual(rowIds(html(el)).sort(), ['u1', 'u2', 'u3']);
+  assert.deepEqual(rowIds(html(el)), ['u2', 'u3', 'u1', 'r1']);
   el._enterSelect('u2');
   assert.ok(bulkActs(html(el)).includes('unstar'), 'every one starred: Unstar');
   el._toggleSelect('u1', {});
@@ -785,7 +875,7 @@ await ok('bulk mark read, mute, star; restore and unmute on Archived', async () 
   el._bulk('mute');
   const mutes = await answerAll((w) => w.method === 'POST', { archived: true, muted: true, starred: true });
   assert.deepEqual(mutes.map((w) => w.body), [{ muted: true }]);
-  tab(el, 'archived');
+  tab(el, 'shelf');
   el._enterSelect('a1');
   el._toggleSelect('u1', {});
   const acts = bulkActs(html(el));
@@ -805,36 +895,35 @@ await ok('a partial failure: counted in the toast, each failed row says why', as
     (w) => (w.url.includes('u3') ? { error: 'the chat state could not be written' } : { archived: true, muted: false, starred: false }),
     (w) => (w.url.includes('u3') ? 500 : 200));
   assert.ok(toast && toast.text.includes('Archived 2 of 3 — 1 failed'), toast && toast.text);
-  assert.deepEqual(rowIds(html(el)), ['u3'], 'the failed one stays');
+  assert.deepEqual(rowIds(html(el)), ['u3', 'r1'], 'the failed one stays');
   assert.ok(liOf(html(el), 'u3').includes('Not archived: The chat state could not be written'));
   toast.undo();
   const undos = await answerAll((w) => w.method === 'POST', { archived: false, muted: false, starred: false });
   assert.equal(undos.length, 2, 'only what was done is undone');
 });
 
-await ok('a bulk delete takes two taps, and says what the second does', async () => {
+await ok('a bulk Bin outside the Bin, a bulk Shred in it in two taps', async () => {
   const el = await mount(payload(MIXED));
   el._enterSelect('su');
   el._toggleSelect('mu', {});
-  assert.deepEqual(bulkActs(html(el)), ['read', 'archive', 'mute', 'star', 'delete', 'cancel'], 'a messenger chat among them: no Spam');
-  el._bulk('delete');
+  assert.deepEqual(bulkActs(html(el)), ['read', 'archive', 'mute', 'star', 'bin', 'cancel'], 'a messenger chat among them: no Spam');
+  el._exitSelect();
+  const binned = MIXED.map((c) => ({ ...c, list_group: 'bin', archived: true, binned_at: '2026-12-01T00:00:00Z' }));
+  const bin = await mount(payload(binned));
+  tab(bin, 'bin');
+  bin._enterSelect('su');
+  bin._toggleSelect('mu', {});
+  assert.deepEqual(bulkActs(html(bin)), ['unbin', 'delete', 'cancel']);
+  bin._bulk('delete');
   await settle();
   assert.deepEqual(wire.filter((w) => w.method === 'POST'), [], 'armed only');
-  assert.ok(barOf(html(el)).includes('Delete 2 chats? Mails move to the Trash'), barOf(html(el)));
-  el._bulk('delete');
+  assert.ok(barOf(html(bin)).includes('Shred 2 chats? Mails move to the Trash'), barOf(html(bin)));
+  bin._bulk('delete');
   const dels = await answerAll((w) => w.method === 'POST',
     (w) => (w.url.includes('mu') ? { error: 'the mailbox has no Trash folder' } : { deleted: true }),
     (w) => (w.url.includes('mu') ? 502 : 200));
   assert.deepEqual(dels.map((w) => w.url).sort(), ['/chats/mu/delete', '/chats/su/delete']);
-  assert.deepEqual(rowIds(html(el)), ['mu']);
-  assert.ok(liOf(html(el), 'mu').includes('Not deleted: The mailbox has no Trash folder'));
-  // Messenger chats only: "For good".
-  const two = await mount(payload([chat('x1', { unread: 1 }), chat('x2', { unread: 1 })]));
-  two._enterSelect('x1');
-  two._toggleSelect('x2', {});
-  two._bulk('delete');
-  assert.ok(barOf(html(two)).includes('Delete 2 chats? For good'));
-  two._exitSelect();
+  assert.ok(liOf(html(bin), 'mu').includes('Not shredded: The mailbox has no Trash folder'));
 });
 
 await ok('a bulk spam: offered only when every chat is a mail; deferred like one', async () => {
@@ -843,7 +932,7 @@ await ok('a bulk spam: offered only when every chat is a mail; deferred like one
   el._toggleSelect('mu2', {});
   assert.ok(bulkActs(html(el)).includes('spam'));
   el._bulk('spam');
-  assert.deepEqual(rowIds(html(el)), ['su']);
+  assert.deepEqual(rowIds(html(el)), ['su', 'sr', 'mr']);
   assert.ok(toast.text.includes('Marked as spam 2'));
   await settle();
   assert.deepEqual(wire.filter((w) => w.method === 'POST'), [], 'nothing sent in the window');
@@ -876,7 +965,7 @@ await ok('a poll that drops a selected row drops it from the selection', async (
   el._enterSelect('u1');
   el._toggleSelect('u3', {});
   el.load();
-  takeList().answer(payload(LIST.map((c) => (c.id === 'u3' ? { ...c, unread: 0, list_group: 'read' } : c))));
+  takeList().answer(payload(LIST.map((c) => (c.id === 'u3' ? { ...c, archived: true, list_group: 'archived' } : c))));
   await settle();
   assert.deepEqual([...el._selected], ['u1']);
   assert.ok(barOf(html(el)).includes('1 selected'));
@@ -897,7 +986,7 @@ const FILTERED = [
   // Nothing said about it (an older gateway, an item that could not be built): shown.
   chat('f4', { unread: 1, list_group: 'unread', in_focus: null,
     last: { ts: '2026-11-18T09:00:00Z', direction: 'in', text: 'd' } }),
-  chat('f5', { unread: 0, list_group: 'read', in_focus: true, participated: false, in_contacts: false }),
+  chat('f5', { unread: 0, list_group: 'archived', archived: true, in_focus: true, participated: false, in_contacts: false }),
 ];
 const withFocus = (chats, focus) => ({ ...payload(chats), focus });
 
@@ -917,21 +1006,23 @@ await ok('the filter: four choices, the mode by its name; each narrows the tab a
   h = html(el);
   assert.deepEqual(rowIds(h), ['f1', 'f4']);
   assert.ok(optOf(h, 'mode').includes('aria-checked="true"'));
-  assert.ok(/2 chats hidden by the filter/.test(h), h);
+  assert.ok(/2 conversations hidden by the filter/.test(h), h);
   assert.ok(/class="cf-clear" data-chat-filter="all"/.test(h));
   assert.equal(stored.get('retinue.chats.filter'), 'mode', 'remembered on this device');
 
   el._setFilter('participated');
   assert.deepEqual(rowIds(html(el)), ['f1', 'f2', 'f4']);
-  assert.ok(/1 chat hidden by the filter/.test(html(el)));
+  assert.ok(/1 conversation hidden by the filter/.test(html(el)));
   el._setFilter('contacts');
   assert.deepEqual(rowIds(html(el)), ['f1', 'f3', 'f4']);
-  // The filter narrows whichever tab shows; an emptied tab says why.
-  tab(el, 'read');
+  // The filter narrows the Shelf's rows too; an emptied list says why.
+  tab(el, 'shelf');
   assert.deepEqual(rowIds(html(el)), []);
-  assert.ok(html(el).includes('No chat here matches the filter.'));
   el._setFilter('all');
   assert.deepEqual(rowIds(html(el)), ['f5']);
+  const only = await mount(withFocus(FILTERED.filter((c) => c.id === 'f2'), FOCUS));
+  only._setFilter('contacts');
+  assert.ok(html(only).includes('Nothing here matches the filter.'), html(only));
   stored.delete('retinue.chats.filter');
 });
 

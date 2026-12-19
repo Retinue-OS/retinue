@@ -35,6 +35,11 @@
 //   POST /contacts/<id>         -> change (`add_domains` / `remove_domains`)
 //   GET  /attention/profile     -> { focus: { spheres, modes } } for the choices
 //
+// An existing contact's editor also shows the user's rules about them
+// (<retinue-chat-rules contact=…>, components/chat-rules.js, loaded when an
+// editor opens): read-only with Remove, and "Shelve / Bin everything from
+// them" with its preview (docs/chat-rules.md).
+//
 // A new contact always names the chamber it is kept in; the address book's
 // default — the chamber the last contact was created in — is pre-selected.
 
@@ -703,6 +708,7 @@ class RetinueContacts extends HTMLElement {
       `e-mail and its domains included. Mail from anyone who is neither a VIP nor instructed buys no model turn; ` +
       `by default it is only listed, and it waits for the digest or rings only as their importance and the modes they may interrupt in say.</div></div>` +
       this._instructionField(f, busy) +
+      (isNew ? '' : '<div data-rules-slot></div>') +
       `<div class="actions"><button class="btn primary" data-act="save"${busy}>${isNew ? 'Add the contact' : 'Save'}</button>` +
       `<button class="btn" data-act="cancel"${busy}>Cancel</button></div>` +
       (this._error ? `<div class="err">${esc(this._error)}</div>` : '') +
@@ -736,6 +742,23 @@ class RetinueContacts extends HTMLElement {
       `on SMS and e-mail, where a sender is easily faked.</div></div>`;
   }
 
+  // The rules about the open contact: one element per open contact, kept
+  // across this page's re-renders (its own form survives them) and put
+  // back into the editor's slot after each.
+  _slotRules() {
+    const slot = this.shadowRoot.querySelector('[data-rules-slot]');
+    const c = this._open && this._open !== 'new' ? this._contact(this._open) : null;
+    if (!slot || !c || typeof document.createElement !== 'function') return;
+    if (!this._rulesEl || this._rulesEl.getAttribute('contact') !== c.id) {
+      import('./chat-rules.js').catch(() => {});
+      this._rulesEl = document.createElement('retinue-chat-rules');
+      this._rulesEl.setAttribute('contact', c.id);
+    }
+    this._rulesEl.setAttribute('contact-name', c.name || '');
+    this._rulesEl.handles = (c.handles || []).map((h) => h.handle);
+    slot.replaceWith(this._rulesEl);
+  }
+
   render() {
     const root = this.shadowRoot;
     if (!root) return;
@@ -758,6 +781,7 @@ class RetinueContacts extends HTMLElement {
       (this._error && !this._form ? `<div class="err">${esc(this._error)}</div>` : '') + body +
       this._pickHtml();
     wireDictation(root);
+    this._slotRules();
     if (active) {
       const q = root.querySelector('[data-set="q"]');
       q.focus();

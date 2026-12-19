@@ -264,7 +264,9 @@ these on the person, not per handle. A mail from anyone else buys no model turn
 and pushes nothing by default — their importance and the modes they may
 interrupt can say otherwise; there is no e-mail whitelist. The dashboard's contact card and its Contacts page (a
 tab of the navigation row) write the same files. Vocabulary and file format:
-`docs/contacts.md`.
+`docs/contacts.md`. A user's standing "bin/shelve everything from X" is a
+rule (`scripts/chat-rules.py`, preview first, `docs/chat-rules.md`), not a
+contact instruction.
 
 ## Messaging (Signal, WhatsApp, Telegram, SMS, e-mail)
 
@@ -295,7 +297,7 @@ taken back before approval with `--retract <id>` on any push CLI
 (`mail-push.py`'s own queue; `email_client.py retract` for an e-mail draft) —
 never left for the user to deny.
 **Inbound needs no session by default**: every message, a mail included, lands
-in its chat (Chats page: Unread · Read · Archived), and a model turn works it —
+in its chat (the Conversations page: Desk · Shelf · Bin), and a model turn works it —
 in that chat's companion — only for a VIP or an instructed sender. There is no
 e-mail triage (no INBOX pass, no omnibus, no status store); the `triage` skill
 is only the fallback for a messenger message the chat rail could not take.
@@ -369,11 +371,15 @@ license to skip the skill. Three standing rules:
   <id> --archive --mute` — what the list's own Mute does. `muted` is the only
   decidable signal of that intent. A thread the user **deleted** answers 410:
   their answer on the subject — never reopen it in a new thread on your own.
+  A thread the user **binned** takes your reply for six hours, then answers
+  409 `closed` (exit 4): anything new on its subject goes in a new thread.
   The star (`--star`) is theirs too: set or clear it only on their word, and
   never archive a starred thread on your own initiative.
   A **chat** (a messenger or mail thread) the user tells you to archive is
   archived the same way, with `scripts/chat-flags.py --chat <id> --archive
-  --mute`; its `--star` is theirs too, and a chat has no delete.
+  --mute`; its `--star` is theirs too. Binning and shredding a chat are the
+  user's own presses on the Conversations page (its Bin keeps a chat for
+  `CHAT_BIN_DAYS`, then shreds it) — never yours.
 - Threads of kind `edit` (project command bar) get the change applied to the
   project file plus a one-sentence confirmation.
 - **"Switch off continuous conversation"** — the user asking, in any
@@ -528,7 +534,8 @@ variable a session needs is named in `RETINUE_SESSION_ENV_EXTRA`
 | editing `.refresh.json`/`.schedule.json`/`.inbox.json`, project wake semantics | `docs/scheduling.md` |
 | unfamiliar messaging accounts, send policies, gateway config | `docs/messaging.md` |
 | who gets a model turn on arrival (the delivery gate, group flags), mail threads as chats | `docs/triage-delivery-gate.md`, `docs/mail-chats.md` |
-| the Chats page's Triage button (sorting, Ara's follow-ups) | `docs/chat-triage.md` |
+| the Conversations page's sorting: the Triage button, the scheduled sweep, instruction timing | `docs/chat-triage.md` |
+| rules: "bin/shelve everything from X", their arrival hook and CLI | `docs/chat-rules.md` |
 | contacts: the address book, its vocabulary, a chamber's `contacts` entry | `docs/contacts.md` |
 | webapp/gateway changes, attachments, push, voice input | `docs/dashboard.md` |
 | chamber apps: `window.Retinue`, `/apps/api/`, app reminders | `docs/chamber-apps.md` |

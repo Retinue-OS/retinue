@@ -33,6 +33,8 @@ import { loadDraft, saveDraft } from './drafts.js';
 import { requestMessageHealthSync } from './shell.js';
 import { transcribe, handOff, adopt } from './dictation.js';
 import { dictateButtonHtml, wireDictation, DICTATE_CSS } from './dictate-field.js';
+import { shelfReasonText, binProposalText } from './project-places.js';
+import { placeButtonsHtml, bindPlaceButtons, PLACE_CSS } from './place-buttons.js';
 
 const APPLY_POLL_MS = 3000;
 // The recorder hands over its audio in slices this long, so a page left with
@@ -42,7 +44,10 @@ const REC_SLICE_MS = 250;
 const KEEPALIVE_BYTES = 32 * 1024;
 // Frontmatter keys that are rendered elsewhere (or meaningless to the user)
 // and therefore left out of the meta chips.
-const HIDDEN_FM_KEYS = new Set(['id', 'title']);
+// binned_at, shelved_at and an agent's Bin proposal: the place line under
+// the title says them in words (issue #505).
+const HIDDEN_FM_KEYS = new Set(['id', 'title', 'binned_at', 'shelved_at',
+  'bin_proposed', 'bin_proposed_note', 'bin_proposed_at', 'bin_proposed_by']);
 // Frontmatter keys shown as a callout above the chips: what the project needs
 // next is the first thing to read on its page.
 const LEAD_FM_KEYS = ['current_next_action', 'next_action'];
@@ -643,7 +648,7 @@ class RetinueProjectPage extends HTMLElement {
     // reader back to the top of the page.
     const prev = this.shadowRoot.querySelector('.scroll');
     const scrollTop = prev ? prev.scrollTop : 0;
-    this.shadowRoot.innerHTML = `<style>${CSS}${VOICE_CSS}${MD_CSS}${DICTATE_CSS}</style>`
+    this.shadowRoot.innerHTML = `<style>${CSS}${PLACE_CSS}${VOICE_CSS}${MD_CSS}${DICTATE_CSS}</style>`
       + `<section class="card">${body}</section>`;
     const next = this.shadowRoot.querySelector('.scroll');
     if (next && scrollTop) next.scrollTop = scrollTop;
@@ -698,7 +703,8 @@ class RetinueProjectPage extends HTMLElement {
       + `<button class="iconbtn" data-minimize title="Minimize to the shelf" aria-label="Minimize">`
       + `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" `
       + `stroke-linecap="round" aria-hidden="true"><path d="M6 17h12"/></svg></button>`
-      + `</div>`;
+      + `</div>`
+      + this._placeHtml(fields);
     // Metadata and notes scroll together as one page between the fixed title
     // bar and the fixed footer/command bar — so a long frontmatter never
     // squeezes the notes into a sliver of their own.
@@ -715,6 +721,87 @@ class RetinueProjectPage extends HTMLElement {
       + `</div>`
       + this._applyHtml()
       + this._commandBarHtml();
+  }
+
+  // Desk · Shelf · Bin (issue #505), under the title: where the project is
+  // and why ("On the Shelf — waiting on Anna until 3 Jan"), and the three
+  // place buttons every conversation carries (place-buttons.js), the current
+  // place marked and off. Desk is POST /projects/place `desk` (whatever holds
+  // it on the Shelf ends, the Bin too), Shelf `shelve` (out of the Bin as
+  // well), Bin `bin`. In the Bin, Shred beside them (two taps: the file is
+  // deleted with a commit, so its content stays in the chamber's git
+  // history). An agent's proposal to bin the project stands below, with Bin
+  // it / Keep it. The place comes with the item (GET /projects/item
+  // `place`); without it (an older gateway) the frontmatter's binned_at
+  // decides, and otherwise the Desk.
+  _placeHtml(fields) {
+    const pl = (this._item && this._item.place) || {};
+    const binned = pl.place ? pl.place === 'bin' : !!fields.get('binned_at');
+    const btn = (act, label, title, cls = '') =>
+      `<button type="button" class="place${cls}" data-place="${act}" title="${title}">${label}</button>`;
+    const current = binned ? 'bin' : (pl.place === 'shelf' ? 'shelf' : 'desk');
+    let where;
+    let acts = '';
+    if (binned) {
+      const since = pl.binned_at || fields.get('binned_at');
+      const armed = this._shredArmed;
+      where = `In the Bin since ${esc(String(since || '').slice(0, 10))}`
+        + (pl.shred_at ? ` · shredded ${esc(String(pl.shred_at).slice(0, 10))}` : '');
+      acts = btn('shred', armed ? 'Shred? Stays in git history' : 'Shred',
+        "Deletes the file with a commit; its content stays in the chamber's git history",
+        ` danger${armed ? ' confirm' : ''}`);
+    } else if (pl.place === 'shelf') {
+      where = `On the Shelf — ${esc(shelfReasonText(pl).replace(/^\w/, (c) => c.toLowerCase()))}`;
+    } else {
+      where = pl.place === 'desk' ? 'On the Desk' : '';
+    }
+    const places = placeButtonsHtml(current, {
+      label: 'Place of this project',
+      titles: {
+        desk: binned ? 'Out of the Bin, back on the Desk' : 'Back on the Desk, the next move yours',
+        shelf: binned ? 'Out of the Bin, onto the Shelf until you take it back'
+          : 'Onto the Shelf until you take it back, or its date comes',
+        bin: 'Into the Bin: hidden from every list, restorable, then shredded',
+      },
+    });
+    const proposal = !binned && pl.bin_proposal
+      ? `<div class="proposal" role="note"><span>${esc(binProposalText(pl.bin_proposal))}</span>`
+        + btn('bin', 'Bin it', 'Into the Bin, as proposed', ' danger')
+        + btn('keep', 'Keep it', 'Keep the project; the proposal goes') + '</div>'
+      : '';
+    const note = this._placeNote ? `<span class="place-note" role="alert">${esc(this._placeNote)}</span>` : '';
+    return `<div class="placebar${binned ? ' binned' : ''}"><span class="where">${where}</span>${places}${acts}${note}</div>`
+      + proposal;
+  }
+
+  async _place(action) {
+    if (action === 'shred' && !this._shredArmed) {
+      this._shredArmed = true;
+      this.render();
+      return;
+    }
+    this._shredArmed = false;
+    this._placeNote = '';
+    let res;
+    try {
+      res = await fetch('/projects/place', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: this._id, action }),
+      });
+    } catch (_e) {
+      this._placeNote = 'Offline: not changed.';
+      this.render();
+      return;
+    }
+    if (!res.ok) {
+      let reason = `The server answered ${res.status}.`;
+      try { const j = await res.json(); if (j && j.error) reason = j.error; } catch (_e) { /* not JSON */ }
+      this._placeNote = `Not changed: ${reason}`;
+      this.render();
+      return;
+    }
+    if (action === 'shred') { this._goBack(); return; }
+    await this.load();
   }
 
   _metaHtml(fields) {
@@ -846,6 +933,12 @@ class RetinueProjectPage extends HTMLElement {
     on('[data-save]', () => this._save());
     on('[data-dismiss]', () => this._dismissApply());
     on('[data-mic]', () => this._startRecording());
+    root.querySelectorAll('[data-place]').forEach((el) =>
+      el.addEventListener('click', () => this._place(el.getAttribute('data-place'))));
+    const placebar = root.querySelector('.placebar');
+    if (placebar) {
+      bindPlaceButtons(placebar, (p) => this._place({ desk: 'desk', shelf: 'shelve', bin: 'bin' }[p]));
+    }
     root.querySelectorAll('details[data-list]').forEach((d) => {
       d.addEventListener('toggle', () => {
         if (d.open) this._openLists.add(d.dataset.list);
@@ -1015,6 +1108,20 @@ const CSS = `
             border-radius: 12px; padding: 12px;
             font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
             font-size: .86rem; line-height: 1.5; }
+
+  /* Desk · Shelf · Bin (issue #505), under the title bar. */
+  .placebar, .proposal { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px;
+    padding: 6px 0; font-size: .82rem; color: var(--muted, #8b93a3); }
+  .placebar .where { flex: 1; min-width: 0; }
+  .placebar.binned .where { color: #ffb74d; }
+  .proposal { color: #ffb74d; border-bottom: 1px solid var(--line, rgba(231, 235, 242, .08)); }
+  .proposal span { flex: 1; min-width: 0; }
+  .place { background: none; border: 1px solid var(--line, #334); color: inherit;
+    border-radius: 6px; padding: 2px 8px; font: inherit; font-size: .9em; cursor: pointer; }
+  .placebar .place { color: var(--fg2, #c3cad6); }
+  .place.danger { color: #ff8a80; }
+  .place.confirm { background: #b3261e; color: #fff; border-color: #b3261e; }
+  .place-note { flex-basis: 100%; color: #ff8a80; }
 `;
 
 customElements.define('retinue-project-page', RetinueProjectPage);

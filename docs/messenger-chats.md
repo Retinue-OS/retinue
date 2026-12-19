@@ -339,8 +339,9 @@ send and a pending send's approve or reject).
 The gateways' erase endpoint also requires `CHAT_ERASE_TOKEN`, a capability
 that agent sessions do not inherit (unlike the `*_GATEWAY_TOKEN`s they send
 with). Without it configured, deletion is refused. The
-dashboard's Archived tab is where the action lives (swipe left → Delete, two
-taps).
+dashboard's Bin tab is where the action lives (swipe left → Shred, two taps):
+a chat is first put in the Bin, kept whole, and erased by the Shredder after
+`CHAT_BIN_DAYS` ([chat-triage.md](chat-triage.md), "The Bin").
 
 A **mail thread** is deleted by the same call, which means more to its
 gateway ([mail-chats.md](mail-chats.md), "The mailbox follows the chat"):
@@ -383,7 +384,10 @@ a chat's flags by its own door (`POST /internal/chats/<id>/flags`,
 
 ### Unread · Read · Archived
 
-Every chat is in exactly one of three groups, on every channel:
+Every chat is in exactly one of these groups, on every channel (and a
+fourth, **Bin**, for a binned chat — [chat-triage.md](chat-triage.md), "The
+Bin"; the page shows Unread and Read together as the *Desk*, Archived as
+the *Shelf*):
 
 - **Unread** — its latest inbound message has neither been replied to nor
   marked read.
@@ -396,6 +400,10 @@ Every chat is in exactly one of three groups, on every channel:
   it is marked read.
 - **Archived** — the `archived` flag, as before. Archived wins: a muted chat
   stays there however much arrives.
+- **Bin** — `binned_at` set (issue #505): archived, kept whole, and erased by
+  the Shredder after `CHAT_BIN_DAYS`. The Bin wins over Archived. A person's
+  new message brings the chat back; anyone else's leaves it in the Bin
+  ([chat-triage.md](chat-triage.md), "The Bin").
 
 **Opening a chat does not mark it read.** Looking is not dealing with: a chat
 the user glanced at on the way to something else must still be in *Unread*
@@ -583,7 +591,7 @@ verdict's judgement and without a ring.
 
 ## The chat surface (UI)
 
-- The **Chats page** (`chats.html`, a tab of the navigation row) is the
+- The **Conversations page** (`chats.html`, a tab of the navigation row) is the
   messenger home screen: every chat of every channel, ordered by last
   activity, with avatar, channel glyph, last-message preview (a staged draft
   outranks it) and an unread badge (how many messages have arrived since the
@@ -593,14 +601,17 @@ verdict's judgement and without a ring.
   "All chats →", the `layout.js` splitter region) is unused. Pin-to-top, as
   the clients have it, is the `starred` flag the chat state carries (shared
   with the dashboard threads): a starred chat leads whichever list it is in.
-  The page sorts every chat into **Unread · Read · Archived** (see that
-  section above; the *Unread* tab carries the number of unread chats, its
-  rows the count of unread messages). A swipe right marks an unread chat
+  The page sorts every chat into **Unread · Read · Archived · Bin** (see
+  that section above) and shows them under three tabs (issue #505): the
+  **Desk** — unread first, then read; it carries the number of unread
+  chats, its rows the count of unread messages — the **Shelf** (archived)
+  and the **Bin**. A swipe right marks an unread chat
   read, with an Undo; a swipe left uncovers the row's tray (no swipe archives
   a chat by itself). The tray (right-click
-  or the context-menu key) holds star, mark read (*Unread* only),
-  archive and mute — so a keyboard reaches what a swipe does — and on
-  *Archived* star, restore, mute or unmute, and delete. Each chat has its own
+  or the context-menu key) holds star, mark read (unread rows only),
+  archive, mute and Bin — so a keyboard reaches what a swipe does — on
+  the *Shelf* star, restore, mute or unmute, and Bin, and in the *Bin*
+  Restore and Shred (the erase). Each chat has its own
   page/panel, where **Mark as read** sits under the latest inbound message.
 - The **chat pane** renders like a messenger client: bubbles left/right, day
   separators, sender labels in groups, media inline. Outbound bubbles carry
@@ -615,6 +626,25 @@ verdict's judgement and without a ring.
   column behind a `layout.js` splitter; on the phone a horizontal swipe/drag
   (or a two-tab header) between *Chat* and *Ara*. The pane is the existing
   conversation thread UI, unchanged — model picker, pending indicator, chips.
+- **Several conversations with Ara** (issue #505). The pane shows one open
+  conversation, as before. A cross at its top right closes it: it collapses
+  to one summary line in a list at the top of the pane, the most recently
+  closed first, and below the list the pane is a fresh conversation again,
+  as it looks before anything is said. The list appears only once one has
+  been closed, has a limited height and scrolls when there are more. A click
+  on a line makes that conversation the open one; the one that was open goes
+  into the list, or simply goes when nothing was said in it. Nothing is
+  deleted: the chat's state keeps the open one (`companion`) and the closed
+  ones (`companions_closed`), `POST /chats/<id>/companion/close` and
+  `…/open {id}` swap them (the user's act, same origin), and the messages
+  answer lists the closed ones with their summaries. The summary is Ara's:
+  every companion turn is asked to end in a `[[summary: …]]` line, which the
+  gateway takes off the reply and keeps on the thread (`summary`) — no extra
+  model call; until she has answered, the user's first question stands in.
+  A closed conversation's reply marks its line unread rather than opening
+  it. Arrival turns and quick patterns go into whichever conversation is
+  open — a fresh one after a close. Deleting the chat deletes them all; a
+  merged chat's companions become the survivor's closed ones.
 - **Quick patterns** are chips above the composer — *Proofread*, *Translate*,
   *Draft reply*, *Summarize*, *Shorten* — each a canned prompt over the current
   draft. Tapping one switches to the companion pane with that prompt already

@@ -64,6 +64,7 @@ import tempfile
 import threading
 import time
 import types
+from datetime import datetime, timedelta, timezone
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -507,6 +508,10 @@ def _load_gateway(tmp: Path, sparql_port: int, gw_port: int):
         "web_gateway_chats_under_test", SCRIPTS_DIR / "web-gateway.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    # Every urgent arrival turn starts a sweep once it is over (a frontier
+    # sorting call); no test here may spawn `claude` — the sweep has its own
+    # tests (tests/test_chat_triage_gateway.py).
+    mod._sweep_request = lambda reason: None
     return mod
 
 
@@ -598,7 +603,7 @@ def test_chat_list_contract(base, wg):
         # Never answered, never marked: unread, and no mark to show.
         assert c["list_group"] == "unread" and c["last_read"] is None, c
     # Chats per group, stated beside the list.
-    assert body["counts"] == {"unread": 2, "read": 0, "archived": 0}, body["counts"]
+    assert body["counts"] == {"unread": 2, "read": 0, "archived": 0, "bin": 0}, body["counts"]
     # The two halves of a chat's identity, both surfaced: the peer (stable
     # across accounts, so the client can colour one person one way) and the
     # account, null while the records carry none.
@@ -649,6 +654,17 @@ def test_chat_list_filter_facts(base, wg):
     for cid in (CHAT1, CHAT2):
         assert rows[cid]["participated"] is False and rows[cid]["in_contacts"] is False, rows[cid]
         assert isinstance(rows[cid]["in_focus"], bool), rows[cid]
+        # One-to-one messenger chats: protected from a delete proposal
+        # (issue #505) even with nobody in the book and no reply.
+        assert rows[cid]["protected"] is (not rows[cid]["group"]), rows[cid]
+    # Protected: a person — 1:1 messenger, or participated. A mail thread or
+    # group nobody took part in is not, address book or not.
+    assert wg._chat_protected({"channel": "signal", "group": False}) is True
+    assert wg._chat_protected({"channel": "signal", "group": True}) is False
+    assert wg._chat_protected({"channel": "email", "group": False}) is False
+    assert wg._chat_protected({"channel": "email", "participated": True}) is True
+    assert wg._chat_protected({"channel": "email", "in_contacts": True}) is False, \
+        "a contact entry alone protects nothing"
     assert {"id", "name", "label", "admits_all"} <= set(body["focus"]), body["focus"]
     assert body["focus"]["admits_all"] is False
 
@@ -2606,6 +2622,189 @@ def test_archive_and_mute(base, wg):
     print("PASS test_archive_and_mute")
 
 
+def test_whose_turn(base, wg):
+    """Issue #505: a read chat whose newest message is the user's waits on
+    the other side (`waiting`, the Shelf) — a word beside `list_group`,
+    which stays `read`; an expected answer that did not come by its date
+    puts it back on the Desk (`no_answer`); an arrival clears what was
+    expected; the user sets or clears the date with POST /chats/<id>/expect."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    soon = (now + timedelta(days=2)).isoformat()
+    past = (now - timedelta(hours=1)).isoformat()
+    w = wg._chat_waiting
+    assert w("read", True) and w("read", True, soon)
+    assert not w("read", True, past), "no answer in time: the user's turn"
+    assert not w("unread", True) and not w("read", False) and not w("archived", True)
+    f = wg._chat_waiting_fields
+    last = {"direction": "out", "ts": "2026-12-01T10:00:00Z"}
+    assert f({"expect_by": soon}, "read", last) == \
+        {"waiting": True, "waiting_since": "2026-12-01T10:00:00Z", "expect_by": soon, "kept": False, "no_answer": False}
+    late = f({"expect_by": past}, "read", last)
+    assert late["waiting"] is False and late["no_answer"] is True, late
+    assert f({"expect_by": past}, "read", {"direction": "in"}) == \
+        {"waiting": False, "waiting_since": None, "expect_by": None, "kept": False, "no_answer": False}
+
+    rail = "/internal/chats/inbound"
+    key = "+41790007777"
+    cid = "signal:" + key
+    event = {"direction": "in", "channel": "signal", "chat": key, "sender": key,
+             "sender_name": "Someone", "message_id": "t1", "text": "hi",
+             "gateway": "127.0.0.1", "gate": {"forward": True, "reason": "open"}}
+    _http(base, "POST", rail, event)
+    expect = "/chats/" + _quote(cid) + "/expect"
+    for bad in ({"days": 0}, {"days": True}, {"days": 400}, {}):
+        status, _ = _http(base, "POST", expect, bad)
+        assert status == 400, (bad, status)
+    status, body = _http(base, "POST", expect, {"days": 4})
+    assert status == 200 and body["expect_by"], body
+    due = datetime.fromisoformat(body["expect_by"].replace("Z", "+00:00"))
+    assert timedelta(days=3, hours=23) < due - now < timedelta(days=4, hours=1), due
+    assert wg._CHAT_STATE.get(cid)["expect_by"] == body["expect_by"]
+    # Desk while it waits: kept there, the answer-by untouched; Shelf
+    # ({kept: false}) waits again until that same date.
+    flags = "/chats/" + _quote(cid) + "/flags"
+    by = wg._CHAT_STATE.get(cid)["expect_by"]
+    status, body = _http(base, "POST", flags, {"archived": False, "muted": False, "binned": False,
+                                               "kept": True})
+    assert status == 200 and body["kept"] is True, body
+    doc = wg._CHAT_STATE.get(cid)
+    assert doc["expect_by"] == by and doc["kept"], doc
+    out_before = {"direction": "out", "ts": "2026-12-01T10:00:00Z"}
+    fields = wg._chat_waiting_fields(doc, "read", out_before)
+    assert fields["waiting"] is False and fields["kept"] is True and fields["no_answer"] is False, fields
+    # A message of the user's sent after the keeping (any device): a new wait.
+    later = {"direction": "out", "ts": "2099-01-01T10:00:00Z"}
+    assert wg._chat_waiting_fields(doc, "read", later)["waiting"] is True
+    # Shelf on a kept chat — {kept: false} or the plain archive — is the
+    # Shelf a waiting chat lives on: not archived, waiting until the same date.
+    for shelve in ({"kept": False}, {"archived": True}):
+        status, body = _http(base, "POST", flags, shelve)
+        assert status == 200 and body["kept"] is False and body["archived"] is False, (shelve, body)
+        doc = wg._CHAT_STATE.get(cid)
+        assert doc["expect_by"] == by, "the answer-by stays"
+        assert wg._chat_waiting_fields(doc, "read", out_before)["waiting"] is True
+        _http(base, "POST", flags, {"archived": False, "kept": True})
+    status, body = _http(base, "POST", flags, {"muted": True})
+    assert body["kept"] is False and body["muted"] is True, "muted: no longer kept"
+    _http(base, "POST", flags, {"archived": False, "muted": False})
+    status, body = _http(base, "POST", expect, {"days": None})
+    assert status == 200 and body["expect_by"] is None, body
+    _http(base, "POST", expect, {"days": 1})
+    status, _ = _http(base, "POST", expect, {"days": 1}, headers={"Sec-Fetch-Site": "cross-site"})
+    assert status == 403, "the user's act, same origin"
+    _http(base, "POST", rail, dict(event, message_id="t2", text="answer"))
+    assert wg._CHAT_STATE.get(cid)["expect_by"] is None, "an answer meets what was expected"
+    assert wg._CHAT_STATE.get(cid)["kept"] is False, "an answer ends the keeping"
+    wg._chats_cache_clear()
+    _status, listing = _http(base, "GET", "/chats")
+    assert isinstance(listing.get("waiting"), int), "the Shelf's share of the read chats"
+    assert set(listing["counts"]) == {"unread", "read", "archived", "bin"}, listing["counts"]
+    print("PASS test_whose_turn")
+
+
+def test_threads_are_chats_with_ara(base, wg):
+    """Issue #505, step 4b: a dashboard thread (kind chat) is a row of the
+    Chats page — channel "ara", id "ara:<thread id>", linking to its page —
+    with the same places; its row's flags, read and delete are the
+    thread's own. Edit and companion threads are hidden; and only GET /chats
+    lists them — triage and the attention list read the messengers alone."""
+    status, opened = _http(base, "POST", "/internal/conversations",
+                           {"title": "Cancel the gym", "message": "Shall I cancel it?"},
+                           headers={"X-Conversation-Backend-Token": "agent-token"})
+    assert status == 201, (status, opened)
+    tid = opened["id"]
+    edit = wg._new_conv("user", "web", "Edit", "user", "rename", kind="edit")["id"]
+    _status, listing = _http(base, "GET", "/chats")
+    row = next((c for c in listing["chats"] if c["id"] == "ara:" + tid), None)
+    assert row is not None, [c["id"] for c in listing["chats"]]
+    assert row["channel"] == "ara" and row["name"] == "Cancel the gym", row
+    assert row["href"] == f"/conversations.html#conversation-{tid}", row
+    assert row["list_group"] == "unread" and row["unread"] == 1, row
+    assert not any(c["id"] == "ara:" + edit for c in listing["chats"]), "an edit thread is hidden"
+    assert sum(listing["counts"].values()) == len(listing["chats"]), listing["counts"]
+    assert not any(c["channel"] == "ara" for c in wg._chats_payload()["chats"]), \
+        "triage and the attention list do not see them"
+
+    cid = _quote("ara:" + tid)
+    status, body = _http(base, "POST", f"/chats/{cid}/read", {"seen": 0})
+    assert status == 200 and body["unread"] == 0 and body["list_group"] == "read", body
+    assert wg._load_conv(tid)["unread"] is False
+    status, body = _http(base, "POST", f"/chats/{cid}/flags", {"archived": True})
+    assert status == 200 and body["archived"] is True, body
+    assert wg._load_conv(tid)["archived"] is True
+    status, body = _http(base, "POST", f"/chats/{cid}/flags", {"binned": True})
+    assert status == 200 and body["binned_at"], body
+    _status, listing = _http(base, "GET", "/chats")
+    row = next(c for c in listing["chats"] if c["id"] == "ara:" + tid)
+    assert row["list_group"] == "bin" and row["shred_at"], row
+    status, body = _http(base, "POST", f"/chats/{cid}/delete")
+    assert status == 200 and body.get("deleted") is True, (status, body)
+    assert wg._load_conv(tid) is None
+    assert wg._ara_chat_rewrite("/chats/" + _quote("ara:" + "x" * 32) + "/flags") == \
+        ("/chats/" + _quote("ara:" + "x" * 32) + "/flags", None), "not a thread id: not rewritten"
+    assert wg._ara_chat_rewrite("/chats/" + _quote("ara:" + tid) + "/draft")[1] is None, \
+        "only flags, read and delete are the thread's"
+    print("PASS test_threads_are_chats_with_ara")
+
+
+def test_the_bin(base, wg):
+    """Issue #505: Bin is a flag, not an erase. A binned chat is listed in
+    the Bin with when the Shredder takes it; an arrival brings a person's
+    chat back and leaves anyone else's binned; the Shredder erases a chat
+    past the grace period, with the same erase as the user's own."""
+    rail = "/internal/chats/inbound"
+    key = "+41790008888"
+    cid = "signal:" + key
+    event = {"direction": "in", "channel": "signal", "chat": key,
+             "sender": key, "sender_name": "A person",
+             "message_id": "b1", "text": "thanks!",
+             "gateway": "127.0.0.1", "gate": {"forward": True, "reason": "open"}}
+    _http(base, "POST", rail, event)
+    flags = "/chats/" + _quote(cid) + "/flags"
+    status, body = _http(base, "POST", flags, {"binned": True})
+    assert status == 200 and body["archived"] is True and body["binned_at"], body
+    wg._chats_cache_clear()
+    _status, listing = _http(base, "GET", "/chats")
+    row = next(c for c in listing["chats"] if c["id"] == cid)
+    assert row["list_group"] == "bin" and row["binned_at"] and row["shred_at"], row
+    assert listing["counts"]["bin"] >= 1, listing["counts"]
+    # The chat page's place buttons (docs/dashboard.md, "Desk · Shelf · Bin on
+    # every conversation"), as they send them: Shelf from the Bin, Desk from
+    # the Bin (unmuted too), and Bin of a starred chat, which unstars it.
+    status, body = _http(base, "POST", flags, {"archived": True, "binned": False})
+    assert status == 200 and body["archived"] is True and not body["binned_at"], body
+    _http(base, "POST", flags, {"muted": True})
+    _http(base, "POST", flags, {"binned": True})
+    status, body = _http(base, "POST", flags, {"binned": False, "archived": False, "muted": False})
+    assert status == 200 and not body["archived"] and not body["muted"] and not body["binned_at"], body
+    _http(base, "POST", flags, {"starred": True})
+    status, body = _http(base, "POST", flags, {"binned": True})
+    assert status == 200 and body["binned_at"] and body["starred"] is False, body
+    # A person's new message brings it back out of the Bin.
+    _http(base, "POST", rail, dict(event, message_id="b2", text="one more"))
+    doc = wg._CHAT_STATE.get(cid)
+    assert not doc.get("binned_at") and not doc.get("archived"), doc
+    # A group nobody took part in stays binned.
+    gkey = "group:adsbin"
+    gid = "signal:" + gkey
+    gevent = dict(event, chat=gkey, group=True, sender="+41790009999",
+                  sender_name="Shop", message_id="g1", text="Sale!")
+    _http(base, "POST", rail, gevent)
+    _http(base, "POST", "/chats/" + _quote(gid) + "/flags", {"binned": True})
+    wg._chats_cache_clear()
+    _http(base, "POST", rail, dict(gevent, message_id="g2", text="Sale again!"))
+    assert wg._CHAT_STATE.get(gid).get("binned_at"), "an advertiser writing again stays binned"
+    # The Shredder: nothing before the grace period ends, the erase after.
+    wg.CHAT_ERASE_TOKEN = "erase-cap"
+    STATE["deleted"] = []
+    assert wg._bin_shred_due() == [], "not due yet"
+    later = datetime.now(timezone.utc) + timedelta(days=wg.CHAT_BIN_DAYS + 1)
+    assert gid in wg._bin_shred_due(later), "past the grace period: erased"
+    assert not wg._CHAT_STATE.exists(gid)
+    print("PASS test_the_bin")
+
+
 def test_delete_chat(base, wg):
     """Delete erases a chat from the system, and the peer can start over.
 
@@ -3035,6 +3234,9 @@ def main():
         test_instructed_arrival(base, wg)
         test_archive_and_mute(base, wg)
         test_mute_races_an_arrival(base, wg)
+        test_the_bin(base, wg)
+        test_whose_turn(base, wg)
+        test_threads_are_chats_with_ara(base, wg)
         test_delete_chat(base, wg)
         test_store_down_serves_recent_list(base, wg)
         test_write_during_rebuild_is_not_lost(base, wg)

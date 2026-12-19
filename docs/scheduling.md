@@ -225,7 +225,10 @@ human pokes it. The **`agent-self-review`** base job closes that gap.
 It is a scheduler `command` job — so the scheduler spends **no Claude credits**
 to invoke it — that runs `scripts/agent-self-review.py`. The script's gate is a
 plain SPARQL `SELECT` against the life store (also free): unresolved `kb:Project`
-whose `kb:currentActor` is typed `kb:AiAgent`. An **empty result spawns nothing**
+whose `kb:currentActor` is typed `kb:AiAgent` (a project in the Bin, `kb:binnedAt`,
+is never swept — neither here nor by `recurring-projects`; nor is one the user
+shelved, `shelved_at`, until its date brings it back — the script also reads
+each matching file, so a converter that maps neither key changes nothing). An **empty result spawns nothing**
 — zero credits when no agent owes work. Only on a non-empty result does it start
 a single `claude -p` session, handed the already-fetched tuples so the agent does
 not re-query; the agent then does each next action or opens a dashboard
@@ -323,6 +326,19 @@ optimisation, not the guarantee.
 
 The reminder wording lives in the project frontmatter, not in framework code —
 this public repo carries no chamber-specific or personal text.
+
+**Shelved by the user** (issue #505). A project the user put on the Shelf from
+the dashboard carries `shelved_at` and rests without being paused. Its date is
+the same as a paused one's — `next_due` for a cadence, else `expected_by` less
+`remind_before` (`project_places.shelf_return`) — and on it this job clears
+`shelved_at` and nothing else: no reminder thread, since a shelved project
+never left the attention list, where that date is its deadline already. The
+gate finds such projects through `kb:shelvedAt` (mapped by the reference
+`md2ttl.py`); a chamber whose converter does not map it has its shelved
+projects come back by the dashboard's reading of the same rule, with
+`shelved_at` left in the file until the user moves it. Waking a paused project
+also ends a shelving made meanwhile. Dashboard places: `docs/dashboard.md`,
+"Desk, Shelf and Bin".
 
 ## Compacting the memory log
 

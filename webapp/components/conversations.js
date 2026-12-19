@@ -77,6 +77,7 @@ import { shelf } from './shelf-store.js';
 import { SwipeRows, SWIPE_CSS, STAR_MARK, offerUndo, starButtonHtml } from './swipe-rows.js';
 import { modeEntries, pickWakeThread, setContinuous } from './continuous.js';
 import { claimShellEvents, inShell } from './shell.js';
+import './companions.js';
 
 const LIST_URL = '/conversations';
 // Views are addressable by location hash, so opening a thread or the composer
@@ -105,6 +106,10 @@ const THREAD_FLAGS = {
   // Stays archived — it only lets the next message bring the thread back.
   unmute: { muted: false },
   restore: { archived: false, muted: false },
+  // The Bin (issue #505): kept whole and restorable for the grace period,
+  // then shredded. Out of it, back in the list.
+  bin: { binned: true },
+  unbin: { binned: false, archived: false, muted: false },
   star: { starred: true },
   unstar: { starred: false },
 };
@@ -145,6 +150,25 @@ class RetinueConversations extends HTMLElement {
   connectedCallback() {
     if (!this.shadowRoot) this.attachShadow({ mode: 'open' });
     this._full = this.hasAttribute('full');
+    // conversations.html lists nothing any more (issue #505): the list of
+    // conversations is the Conversations page, chats.html (`list-href`).
+    // The page still opens a thread (#conversation-<id>, with its "About
+    // this" panel) and the composer (#new) — every link to a thread stays
+    // good — and wherever it would show its list it goes there instead.
+    if (this._listHref() && !this._onShow) {
+      // Back on this page from the back-forward cache: it may leave again.
+      this._onShow = () => { this._leaving = false; };
+      window.addEventListener('pageshow', this._onShow);
+    }
+    // The kinds the Conversations page does not list — project edit
+    // commands and the Ask-Ara connector's cowork threads — are still listed
+    // here, by address: ?list=edits, ?list=cowork (linked from that page).
+    const kept = this.getAttribute('list-href') ? this._keptList() : '';
+    if (kept) this._scope = kept;
+    if (this._listHref() && !kept && !CONV_HASH_RE.test(location.hash || '') && !COMPOSER_HASH_RE.test(location.hash || '')) {
+      this._leaveToList(false);
+      return;
+    }
     if (this._full && !this._swipe) {
       this._swipe = new SwipeRows(this, {
         onQuick: (id, action, el) => this._setFlags(id, action, el),
@@ -182,6 +206,7 @@ class RetinueConversations extends HTMLElement {
     if (!this._listening) {
       this._listening = true;
       this.addEventListener('retinue-back', () => this._openList());
+      this.addEventListener('retinue-about', (e) => this._setAboutOpen(!!(e.detail && e.detail.open)));
       this.addEventListener('retinue-created', (e) => this._onCreated(e.detail || {}));
       this.addEventListener('retinue-archived', (e) => this._onArchived(e.detail || {}));
       this.addEventListener('retinue-sent', () => this._changed());
@@ -263,7 +288,7 @@ class RetinueConversations extends HTMLElement {
   // otherwise the conversation opens in the mode and waits for a tap.
   _wake(mic) {
     const id = pickWakeThread(modeEntries(), Date.now());
-    const open = this.shadowRoot && this.shadowRoot.querySelector('retinue-conversation');
+    const open = this.shadowRoot && this.shadowRoot.querySelector('.content > retinue-conversation, .thread-wrap > retinue-conversation');
     if (id) {
       setContinuous(id, true);
       if (this._active === id && open) { if (mic) open.listen(); else open.render(); return; }
@@ -390,6 +415,7 @@ class RetinueConversations extends HTMLElement {
   // the default the dashboard card and agents expect.
   _listUrl() {
     if (this._archivedScope()) return `${LIST_URL}?archived=1&limit=${this._limit}`;
+    if (this._full && this._scope === 'bin') return `${LIST_URL}?bin=1`;
     if (this._full && this._scope === 'edits') return `${LIST_URL}?all=1&kind=edit`;
     if (this._full && this._scope === 'cowork') return `${LIST_URL}?all=1&kind=cowork`;
     return LIST_URL;
@@ -523,7 +549,8 @@ class RetinueConversations extends HTMLElement {
     const flags = typeof action === 'string' ? THREAD_FLAGS[action] : action;
     if (!id || !flags || this._flagging) return;
     const t0 = this._threads.find((t) => t.id === id);
-    const before = t0 ? { archived: !!t0.archived, muted: !!t0.muted } : null;
+    const before = t0 ? { archived: !!t0.archived, muted: !!t0.muted,
+      ...((t0.binned_at || 'binned' in flags) ? { binned: !!t0.binned_at } : {}) } : null;
     this._flagging = true;
     try {
       const res = await fetch(`/conversations/${encodeURIComponent(id)}/flags`, {
@@ -541,7 +568,9 @@ class RetinueConversations extends HTMLElement {
       if (t.muted && t.archived) shelf.muted(key);
       else if (t.archived) shelf.archived(key, true, t.pending ? String(t.pending_since || 'pending') : '');
       const scope = this._full ? this._scope : 'active';
-      const leaves = (scope === 'active' && t.archived) || (scope === 'archived' && !t.archived);
+      const leaves = (scope === 'active' && t.archived)
+        || (scope === 'archived' && (!t.archived || !!t.binned_at))
+        || (scope === 'bin' && !t.binned_at);
       this._threads = leaves
         ? this._threads.filter((x) => x.id !== id)
         : this._threads.map((x) => (x.id === id ? Object.assign({}, x, t) : x));
@@ -549,7 +578,8 @@ class RetinueConversations extends HTMLElement {
       this._listSig = '';
       this._partialUpdate();
       this._changed();
-      const said = { archive: 'Archived', mute: 'Muted', restore: 'Restored' }[action];
+      const said = { archive: 'Archived', mute: 'Muted', restore: 'Restored',
+        bin: 'Moved to the Bin', unbin: 'Restored' }[action];
       if (said && before) {
         offerUndo(`${said} · ${t.title || 'Conversation'}`, () => this._setFlags(id, before));
       }
@@ -584,7 +614,7 @@ class RetinueConversations extends HTMLElement {
         if (btn) {
           btn.classList.remove('confirm');
           const refused = err && err.message === '403';
-          btn.textContent = refused ? 'Delete refused' : 'Retry delete';
+          btn.textContent = refused ? 'Shred refused' : 'Retry shred';
           if (refused) btn.title = 'Deleting is accepted only from the dashboard, through its own address';
         }
       }
@@ -625,10 +655,18 @@ class RetinueConversations extends HTMLElement {
   _onArchived(detail) {
     const id = detail.id;
     const archived = !!detail.archived;
+    const binned = !!detail.binned;
     const scope = this._full ? this._scope : 'active';
-    const leaves = (scope === 'active' && archived) || (scope === 'archived' && !archived);
+    // Desk · Shelf · Bin (the thread bar's place buttons): a thread leaves
+    // the list showing when it is no longer in that list's place.
+    const leaves = (scope === 'active' && archived) || (scope === 'archived' && (!archived || binned))
+      || (scope === 'bin' && !binned);
     if (id && leaves) this._threads = this._threads.filter((t) => t.id !== id);
-    else if (id) this._threads.forEach((t) => { if (t.id === id) t.archived = archived; });
+    else if (id) {
+      this._threads.forEach((t) => {
+        if (t.id === id) { t.archived = archived; t.binned_at = binned ? (t.binned_at || new Date().toISOString()) : null; }
+      });
+    }
     this._openList();
     this._changed();
   }
@@ -718,14 +756,55 @@ class RetinueConversations extends HTMLElement {
   // pushed), going back would leave the PWA — drop the hash in place instead.
   _openList() {
     if (this._pushDepth > 0) { history.back(); return; }
+    // A thread opened from the Conversations page: back is back there, as
+    // it was left (its own history entry), rather than a second copy.
+    if (this._listHref()) { this._leaveToList(true); return; }
     if (location.hash) history.replaceState(null, '', location.pathname);
     this._showList();
   }
 
   _showList() {
+    if (this._listHref()) { this._leaveToList(false); return; }
     this._active = null;
     this._composing = false;
     this.render();
+  }
+
+  // Where the list is when it is another page's (`list-href`), or ''. Not
+  // for a list this page still keeps (_keptList).
+  _listHref() {
+    const href = this.getAttribute('list-href') || '';
+    return /^\/[^/]/.test(href) && !this._keptList() ? href : '';
+  }
+
+  // The list this page keeps by address: 'edits' or 'cowork', else ''.
+  _keptList() {
+    try {
+      const v = new URLSearchParams(location.search || '').get('list');
+      return v === 'edits' || v === 'cowork' ? v : '';
+    } catch (_e) { return ''; }
+  }
+
+  // Off to that page. `back`: the entry below this one is it (the thread
+  // was opened from there), so go back to it as it was left; otherwise the
+  // address is replaced in place — a deep link, or this page's own list.
+  _leaveToList(back) {
+    // Once on the way out, nothing more: a popstate the step back fires on
+    // its way must not navigate a second time.
+    if (this._leaving) return;
+    this._leaving = true;
+    if (this._timer) clearInterval(this._timer);
+    this._timer = null;
+    if (back && this._openedFrom(this._listHref()) && history.length > 1) { history.back(); return; }
+    location.replace(this._listHref());
+  }
+
+  _openedFrom(href) {
+    try {
+      const here = new URL(location.href);
+      const ref = new URL(document.referrer || '', here);
+      return !!document.referrer && ref.origin === here.origin && ref.pathname === href;
+    } catch (_e) { return false; }
   }
 
   _openComposer() {
@@ -798,8 +877,35 @@ class RetinueConversations extends HTMLElement {
       ? (this._listenNextMic ? ' continuous listen' : ' continuous') : '';
     this._listenNext = null;
     this._listenNextMic = false;
-    return `<retinue-conversation conversation-id="${esc(this._active)}" shelf shelf-leave minimize${listen}>` +
-      `</retinue-conversation>`;
+    // On the full page, conversations about this one can sit beside it
+    // (issue #505): the bar's "About this" shows or hides that panel, which
+    // stays shown, per device, until hidden again.
+    const about = this._full ? ` about${this._aboutOpen() ? ' about-open' : ''}` : '';
+    const panel = this._full && this._aboutOpen()
+      ? `<retinue-companions class="about-panel" parent="${esc(this._active)}"></retinue-companions>` : '';
+    return `<div class="thread-wrap${panel ? ' with-about' : ''}">` +
+      `<retinue-conversation conversation-id="${esc(this._active)}" shelf shelf-leave minimize${about}${listen}>` +
+      `</retinue-conversation>${panel}</div>`;
+  }
+
+  _aboutOpen() {
+    try { return localStorage.getItem('retinue.threads.about') === '1'; } catch (_e) { return false; }
+  }
+
+  _setAboutOpen(open) {
+    try { localStorage.setItem('retinue.threads.about', open ? '1' : '0'); } catch (_e) { /* private mode */ }
+    const wrap = this.shadowRoot && this.shadowRoot.querySelector('.thread-wrap');
+    if (!wrap) return;
+    const have = wrap.querySelector('retinue-companions');
+    if (open && !have) {
+      const el = document.createElement('retinue-companions');
+      el.className = 'about-panel';
+      el.setAttribute('parent', this._active);
+      wrap.appendChild(el);
+    } else if (!open && have) {
+      have.remove();
+    }
+    wrap.classList.toggle('with-about', open);
   }
 
   // The new-thread composer: the same element with no thread yet. Coming from
@@ -839,16 +945,26 @@ class RetinueConversations extends HTMLElement {
   // connector writes for every exchange with an outside Claude session.
   _filterHtml() {
     if (!this._full) return '';
+    // Edits and Cowork alone, where this page keeps only those (?list=):
+    // the rest is the Conversations page's.
+    if (this.getAttribute('list-href')) {
+      const tab = (scope, label) =>
+        `<button class="filter-tab${this._scope === scope ? ' on' : ''}" data-scope="${scope}">${label}</button>`;
+      return `<div class="filter">${tab('edits', 'Edits')}${tab('cowork', 'Cowork')}</div>`;
+    }
     const tab = (scope, label) =>
       `<button class="filter-tab${this._scope === scope ? ' on' : ''}" data-scope="${scope}">${label}</button>`;
-    return `<div class="filter">${tab('active', 'Active')}${tab('archived', 'Archived')}` +
-      `${tab('edits', 'Edits')}${tab('cowork', 'Cowork')}</div>`;
+    // Desk and Shelf (issue #505): the same words as the Chats page.
+    return `<div class="filter">${tab('active', 'Desk')}${tab('archived', 'Shelf')}` +
+      `${tab('edits', 'Edits')}${tab('cowork', 'Cowork')}${tab('bin', 'Bin')}</div>`;
   }
 
   _emptyHtml() {
     if (this._threads.length) return '';
     const msg = (this._full && this._scope === 'archived')
-      ? 'No archived conversations.'
+      ? 'Nothing on the shelf.'
+      : (this._full && this._scope === 'bin')
+        ? 'The Bin is empty.'
       : (this._full && this._scope === 'edits')
         ? 'No edit commands yet. Dictate or type one on a project page.'
         : (this._full && this._scope === 'cowork')
@@ -867,7 +983,7 @@ class RetinueConversations extends HTMLElement {
   // navigation row at the top of conversations.html (components/nav.js).
   _footerHtml() {
     if (this._full) return '';
-    return `<a class="all-link" href="/conversations.html">${this._allLinkLabel()}</a>`;
+    return `<a class="all-link" href="/chats.html">${this._allLinkLabel()}</a>`;
   }
 
   _allLinkLabel() {
@@ -909,19 +1025,28 @@ class RetinueConversations extends HTMLElement {
       // The full page: the tile slides over its quick action and its tray.
       // A tap reaches the thread through the gesture (it swallows the click
       // a swipe ends in), so the tile carries no data-open of its own.
-      const quick = t.archived ? 'restore' : 'archive';
+      const inBin = !!t.binned_at;
+      const quick = inBin ? 'unbin' : t.archived ? 'restore' : 'archive';
       const act = (label, set, title) =>
         `<button type="button" class="${set}" data-act="${set}" title="${title}">${label}</button>`;
-      const tray = starButtonHtml(!!t.starred, (set) => `data-act="${set}"`) + (t.archived
+      // Bin (issue #505): kept and restorable until the Shredder takes it;
+      // not for a starred thread, nor a chat's companion (it goes with its
+      // chat). Shred — erased for good — is the Bin's alone.
+      const bin = (t.starred || t.kind === 'companion') ? '' : act('Bin', 'bin',
+        `Into the Bin: kept and restorable${t.shred_at ? ` until ${esc(String(t.shred_at).slice(0, 10))}` : ''}, then shredded`);
+      const tray = inBin
+        ? act('Restore', 'unbin', 'Take this thread out of the Bin') +
+          act('Shred', 'delete', 'Erase this thread and its attachments now. What it already did stays done')
+        : starButtonHtml(!!t.starred, (set) => `data-act="${set}"`) + (t.archived
         ? act('Restore', 'restore', 'Put this thread back in the list') +
           (t.muted
             ? act('Unmute', 'unmute', 'Stay archived, but come back when something new arrives')
-            : act('Mute', 'mute', 'Keep it out of the list, even when something new arrives')) +
-          act('Delete', 'delete', 'Erase this thread and its attachments. What it already did stays done')
+            : act('Mute', 'mute', 'Keep it out of the list, even when something new arrives')) + bin
         : act('Archive', 'archive', 'Out of the list until something new arrives') +
-          act('Mute', 'mute', 'Out of the list, and something new does not bring it back'));
+          act('Mute', 'mute', 'Out of the list, and something new does not bring it back') + bin);
+      const QUICK = { archive: 'Archive', restore: 'Restore', unbin: 'Restore' };
       return `<div class="swipe" data-id="${esc(t.id)}" data-quick="${quick}">` +
-        `<div class="quick ${quick}" aria-hidden="true">${quick === 'archive' ? 'Archive' : 'Restore'}</div>` +
+        `<div class="quick ${quick}" aria-hidden="true">${QUICK[quick]}</div>` +
         `<div class="tray">${tray}</div>` +
         `<button type="button" class="tab row${t.unread ? ' unread' : ''}" draggable="false">${inner}</button>` +
         `</div>`;
@@ -968,6 +1093,18 @@ const CSS = `
   .content { flex: 1; min-height: 0; display: flex; flex-direction: column; }
   /* The open conversation fills the card; it lays itself out inside. */
   retinue-conversation { flex: 1; min-height: 0; }
+  /* The open thread, and beside it the conversations about it (issue #505):
+     a second column on a wide screen; on a phone the panel takes the lower
+     part of the page under the thread. */
+  .thread-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; }
+  .thread-wrap > retinue-conversation { flex: 1 1 auto; min-height: 0; }
+  .about-panel { flex: 0 0 45%; min-height: 0; border-top: 1px solid var(--line, rgba(231, 235, 242, .08));
+                 padding-top: 8px; }
+  @media (min-width: 900px) {
+    .thread-wrap.with-about { flex-direction: row; }
+    .about-panel { flex: 0 0 clamp(300px, 32vw, 440px); border-top: 0; padding-top: 0;
+                   border-left: 1px solid var(--line, rgba(231, 235, 242, .08)); padding-left: 10px; }
+  }
 
   /* ── List view ─────────────────────────────────────────────────────────── */
   /* On phones the PAGE is the scroller (see styles.css), so .tabs must NOT be

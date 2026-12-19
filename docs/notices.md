@@ -47,7 +47,7 @@ along these lines:
 > chat id>`), then give the mail the triage word *delete* with the core fact as
 > the note, and a verdict of importance 1.
 
-The arrival turn does exactly that. The mail shows on the Chats page's Triage
+The arrival turn does exactly that. The mail shows on the Conversations page's Triage
 list under *delete*, with the one line beside it. The board has the fact. The
 user clears both whenever they like. `--ref` makes `add` idempotent, so a
 turn that runs twice files the notice once.

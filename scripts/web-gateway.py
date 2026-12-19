@@ -35,6 +35,11 @@ Conversation tabs (dashboard chat threads, distinct from the per-day log):
                                          (thread_index.py), rows built from the
                                          thread files; the files alone when the
                                          store cannot answer.
+  GET  /conversations?bin=1          -> the threads in the Bin (issue #505),
+                                         each with binned_at and shred_at.
+                                         THREAD_BIN_OPEN_HOURS (6) after
+                                         binning, an agent's message to one
+                                         answers 409 {closed: true}.
   GET  /conversations/<id>            -> full thread {id,title,messages,...}
   POST /conversations                 -> open a new thread (body {message};
                                          optional kind: "chat"|"edit", project:
@@ -47,6 +52,18 @@ Projects (dashboard project pages):
   POST /projects/item                 -> save an edited project file (body
                                          {id, content, base_sha}); 409 + current
                                          content on a concurrent change.
+  POST /projects/place                -> bin, restore or shred a project (body
+                                         {id, action: bin|unbin|shred}; issue
+                                         #505). The user's act: same origin,
+                                         through the reverse proxy only.
+                                         Also shelve | desk (the Shelf),
+                                         keep (an agent's Bin proposal) and
+                                         undo {fields} (what one answered as
+                                         `previous`).
+  GET  /projects?shelf=1&bin=1        -> adds `shelf` (paused and done
+                                         projects) and `bin` (binned ones);
+                                         every item carries place and
+                                         shelf_reason (project_places.py).
   POST /conversations/<id>/messages   -> user reply (body {message}); async reply.
   POST /conversations/<id>/read       -> clear the thread's unread flag.
   GET  /acp  (WebSocket)              -> the ACP endpoint: an outside ACP client
@@ -366,10 +383,13 @@ Messenger chats (the deterministic chat mirror; see scripts/chat_state.py):
   POST /contacts                      -> create a contact: {chamber, name,
                                          handles: [{channel, handle}],
                                          sphere?, tags?, importance?,
-                                         permits?, vip?, instruction?}.
+                                         permits?, vip?, instruction?,
+                                         instruction_timing?}.
   POST /contacts/<id>                 -> change one: {name?, sphere?, tags?,
                                          importance?, permits?: [mode], vip?,
                                          instruction? ("" removes it),
+                                         instruction_timing? ("arrival" |
+                                         "sweep"; null: none filed),
                                          add?: [handle], remove?: [handle]}.
   POST /chats/<id>/delete             -> erase the chat for good: its ledger
                                          records and media (via every inbox
@@ -422,6 +442,20 @@ Messenger chats (the deterministic chat mirror; see scripts/chat_state.py):
                                          only reconciled (nothing read; the
                                          draft cleared only where it still
                                          holds that press's words).
+  GET  /conversations/<id>/companion  -> a thread's side panel (issue #505):
+                                         {companion, companions_closed}.
+  POST /conversations/<id>/companion  -> mint its open companion {id}; with
+                                         /close or /open {id}: as on a chat.
+  POST /chats/<id>/expect             -> body {days: 1..365 | null}: expect an
+                                         answer to the user's own last message
+                                         within that many days (issue #505);
+                                         {id, expect_by, list_group}.
+  POST /chats/<id>/companion/close    -> the side panel's cross (issue #505):
+                                         the open companion is closed to its
+                                         summary line (or goes, if empty);
+                                         answers {companion, companions_closed}.
+  POST /chats/<id>/companion/open     -> body {id}: a closed companion is the
+                                         open one again, the open one closed.
   POST /chats/<id>/companion          -> {"id"} the chat's companion thread —
                                          the conversation where the user works
                                          out a reply with Ara. Creates it on
@@ -548,6 +582,7 @@ from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
+from concurrent.futures import ThreadPoolExecutor
 from markdown_it import MarkdownIt
 from requester_identity import normalize_requester_identity
 import attention as attention_policy
@@ -562,12 +597,15 @@ import claude_auth
 import agent_models
 import content_policy
 import chat_state as chat_state_mod
+import chat_rules
+import chat_sweep
 import chat_triage
 import contacts as contacts_mod
 import dictation_vocabulary
 import email_client as ec
 import send_origin
 import inbound_store
+import project_places
 import session_env
 import shell_actions
 import shell_health_sync
@@ -1596,6 +1634,15 @@ CHAT_LIST_STALE_SECONDS = float(os.environ.get("CHAT_LIST_STALE_SECONDS", "600")
 # the gateways hold it. Unset, deletion is refused (503) rather than falling
 # back to the send token.
 CHAT_ERASE_TOKEN = os.environ.get("CHAT_ERASE_TOKEN", "").strip()
+# The Bin's grace period (issue #505): a chat binned this many days ago is
+# erased by the Shredder (_bin_shred_due). 0 keeps binned chats for good.
+CHAT_BIN_DAYS = max(0.0, float(os.environ.get("CHAT_BIN_DAYS", "30") or 0))
+# How long after binning a dashboard thread an agent may still write into it
+# (issue #505): long enough for the reply to what the user asked just before
+# binning it ("cancel the subscription" — "done, mail sent"); after that, news
+# on the subject is a new thread, never a message nobody will see in the Bin
+# (_conv_bin_closed). 0 closes a binned thread to agents at once.
+THREAD_BIN_OPEN_HOURS = max(0.0, float(os.environ.get("THREAD_BIN_OPEN_HOURS", "6") or 0))
 CHAT_DELETE_TOMBSTONE_SECONDS = float(
     os.environ.get("CHAT_DELETE_TOMBSTONE_SECONDS", str(CHAT_LIST_STALE_SECONDS + 300)))
 # The whole of one list rebuild — heads, records, unread counts, several
@@ -1754,6 +1801,9 @@ _CONV_ARCHIVE_RE = re.compile(r"^/conversations/([0-9a-f]{32})/archive/?$")
 _CONV_UNARCHIVE_RE = re.compile(r"^/conversations/([0-9a-f]{32})/unarchive/?$")
 _CONV_FLAGS_RE = re.compile(r"^/conversations/([0-9a-f]{32})/flags/?$")
 _CONV_DELETE_RE = re.compile(r"^/conversations/([0-9a-f]{32})/delete/?$")
+# A conversation's companions (issue #505): GET the panel, POST to mint the
+# open one, …/close and …/open {id} as on a chat.
+_CONV_COMPANION_RE = re.compile(r"^/conversations/([0-9a-f]{32})/companion(?:/(close|open))?/?$")
 _CONV_MODEL_RE = re.compile(r"^/conversations/([0-9a-f]{32})/model/?$")
 _CONV_PERMISSION_RE = re.compile(r"^/conversations/([0-9a-f]{32})/permission/?$")
 _CONV_SHELL_OUTCOME_RE = re.compile(
@@ -3134,6 +3184,9 @@ def _conv_summary(conv: dict) -> dict:
         # The user's mark: the thread sorts above the rest of whichever list
         # it is in. Nothing else — not its attention, not its push.
         "starred": bool(conv.get("starred")),
+        # In the Bin since (issue #505), and when the Shredder erases it.
+        "binned_at": conv.get("binned_at") or None,
+        "shred_at": _bin_shred_at(conv.get("binned_at")),
         "pending": bool(conv.get("pending")),
         "pending_since": conv.get("pending_since"),
         "pending_status": conv.get("pending_status"),
@@ -3153,6 +3206,8 @@ def _list_convs(scope: str = "active", kind: str = "chat",
         and the existing API consumers expect.
       - "archived": only archived threads — for the dedicated all-conversations
         view's archive filter.
+      - "bin":      only threads in the Bin (issue #505), which "archived"
+        leaves out.
       - "all":      every thread regardless of archive state.
 
     `kind` filters by thread kind:
@@ -3176,9 +3231,12 @@ def _list_convs(scope: str = "active", kind: str = "chat",
         if conv is None:
             continue
         archived = bool(conv.get("archived"))
+        binned = bool(conv.get("binned_at"))
         if scope == "active" and archived:
             continue
-        if scope == "archived" and not archived:
+        if scope == "archived" and (not archived or binned):
+            continue
+        if scope == "bin" and not binned:
             continue
         conv_kind = conv.get("kind") or "chat"
         if kind != "all" and conv_kind != kind:
@@ -3241,7 +3299,7 @@ def _archived_page(kind: str = "chat", limit: int = ARCHIVED_PAGE_DEFAULT,
                 continue
             seen.add(cid)
             conv = _load_conv(cid)
-            if conv is None or not conv.get("archived"):
+            if conv is None or not conv.get("archived") or conv.get("binned_at"):
                 continue
             if kind != "all" and (conv.get("kind") or "chat") != kind:
                 continue
@@ -3880,6 +3938,7 @@ def _new_conv(initiator: str, owner: str, title: str | None,
               agent: str | None = None,
               context: str | None = None,
               chat: str | None = None,
+              parent: str | None = None,
               via_edge: bool = False,
               shell_health_sync_id: str | None = None) -> dict:
     now = datetime.now(timezone.utc).isoformat()
@@ -3928,6 +3987,9 @@ def _new_conv(initiator: str, owner: str, title: str | None,
             conv["project_title"] = project_title
     if chat:
         conv["chat"] = chat
+    if parent:
+        # A conversation's companion (issue #505): the thread it is about.
+        conv["parent"] = parent
     # Persist a validated model choice on the thread; None (the default) is left
     # unset so existing threads keep behaving exactly as before.
     valid_model = _valid_model_id(model)
@@ -4077,7 +4139,13 @@ def _conv_add_message(cid: str, role: str, text: str, *,
             message["arrival"] = True
         conv.setdefault("messages", []).append(message)
         conv["updated"] = now
-        if wake and conv.get("archived") and not conv.get("muted"):
+        if conv.get("binned_at"):
+            # A thread in the Bin (issue #505) stays there whatever an agent
+            # files into it; the user writing in it takes it out — onto the
+            # Shelf, archived as before, no longer due for the Shredder.
+            if role == "user":
+                conv["binned_at"] = None
+        elif wake and conv.get("archived") and not conv.get("muted"):
             conv["archived"] = False
         if unread is not None:
             conv["unread"] = unread
@@ -5048,6 +5116,171 @@ def _conv_mail_send_note(chat_id: str, doc: dict) -> list[str]:
     return lines
 
 
+# The companion side panel (issue #505): the user closes a companion with its
+# cross, and it collapses to one summary line above the open one. Ara writes
+# that line as the last line of every companion reply, where it costs no
+# extra model call; the gateway takes it off the reply (_companion_summary_take)
+# and keeps it on the thread as `summary`. A thread with none yet shows its
+# first question (_companion_summary).
+COMPANION_SUMMARY_NOTE = (
+    "End every reply in this thread with one last line of its own, "
+    "[[summary: …]] — at most twelve words saying what this conversation "
+    "with the user is about so far, in the user's language (e.g. "
+    "[[summary: Reply to the invoice reminder, asked for a later date]]). "
+    "It is not shown in your reply: it becomes the line this conversation "
+    "collapses to when the user closes it.")
+_COMPANION_SUMMARY_RE = re.compile(r"\n?[ \t]*\[\[\s*summary\s*:\s*([^\]\n]{1,300}?)\s*\]\][ \t]*\s*$",
+                                   re.IGNORECASE)
+COMPANION_SUMMARY_MAX = 120
+
+
+def _companion_summary_take(reply: str) -> tuple[str, str | None]:
+    """``(reply without its summary line, the summary or None)``."""
+    m = _COMPANION_SUMMARY_RE.search(reply or "")
+    if m is None:
+        return reply, None
+    summary = " ".join(m.group(1).split())[:COMPANION_SUMMARY_MAX]
+    return reply[:m.start()].rstrip(), summary or None
+
+
+def _companion_summary(conv: dict) -> str:
+    """The line a closed companion collapses to: Ara's latest summary, else
+    the user's first question there, else the thread's title."""
+    if conv.get("summary"):
+        return str(conv["summary"])
+    for m in conv.get("messages") or []:
+        if m.get("role") == "user" and str(m.get("text") or "").strip():
+            text = " ".join(str(m["text"]).split())
+            return text if len(text) <= COMPANION_SUMMARY_MAX else text[:COMPANION_SUMMARY_MAX - 1] + "…"
+    return str(conv.get("title") or "")
+
+
+def _conv_has_exchange(conv: dict | None) -> bool:
+    """Whether a companion holds anything but its opening line: a message of
+    the user's or a reply. An empty one is not kept when closed."""
+    msgs = (conv or {}).get("messages") or []
+    return any(m.get("role") in ("user", "assistant") for m in msgs) or len(msgs) > 1
+
+
+# A conversation with Ara has companions too (issue #505, step 4b): the place
+# for a meta question about it — "why did you propose that?", "why did that
+# take so long?" — beside it rather than in it. The thread holds them as a
+# chat's state does (`companion`, `companions_closed`); a companion names its
+# thread as `parent`.
+THREAD_COMPANION_TAIL = int(os.environ.get("THREAD_COMPANION_TAIL", "30"))
+THREAD_COMPANION_BYTES = int(os.environ.get("THREAD_COMPANION_BYTES", "24000"))
+
+
+def _conv_parent_note(conv: dict) -> str:
+    """Context for a thread's companion: the conversation it is about, its
+    newest messages with their times, and where its turns' traces are —
+    what a question about how it went needs and the transcript of the
+    companion itself does not carry."""
+    pid = str(conv.get("parent") or "")
+    parent = _load_conv(pid) if _CONV_ID_RE.fullmatch(pid) else None
+    if parent is None:
+        return ("\n\n[Context: this is a side conversation about another "
+                "conversation with the user, which is gone.]\n\n" + COMPANION_SUMMARY_NOTE)
+    messages = parent.get("messages") or []
+    shown = messages[-THREAD_COMPANION_TAIL:]
+    lines = []
+    for m in shown:
+        text = " ".join(str(m.get("text") or "").split())
+        lines.append(f"  {m.get('ts') or ''} {_CONV_ROLE_LABEL.get(m.get('role'), m.get('role'))}: {text}")
+    block = "\n".join(lines)
+    raw = block.encode("utf-8")
+    if len(raw) > THREAD_COMPANION_BYTES:
+        block = "[…older part cut]\n" + raw[-THREAD_COMPANION_BYTES:].decode("utf-8", "ignore")
+    head = (f"This is a side conversation with the user about another conversation "
+            f"of yours with them, \"{_prompt_escape(parent.get('title') or '', quote=False)}\" "
+            f"(thread {pid}). The user asks here about that conversation itself — why "
+            "you proposed something, why something took as long as it did, what you "
+            "did — so answer about it, honestly, from the record. Its "
+            f"{len(shown)} most recent messages, oldest first, with their times"
+            + (" (a cap: older ones exist)" if len(messages) > len(shown) else "") + ":")
+    where = ("Its turns are logged under "
+             f"{CONVERSATION_DIR}/ (the conversation log, by thread id {pid}); "
+             "the memory store and the life store hold what was filed or decided. "
+             "Do not continue that conversation's task here unless the user asks: "
+             "a change to it belongs in that thread.")
+    return ("\n\n[Context: " + head + "\n<thread_messages>\n" + block +
+            "\n</thread_messages>\n\n" + where + "\n\n" + COMPANION_SUMMARY_NOTE + "]")
+
+
+def _delete_thread_with_companions(cid: str, conv: dict) -> None:
+    """The user's delete of a thread (tombstoned, 410 for good), and of the
+    companions about it, which go with it."""
+    _delete_conversation(cid, by_user=True)
+    for comp in [conv.get("companion"), *(conv.get("companions_closed") or [])]:
+        if comp and _CONV_ID_RE.fullmatch(str(comp)):
+            _delete_conversation(str(comp))
+
+
+def _thread_companion(pid: str) -> tuple[str, bool]:
+    """The open companion of thread ``pid``, created on first ask:
+    ``(id, created)``. Raises LookupError for a thread that is not there or
+    is itself a companion (one level only)."""
+    with _companion_lock:
+        with _conversations_lock:
+            parent = _load_conv(pid)
+        if parent is None or (parent.get("kind") or "chat") == "companion":
+            raise LookupError("no such conversation")
+        existing = parent.get("companion")
+        if existing and _load_conv(str(existing)) is not None:
+            return str(existing), False
+        title = parent.get("title") or "conversation"
+        conv = _new_conv("user", DEFAULT_SESSION_KEY, f"About: {title}", "agent",
+                         "Ask me here about that conversation — why I proposed something, "
+                         "what took how long, what I did. It stays beside it.",
+                         kind="companion", parent=pid)
+        _conv_set_flags(pid, companion=conv["id"])
+        return conv["id"], True
+
+
+def _thread_companion_place(pid: str, target: str | None) -> tuple[int, dict]:
+    """The thread's side panel: close its open companion (``target`` None)
+    or open a closed one; the same rules as a chat's
+    (_handle_chat_companion_place)."""
+    with _companion_lock:
+        with _conversations_lock:
+            parent = _load_conv(pid)
+        if parent is None:
+            return 404, {"error": "no such conversation"}
+        closed = list(parent.get("companions_closed") or [])
+        if target is not None:
+            if target not in closed:
+                return 409, {"error": "not a closed companion of this conversation"}
+            if _load_conv(target) is None:
+                _conv_set_flags(pid, companions_closed=[c for c in closed if c != target])
+                return 409, {"error": "that conversation is gone"}
+        was = parent.get("companion")
+        was_conv = _load_conv(str(was)) if was else None
+        keep = _conv_has_exchange(was_conv)
+        closed = [c for c in closed if c not in (target, was)]
+        if was and was != target and keep:
+            closed.insert(0, was)
+        doc = _conv_set_flags(pid, companion=target or None, companions_closed=closed) or {}
+        if was_conv is not None and not keep:
+            _delete_conversation(str(was))
+    return 200, {"companion": doc.get("companion"),
+                 "companions_closed": _chat_companions_closed(doc)}
+
+
+def _chat_companions_closed(doc: dict) -> list[dict]:
+    """The chat's closed companions, most recently closed first, as the side
+    panel lists them: ``[{id, summary, updated, unread}]``; threads that are
+    gone are left out."""
+    out = []
+    for cid in doc.get("companions_closed") or []:
+        conv = _load_conv(str(cid))
+        if conv is None:
+            continue
+        out.append({"id": conv["id"], "summary": _companion_summary(conv),
+                    "updated": conv.get("updated"), "unread": bool(conv.get("unread")),
+                    "pending": bool(conv.get("pending"))})
+    return out
+
+
 def _conv_chat_note(conv: dict) -> str:
     """Context block for a messenger chat's companion thread.
 
@@ -5078,7 +5311,7 @@ def _conv_chat_note(conv: dict) -> str:
     and by nothing else."""
     chat_id = conv.get("chat")
     if not chat_id:
-        return ""
+        return _conv_parent_note(conv) if conv.get("parent") else ""
     parts = chat_state_mod.split_chat_id(chat_id)
     channel, key = parts if parts else ("", chat_id)
     doc = _CHAT_STATE.get(chat_id)
@@ -5233,6 +5466,7 @@ def _conv_chat_note(conv: dict) -> str:
         # A mail thread has an outbound path of its own; what follows for a
         # messenger chat — no send at all, and why — is not true of it.
         lines.extend(_conv_mail_send_note(chat_id, doc))
+        lines.append(COMPANION_SUMMARY_NOTE)
         return "\n\n[Context: " + "\n\n".join(lines) + "]"
     lines.append(
         "You do not send, under any circumstances, and this is not a "
@@ -5255,6 +5489,7 @@ def _conv_chat_note(conv: dict) -> str:
         "briefings to the owner. This chat has exactly one correct outbound "
         "path and it is the user's press on the draft you staged."
     )
+    lines.append(COMPANION_SUMMARY_NOTE)
     return "\n\n[Context: " + "\n\n".join(lines) + "]"
 
 
@@ -5652,6 +5887,11 @@ def _conv_worker(cid: str, session_key: str, *, arrival: str | None = None,
             with _state_lock:
                 _reset_session_keys.discard(session_key)
         return False
+    summary = None
+    if (_load_conv(cid) or {}).get("kind") == "companion":
+        reply, summary = _companion_summary_take(reply)
+        if summary:
+            _conv_set_flags(cid, summary=summary)
     conv = _conv_add_message(cid, "assistant", reply, unread=True,
                              pending=bool(still_running),
                              stored_attachments=reply_atts,
@@ -8805,7 +9045,7 @@ _OWNER_ACTOR = os.environ.get("RETINUE_OWNER_ACTOR", "").strip() or "urn:retinue
 _PROJECTS_SPARQL = """
 PREFIX k: <%s>
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
-SELECT ?p ?title ?actor ?next ?since ?expected ?status
+SELECT ?p ?g ?title ?actor ?next ?since ?expected ?status
        ?importance ?sphere ?tag ?kind ?nextDue ?remindBefore WHERE {
   GRAPH ?g {
     ?p rdf:type k:Project .
@@ -8825,6 +9065,7 @@ SELECT ?p ?title ?actor ?next ?since ?expected ?status
   }
   FILTER (!BOUND(?paused) || ?paused = false)
   FILTER (!BOUND(?status) || ?status != "done")
+  FILTER NOT EXISTS { GRAPH ?g { ?p k:binnedAt ?binned } }
 } ORDER BY ?title
 """ % _KB
 # The attention properties (importance / sphere / tag / kind, and the wake
@@ -9075,6 +9316,9 @@ def _fetch_project_rows() -> list[dict]:
                 "kind": val("kind"),
                 "next_due": val("nextDue"),
                 "remind_before": val("remindBefore"),
+                # The source file's graph: where the project page and the
+                # place (issue #505) read the frontmatter itself.
+                "graph": val("g"),
             }
         tag = val("tag")
         if tag and tag not in row["tags"]:
@@ -9082,12 +9326,17 @@ def _fetch_project_rows() -> list[dict]:
     return list(rows.values())
 
 
-def _fetch_projects() -> dict:
+def _fetch_projects(*, places: bool = False, shelf: bool = False, bin_: bool = False) -> dict:
     """Query the life store and shape the result into the card's JSON. Returns
     {"generated": iso, "mine": [...], "waiting": [...]} on success. Raises on any
-    transport/parse error so the caller can surface an honest 502."""
+    transport/parse error so the caller can surface an honest 502.
+
+    ``places`` adds each item's Desk/Shelf place (issue #505,
+    _fetch_projects_places), ``shelf`` and ``bin`` the lists the card leaves
+    out; mine and waiting stay what they were."""
     mine, waiting = [], []
-    for row in _fetch_project_rows():
+    rows = _fetch_project_rows()
+    for row in rows:
         pid = row["id"]
         actor = row["actor"]
         item = {
@@ -9105,11 +9354,21 @@ def _fetch_projects() -> dict:
 
     mine.sort(key=lambda i: i["title"].lower())
     waiting.sort(key=lambda i: i["title"].lower())
-    return {
+    payload = {
         "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "mine": mine,
         "waiting": waiting,
     }
+    if shelf or bin_:
+        payload = _fetch_projects_places(payload, rows, shelf=shelf, bin_=bin_)
+    elif places:
+        # Only additive fields for the card: whatever goes wrong with them,
+        # the card gets what it always got.
+        try:
+            payload = _fetch_projects_places(payload, rows, shelf=False, bin_=False)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[web-gateway] projects: places unknown ({exc})", flush=True)
+    return payload
 
 
 # ── Project detail: URI -> source file, read and write ───────────────────────
@@ -9167,12 +9426,15 @@ def _project_item_payload(pid: str) -> dict | None:
         raw = full.read_bytes()
     except OSError:
         return None
+    markdown = raw.decode("utf-8", errors="replace")
     return {
         "id": pid,
         "title": title,
         "path": rel,
-        "markdown": raw.decode("utf-8", errors="replace"),
+        "markdown": markdown,
         "sha256": hashlib.sha256(raw).hexdigest(),
+        # Desk, Shelf or Bin, and why (issue #505): the page's place control.
+        "place": _project_item_place(markdown),
     }
 
 
@@ -9234,6 +9496,455 @@ def _write_project_file(pid: str, content: str, base_sha: str | None) -> tuple[i
                      name=f"project-commit-{rel.rsplit('/', 1)[-1]}",
                      daemon=True).start()
     return 200, {"ok": True, "sha256": hashlib.sha256(data).hexdigest()}
+
+
+_FM_BLOCK_RE = re.compile(r"\A---\n(.*?)\n---[ \t]*(\n|\Z)", re.DOTALL)
+
+
+def _frontmatter_set(markdown: str, key: str, value: str | None) -> str | None:
+    """``markdown`` with the frontmatter ``key`` set to ``value`` (None
+    removes it); None where the file has no frontmatter block."""
+    m = _FM_BLOCK_RE.match(markdown)
+    if m is None:
+        return None
+    lines = [ln for ln in m.group(1).split("\n")
+             if not re.match(rf"^{re.escape(key)}:", ln)]
+    if value is not None:
+        lines.append(f"{key}: {value}")
+    return "---\n" + "\n".join(lines) + "\n---" + m.group(2) + markdown[m.end():]
+
+
+def _project_place(pid: str, action: str, fields: dict | None = None) -> tuple[int, dict]:
+    """Bin, restore or shred one project (issue #505); ``(status, body)``.
+
+    ``bin`` writes ``binned_at`` into its frontmatter (indexed as
+    ``kb:binnedAt``: off every list and sweep), ``unbin`` removes it, both
+    through the editor's own write and commit. ``shred`` deletes the file
+    with a commit — its content stays in the chamber's git history, which
+    the answer says (``history``)."""
+    src = _resolve_project_source(pid)
+    if src is None:
+        return 404, {"error": "unknown project"}
+    rel, full, _title = src
+    try:
+        current = full.read_text(encoding="utf-8")
+    except OSError:
+        return 404, {"error": "project file unreadable"}
+    if action in _PROJECT_PLACE_MORE:
+        return _project_place_more(pid, action, current, fields)
+    if action == "shred":
+        chamber = CHAMBERS_DIR / rel.split("/", 1)[0]
+        inner = str(full.relative_to(chamber))
+        # The projects that link to it get a note on their log, so their
+        # link does not dangle silently — planned now, written only once the
+        # file is gone (a failed delete notes nothing).
+        planned = _project_shred_link_notes(pid, rel)
+        try:
+            full.unlink()
+        except OSError as exc:
+            return 500, {"error": f"the project file could not be deleted ({exc})"}
+        noted = _project_shred_write_notes(planned)
+        def commit() -> None:
+            try:
+                subprocess.run(["git", "-C", str(chamber), "rm", "--cached", "--quiet",
+                                "--ignore-unmatch", inner], check=True, capture_output=True, timeout=60)
+                subprocess.run(["git", "-C", str(chamber), "commit", "-m",
+                                f"chore(projects): shred {inner} via dashboard", "--", inner],
+                               check=True, capture_output=True, timeout=60)
+                subprocess.run(["git", "-C", str(chamber), "push"],
+                               check=True, capture_output=True, timeout=120)
+            except (subprocess.SubprocessError, OSError) as exc:
+                print(f"[web-gateway] project shred commit failed for {rel}: {exc}", flush=True)
+            # (The notes are committed by the editor's write that made them.)
+        threading.Thread(target=commit, name="project-shred", daemon=True).start()
+        _attention_projects_cache_invalidate()
+        body = {"id": pid, "shredded": True, "history": True}
+        if noted:
+            body["noted"] = noted
+        return 200, body
+    stamp = (datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+             if action == "bin" else None)
+    changed = _frontmatter_set(current, "binned_at", stamp)
+    before = project_places.read_frontmatter(current)
+    previous = {"binned_at": before.get("binned_at") or None}
+    if changed is not None and action == "bin":
+        # Binning settles an agent's Bin proposal (Undo puts it back).
+        changed = project_places.frontmatter_update(
+            changed, dict.fromkeys(project_places.BIN_PROPOSAL_KEYS)) or changed
+        previous.update({k: before[k] for k in project_places.BIN_PROPOSAL_KEYS
+                         if isinstance(before.get(k), str) and before[k]})
+    if changed is None:
+        return 409, {"error": "the project file has no frontmatter"}
+    status, body = _write_project_file(pid, changed, None)
+    if status != 200:
+        return status, body
+    _attention_projects_cache_invalidate()
+    # The place it is in now (issue #505), for the Projects page, and what
+    # the change replaced, for its Undo (action undo).
+    place = _project_item_place(changed)
+    return 200, {"id": pid, **place, "binned_at": stamp, "shred_at": _bin_shred_at(stamp),
+                 "previous": previous}
+
+
+_BINNED_PROJECTS_SPARQL = """
+PREFIX k: <%s>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+SELECT ?p ?binned WHERE { GRAPH ?g { ?p rdf:type k:Project ; k:binnedAt ?binned } }
+""" % _KB
+
+
+def _binned_projects() -> list[dict]:
+    """Every project in the Bin: ``[{id, binned_at, shred_at}]``."""
+    out = []
+    for b in _sparql_bindings(_BINNED_PROJECTS_SPARQL):
+        pid = (b.get("p") or {}).get("value") or ""
+        stamp = (b.get("binned") or {}).get("value") or ""
+        if pid:
+            out.append({"id": pid, "binned_at": stamp, "shred_at": _bin_shred_at(stamp)})
+    return out
+
+
+# ── Projects: Desk, Shelf and Bin (issue #505) ───────────────────────────────
+# A project's place is read from the frontmatter it already carries
+# (project_places.place_of): the Desk for what is the owner's or an agent's
+# move, the Shelf for what waits on someone else, rests (paused), is done, or
+# the user shelved (`shelved_at`), the Bin for `binned_at`. The project file
+# is the authority — read here, as recurring-projects.py does — so a place is
+# right the moment the user moves it and whatever a chamber's converter maps.
+# GET /projects keeps the shape the home card reads; each item only gains its
+# place. The full page asks for the rest: `?shelf=1` (the paused and done
+# projects the card leaves out) and `?bin=1` (the Bin).
+
+_PROJECT_PLACE_MORE = ("shelve", "desk", "keep", "undo")
+# What a place action may change, and so what its Undo may write back.
+_PROJECT_PLACE_KEYS = frozenset({"shelved_at", "binned_at", "paused", "resolved", "status",
+                                 "current_actor", *project_places.BIN_PROPOSAL_KEYS})
+# Whether the deployment names its owner (RETINUE_OWNER_ACTOR), rather than
+# the placeholder _OWNER_ACTOR falls back to.
+_OWNER_ACTOR_SET = bool(os.environ.get("RETINUE_OWNER_ACTOR", "").strip())
+
+_PROJECTS_ALL_SPARQL = """
+PREFIX k: <%s>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+SELECT ?p ?g ?title ?actor ?next ?since ?expected WHERE {
+  GRAPH ?g {
+    ?p rdf:type k:Project .
+    OPTIONAL { ?p k:title ?title }
+    OPTIONAL { ?p k:currentActor ?actor }
+    OPTIONAL { ?p k:currentNextAction ?next }
+    OPTIONAL { ?p k:waitingSince ?since }
+    OPTIONAL { ?p k:expectedBy ?expected }
+  }
+} ORDER BY ?title
+""" % _KB
+
+_AI_AGENTS_SPARQL = """
+PREFIX k: <%s>
+SELECT DISTINCT ?a WHERE { ?a a k:AiAgent }
+""" % _KB
+_AI_AGENTS_CACHE_SECONDS = 300.0
+_ai_agents_cache: dict = {"at": 0.0, "agents": None}
+
+
+def _ai_agents() -> frozenset:
+    """The actor IRIs typed kb:AiAgent (discover-agents.py), cached a few
+    minutes; the last known set — or none — while the store cannot answer."""
+    cached = _ai_agents_cache["agents"]
+    if cached is not None and time.monotonic() - _ai_agents_cache["at"] <= _AI_AGENTS_CACHE_SECONDS:
+        return cached
+    try:
+        agents = frozenset((b.get("a") or {}).get("value") for b in _sparql_bindings(_AI_AGENTS_SPARQL))
+    except Exception as exc:  # noqa: BLE001 — the store is down: keep what we knew
+        print(f"[web-gateway] projects: AI agents unknown ({exc})", flush=True)
+        return cached or frozenset()
+    _ai_agents_cache.update(at=time.monotonic(), agents=agents - {None})
+    return _ai_agents_cache["agents"]
+
+
+def _project_graph_file(graph: str | None) -> tuple[str, Path] | None:
+    """A project's named graph as ``(relative path, file)`` under the chambers,
+    or None — the same guard _resolve_project_source applies."""
+    graph = graph or ""
+    if not graph.startswith(QLEVER_GRAPH_BASE):
+        return None
+    rel = graph[len(QLEVER_GRAPH_BASE):].lstrip("/")
+    base = CHAMBERS_DIR.resolve()
+    full = (base / rel).resolve()
+    if base == full or base not in full.parents:
+        return None
+    return rel, full
+
+
+def _project_file_frontmatter(graph: str | None) -> dict | None:
+    """The frontmatter of the file behind ``graph``; None when unreadable."""
+    found = _project_graph_file(graph)
+    if found is None:
+        return None
+    try:
+        return project_places.read_frontmatter(found[1].read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _project_local_today():
+    return datetime.now(_display_tz()).date()
+
+
+def _project_place_info(row: dict, fm: dict | None, agents, today) -> dict:
+    """The place fields an item of GET /projects carries: ``place``,
+    ``shelf_reason``, ``until``, ``actor_kind``, the Bin's stamps and an
+    agent's ``bin_proposal`` — from the file's frontmatter, or from the
+    store's row where the file cannot be read."""
+    if fm is None:
+        p = {"actor": row.get("actor"), "expected_by": row.get("expected"),
+             "next_due": row.get("next_due"), "remind_before": row.get("remind_before")}
+    else:
+        p = project_places.place_fields(fm)
+    where = project_places.place_of(p, owner=_OWNER_ACTOR, agents=agents, today=today)
+    info = {"place": where["place"], "shelf_reason": where["shelf_reason"], "until": where["until"],
+            "actor_kind": where["actor_kind"]}
+    if where["place"] == "bin":
+        info["binned_at"] = p.get("binned_at")
+        info["shred_at"] = _bin_shred_at(p.get("binned_at"))
+    proposal = project_places.bin_proposal(fm or {})
+    if proposal:
+        info["bin_proposal"] = proposal
+    return info
+
+
+def _project_list_item(row: dict, info: dict) -> dict:
+    actor = row.get("actor")
+    item = {"id": row["id"], "title": row["title"], "next": row.get("next"),
+            "expected": row.get("expected"), **info}
+    if actor and info.get("actor_kind") != "owner":
+        item["waitingOn"] = _humanize_slug(actor)
+        item["since"] = row.get("since")
+    return item
+
+
+def _fetch_projects_places(payload: dict, rows: list[dict], *, shelf: bool, bin_: bool) -> dict:
+    """``payload`` (the card's mine/waiting) with every item's place, and —
+    asked for — ``shelf`` (the Shelf's projects mine/waiting leave out:
+    paused, done) and ``bin`` (every project in the Bin)."""
+    agents = _ai_agents()
+    today = _project_local_today()
+    by_id = {}
+    for row in rows:
+        by_id[row["id"]] = _project_place_info(row, _project_file_frontmatter(row.get("graph")),
+                                               agents, today)
+    for group in ("mine", "waiting"):
+        for item in payload[group]:
+            item.update(by_id.get(item["id"]) or {})
+    if not (shelf or bin_):
+        return payload
+    extra_shelf, in_bin = [], []
+    if bin_:
+        in_bin = [i for g in ("mine", "waiting") for i in payload[g] if i.get("place") == "bin"]
+    seen = set(by_id)
+    for b in _sparql_bindings(_PROJECTS_ALL_SPARQL):
+        def val(key, b=b):
+            cell = b.get(key)
+            return cell.get("value") if cell else None
+        pid = val("p") or ""
+        if not pid or pid in seen:
+            continue
+        seen.add(pid)
+        row = {"id": pid, "title": val("title") or _humanize_slug(pid), "actor": val("actor"),
+               "next": val("next"), "expected": val("expected"), "since": val("since")}
+        info = _project_place_info(row, _project_file_frontmatter(val("g")), agents, today)
+        if info["place"] == "shelf" and shelf:
+            extra_shelf.append(_project_list_item(row, info))
+        elif info["place"] == "bin" and bin_:
+            in_bin.append(_project_list_item(row, info))
+    if shelf:
+        payload["shelf"] = sorted(extra_shelf, key=lambda i: i["title"].lower())
+    if bin_:
+        payload["bin"] = sorted(in_bin, key=lambda i: str(i.get("binned_at") or ""), reverse=True)
+    return payload
+
+
+def _project_undo_value_ok(value) -> bool:
+    """Whether a value an Undo writes back into a project's frontmatter is
+    one plain scalar: text of one line by every line-break rule Python knows
+    (``splitlines``: also U+2028, NEL, form feed …), no control character,
+    no YAML block-scalar indicator (``|``, ``>``) to start it, at most 200
+    characters. Anything else could write a key of its own into the file."""
+    if not isinstance(value, str) or len(value) > 200:
+        return False
+    if len(value.splitlines()) > 1:
+        return False
+    # Control characters (a trailing line break among them, which
+    # splitlines leaves one line) and the line and paragraph separators.
+    if any(unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in value):
+        return False
+    return not value.lstrip().startswith(("|", ">"))
+
+
+def _project_place_more(pid: str, action: str, current: str,
+                        fields: dict | None = None) -> tuple[int, dict]:
+    """The Shelf's half of POST /projects/place, an agent's Bin proposal
+    answered, and the Undo of either (``current``: the file as it is now).
+
+    ``shelve`` writes ``shelved_at`` (and takes the project out of the Bin):
+    the project waits on the Shelf until the user takes it back or its date
+    comes. ``desk`` takes it back whatever holds it on the Shelf — the
+    user's own shelving and the Bin cleared, a rest ended (``paused:
+    false``), a done project reopened (``resolved: false``, ``status:
+    active``), a project waiting on someone else made the owner's move — so a
+    swipe to the Desk always lands there. ``keep`` drops an agent's Bin
+    proposal. ``undo`` writes back ``fields``, what one of these answered as
+    ``previous`` (only the keys a place action changes). All through the
+    editor's own write and commit."""
+    fm = project_places.read_frontmatter(current)
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    changes: dict = {}
+    if action == "shelve":
+        changes = {"shelved_at": stamp, "binned_at": None}
+    elif action == "desk":
+        changes = {"shelved_at": None, "binned_at": None}
+        if project_places.as_bool(fm.get("paused")):
+            changes["paused"] = "false"
+        if project_places.as_bool(fm.get("resolved")):
+            changes["resolved"] = "false"
+        if str(fm.get("status") or "").strip().lower() in project_places.DONE_STATUSES:
+            changes["status"] = "active"
+        # Still waiting on someone else once the rest is cleared: on the Desk
+        # it is the owner's move. The owner's slug only where the deployment
+        # names the owner — never the placeholder, which no file means.
+        after = project_places.read_frontmatter(
+            project_places.frontmatter_update(current, changes) or current)
+        where = project_places.place_of(project_places.place_fields(after), owner=_OWNER_ACTOR,
+                                        agents=_ai_agents(), today=_project_local_today())
+        if where["shelf_reason"] == "waiting":
+            if _ai_agents_cache["agents"] is None:
+                # Whether the actor is an agent is unknown (the store is
+                # down): never take a project from an agent on a guess.
+                return 503, {"error": "the life store cannot say who the AI agents are; try again"}
+            if not _OWNER_ACTOR_SET:
+                return 409, {"error": "the project waits on someone else, and the owner's actor "
+                                      "is not configured (RETINUE_OWNER_ACTOR)"}
+            changes["current_actor"] = (
+                _OWNER_ACTOR[len(project_places.ACTOR_PREFIX):]
+                if _OWNER_ACTOR.startswith(project_places.ACTOR_PREFIX) else _OWNER_ACTOR)
+    elif action == "keep":
+        changes = dict.fromkeys(project_places.BIN_PROPOSAL_KEYS)
+    elif action == "undo":
+        if not isinstance(fields, dict) or not fields:
+            return 400, {"error": "undo needs the fields to write back"}
+        for key, value in fields.items():
+            if key not in _PROJECT_PLACE_KEYS:
+                return 400, {"error": f"{key} is not a place field"}
+            if value is not None and not _project_undo_value_ok(value):
+                return 400, {"error": f"{key} must be one line of plain text, or null"}
+        changes = dict(fields)
+    previous = {}
+    for key in changes:
+        old = fm.get(key)
+        previous[key] = old if isinstance(old, str) and old != "" else None
+    changed = project_places.frontmatter_update(current, changes)
+    if changed is None:
+        return 409, {"error": "the project file has no frontmatter"}
+    if changed != current:
+        status, body = _write_project_file(pid, changed, None)
+        if status != 200:
+            return status, body
+    _attention_projects_cache_invalidate()
+    info = _project_place_info({}, project_places.read_frontmatter(changed), _ai_agents(),
+                               _project_local_today())
+    return 200, {"id": pid, **info, "previous": previous}
+
+
+def _project_item_place(markdown: str) -> dict:
+    """The place fields of GET /projects/item (_project_place_info), with the
+    name of whoever the project waits on; {} when they cannot be worked out."""
+    try:
+        fm = project_places.read_frontmatter(markdown)
+        info = _project_place_info({}, fm, _ai_agents(), _project_local_today())
+    except Exception as exc:  # noqa: BLE001 — the page still shows the file
+        print(f"[web-gateway] project place unknown ({exc})", flush=True)
+        return {}
+    actor = project_places.actor_iri(fm.get("current_actor"))
+    if actor and info.get("actor_kind") != "owner":
+        info["waitingOn"] = _humanize_slug(actor)
+    return info
+
+
+def _project_shred_link_notes(pid: str, rel: str) -> list[tuple[str, str, str]]:
+    """Before a project is shredded: which projects link to it —
+    ``superseded_by`` or a wiki link ``[[…]]`` — and the note each one's
+    log gets, so the link does not dangle silently. Only planned here (the
+    shredded file's title is read while it is still there); nothing is
+    written until the file is gone (_project_shred_write_notes). Returns
+    ``[(project id, relative path, note line)]``; nothing when the store
+    cannot say which projects there are (the shred goes on — the links were
+    never guaranteed)."""
+    names = project_places.project_names(pid, rel)
+    try:
+        bindings = _sparql_bindings(_PROJECTS_ALL_SPARQL)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[web-gateway] project shred: linking projects unknown ({exc})", flush=True)
+        return []
+    try:
+        shredded = _project_graph_file(QLEVER_GRAPH_BASE + rel)
+        fm = project_places.read_frontmatter(shredded[1].read_text(encoding="utf-8")) if shredded else {}
+    except (OSError, UnicodeDecodeError):
+        fm = {}
+    title = fm.get("title") if isinstance(fm.get("title"), str) else ""
+    chamber = rel.split("/", 1)[0]
+    planned, done = [], set()
+    for b in bindings:
+        graph = (b.get("g") or {}).get("value")
+        other_pid = (b.get("p") or {}).get("value") or ""
+        found = _project_graph_file(graph)
+        if not other_pid or found is None or found[0] == rel or found[0] in done:
+            continue
+        other_rel, other = found
+        done.add(other_rel)
+        try:
+            text = other.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        how = project_places.links_to(text, names)
+        if not how:
+            continue
+        what = " and ".join({"superseded_by": "`superseded_by`", "link": "a link"}[h] for h in how)
+        name = sorted(names, key=len)[-1] if names else pid
+        line = (f"- {_project_local_today().isoformat()} — The project `{name}`"
+                f"{f' ({title})' if title else ''}, which this one names in {what}, was shredded "
+                f"from the Bin; the link no longer leads anywhere. Its content stays in the "
+                f"git history of the {chamber} chamber ({rel.split('/', 1)[-1]}).")
+        planned.append((other_pid, other_rel, line))
+    return planned
+
+
+def _project_shred_write_notes(planned: list[tuple[str, str, str]]) -> list[str]:
+    """After the shredded file is gone: write each planned note through the
+    editor's own write (_write_project_file: its size limit, its sha guard
+    against an edit made meanwhile — read again and tried once more — and
+    its commit). Returns the relative paths noted."""
+    noted = []
+    for other_pid, other_rel, line in planned:
+        for _attempt in range(2):
+            src = _resolve_project_source(other_pid)
+            if src is None or src[0] != other_rel:
+                status = 404
+                break
+            try:
+                raw = src[1].read_bytes()
+                text = raw.decode("utf-8")
+            except (OSError, UnicodeDecodeError):
+                status = 404
+                break
+            status, _body = _write_project_file(
+                other_pid, project_places.append_log_note(text, line),
+                hashlib.sha256(raw).hexdigest())
+            if status != 409:
+                break
+        if status == 200:
+            noted.append(other_rel)
+        else:
+            print(f"[web-gateway] project shred: no note on {other_rel} ({status})", flush=True)
+    return noted
 
 
 # ── News feed ────────────────────────────────────────────────────────────────
@@ -9302,11 +10013,19 @@ _CHAT_SEND_RE = re.compile(r"^/chats/([^/]+)/send/?$")
 _CHAT_REPLY_PREVIEW_RE = re.compile(r"^/chats/([^/]+)/reply-preview/?$")
 _CHAT_PENDING_DISMISS_RE = re.compile(r"^/chats/([^/]+)/pending/([A-Za-z0-9_-]{1,64})/dismiss/?$")
 _CHAT_COMPANION_RE = re.compile(r"^/chats/([^/]+)/companion/?$")
+_CHAT_COMPANION_PLACE_RE = re.compile(r"^/chats/([^/]+)/companion/(close|open)/?$")
+_CHAT_EXPECT_RE = re.compile(r"^/chats/([^/]+)/expect/?$")
+# How many days an "expect an answer within" may name (issue #505).
+CHAT_EXPECT_MAX_DAYS = 365
 _CHAT_CONTACT_RE = re.compile(r"^/chats/([^/]+)/contact/?$")
 _CONTACT_RE = re.compile(r"^/contacts/([^/]+)/?$")
 _INTERNAL_CHAT_DRAFT_RE = re.compile(r"^/internal/chats/([^/]+)/draft/?$")
 _INTERNAL_CHAT_VERDICT_RE = re.compile(r"^/internal/chats/([^/]+)/verdict/?$")
 _INTERNAL_CHAT_FLAGS_RE = re.compile(r"^/internal/chats/([^/]+)/flags/?$")
+# The user's rules (docs/chat-rules.md): /chats/rules[/preview] and one
+# rule's /delete and /restore — for the dashboard and, under /internal, for
+# scripts/chat-rules.py.
+_CHAT_RULES_RE = re.compile(r"^(/internal)?/chats/rules(?:/(preview)|/(r-[0-9a-f]{8,32})/(delete|restore))?/?$")
 # The media id is the gateways' token_hex(16) — 32 hex chars, path-safe by
 # construction; the slug charset matches the gateway-registry slugs.
 _CHAT_MEDIA_RE = re.compile(r"^/chats/media/([A-Za-z0-9._-]+)/([0-9a-f]{32})/?$")
@@ -10561,13 +11280,54 @@ def _chat_read_cut(doc: dict | None, row: dict | None) -> str:
     return max(chat_state_mod.read_cut(doc), (row or {}).get("replied") or "")
 
 
-def _chat_list_group(archived: bool, unread: int) -> str:
-    """Which of the Chats page's three groups a chat is in. Archived wins: a
-    chat the user put out of the way stays there whatever it holds — which,
-    arrivals un-archiving every chat but a muted one, means a muted chat."""
+def _chat_list_group(archived: bool, unread: int, binned: bool = False) -> str:
+    """Which of the Chats page's groups a chat is in. The Bin wins (issue
+    #505), then archived: a chat the user put out of the way stays there
+    whatever it holds — which, arrivals un-archiving every chat but a muted
+    one, means a muted chat. Whose turn a read chat is (_chat_waiting) is a
+    word beside the group, not a group: `read` stays what it says."""
+    if binned:
+        return "bin"
     if archived:
         return "archived"
     return "unread" if unread > 0 else "read"
+
+
+def _chat_waiting(group: str, last_out: bool, expect_by=None, now: datetime | None = None) -> bool:
+    """Whose turn (issue #505): a read chat whose newest message is the
+    user's own (``last_out``) waits on the other side — shown on the Shelf —
+    until an answer comes (it is unread then) or an answer expected by
+    ``expect_by`` did not come in time (the user's turn again, on the Desk,
+    the row saying no answer came)."""
+    if group != "read" or not last_out:
+        return False
+    due = _bin_parse(expect_by)
+    return due is None or due > (now or datetime.now(timezone.utc))
+
+
+def _chat_waiting_fields(doc: dict, group: str, last: dict | None) -> dict:
+    """The row's word on whose turn it is: ``waiting`` (the Shelf),
+    ``waiting_since`` (the user's own last message, while it waits),
+    ``expect_by`` and ``no_answer`` (the answer it expected did not come in
+    time — back on the Desk)."""
+    last = last or {}
+    out_last = last.get("direction") == "out"
+    expect = doc.get("expect_by") or None
+    due = _chat_waiting(group, out_last, expect)
+    # Kept on the Desk by the user (chat_state `kept`): not on the Shelf,
+    # its answer-by untouched — shelved again, it waits until that date.
+    # A message of the user's newer than the keeping is a wait of its own.
+    kept_at = _bin_parse(doc.get("kept")) if isinstance(doc.get("kept"), str) else None
+    last_at = _bin_parse(last.get("ts"))
+    kept = bool(due and kept_at and (last_at is None or kept_at >= last_at))
+    waiting = due and not kept
+    return {
+        "waiting": waiting,
+        "waiting_since": (last.get("ts") or None) if waiting else None,
+        "expect_by": expect if out_last else None,
+        "kept": kept,
+        "no_answer": bool(out_last and expect and group == "read" and not due),
+    }
 
 
 def _unread_after_reads(skeleton: dict, unread: dict) -> dict:
@@ -10931,6 +11691,21 @@ def _chats_agent_wrote() -> frozenset:
         return _chats_agent_wrote_known(pairs, now)
 
 
+def _chat_protected(summary: dict) -> bool:
+    """Whether triage must never propose this chat for deletion
+    (chat_triage.guard): a one-to-one messenger chat, or a chat the user
+    wrote in (or an agent for them). ``summary`` is the chat's ChatSummary,
+    with `participated` already stated.
+
+    Being in the address book does not protect a chat: a contact is often
+    only the hook for an instruction ("put it on the notice board, then
+    propose the Bin"), and which people's mail is never to be binned is the
+    user's word — an instruction or a rule — not the framework's."""
+    if summary.get("participated"):
+        return True
+    return not _is_mail(summary.get("channel")) and not summary.get("group")
+
+
 def _chat_in_contacts(doc: dict, channel: str, key: str, described: dict,
                       book: _AddressBook, account: str | None) -> bool:
     """Is this chat with somebody in the address book? — the Chats page's
@@ -11201,13 +11976,18 @@ def _chats_payload() -> dict:
             "inbound_seq": int((docs.get(chat_id) or {}).get("inbound_seq") or 0),
             # Which of the page's three groups the chat is in — "unread",
             # "read" or "archived" — stated here so no client derives it.
-            "list_group": _chat_list_group(bool(doc.get("archived")), count),
+            "list_group": _chat_list_group(bool(doc.get("archived")), count,
+                                           bool(doc.get("binned_at"))),
             # The read mark itself, as POST /chats/<id>/read answers it and
             # as an undo must name it; null for a chat never marked.
             "last_read": doc.get("last_read") or None,
             "archived": bool(doc.get("archived")),
             "muted": bool(doc.get("muted")),
             "starred": bool(doc.get("starred")),
+            # In the Bin since (issue #505), and when the Shredder erases it
+            # (null: kept for good, CHAT_BIN_DAYS 0).
+            "binned_at": doc.get("binned_at") or None,
+            "shred_at": _bin_shred_at(doc.get("binned_at")),
             # Whose chat this is, once the user has said: the contact card, or
             # null while it is only a handle. `unknown_sender` is the other
             # half — nothing on the rail vouched for the last sender (no VIP)
@@ -11228,6 +12008,9 @@ def _chats_payload() -> dict:
             # This chat's companion conversation, or null until one is asked
             # for — see POST /chats/<id>/companion.
             "companion": doc.get("companion"),
+            # The companions the user closed, most recently first (the side
+            # panel's collapsed list) — POST /chats/<id>/companion/close|open.
+            "companions_closed": [str(c) for c in doc.get("companions_closed") or []],
             # How the newest message a standing instruction applied to is
             # being, or was, worked — see _instructed_note — or null.
             "instructed": doc.get("instructed") or None,
@@ -11247,21 +12030,32 @@ def _chats_payload() -> dict:
             "in_contacts": _chat_in_contacts(doc, channel, key, described, book, account),
             **people,
         }
+        # `protected`: a chat with a person — one-to-one on a messenger, or
+        # one the user took part in (the address book alone does not count).
+        # Triage never proposes such a chat for deletion (chat_triage.guard,
+        # issue #505): deleting erases the whole conversation.
+        summary["protected"] = _chat_protected(summary)
         # `in_focus`: the mode in force admits it (null: not known). Asked
         # of the finished row, which is what the attention item is built of.
+        summary.update(_chat_waiting_fields(doc, summary["list_group"], last))
         summary["in_focus"] = _chat_in_focus(summary, doc, focus_mode, focus_profile)
         chats.append(summary)
     chats.sort(key=lambda c: c["active"], reverse=True)
     _schedule_chat_name_backfill(nameless)
     _schedule_pending_sync()
-    counts = {"unread": 0, "read": 0, "archived": 0}
+    counts = {"unread": 0, "read": 0, "archived": 0, "bin": 0}
+    waiting = 0
     for chat in chats:
         counts[chat["list_group"]] += 1
+        waiting += bool(chat.get("waiting"))
     return {
         "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "chats": chats,
         # Chats per group, for the page's tabs.
         "counts": counts,
+        # Of the read ones, how many wait on the other side (issue #505): the
+        # Desk is unread + read − waiting, the Shelf archived + waiting.
+        "waiting": waiting,
         # The focus mode in force, as the filter names it ("Focused on
         # customers") — null where it could not be read. `admits_all`: the
         # mode holds nothing back (focus off), so filtering by it is moot.
@@ -11271,6 +12065,114 @@ def _chats_payload() -> dict:
             "admits_all": bool(focus_mode.get("admit_all")),
         },
     }
+
+
+# ── Threads as chats with Ara (issue #505, step 4b) ──────────────────────────
+# A dashboard thread of kind `chat` — what the Threads page lists — is also a
+# row of the Chats page: channel "ara", id "ara:<thread id>", with the same
+# places (Desk, Shelf, Bin), swipes and tray as a messenger chat. Nothing
+# moves: the thread stays a thread file, the row links to its page, and a
+# write to /chats/ara:<id>/(flags|read|delete) is the thread's own
+# (_ara_chat_rewrite). Edit, cowork and companion threads are hidden — no row.
+ARA_CHANNEL = "ara"
+
+
+def _ara_chat_id(cid: str) -> str:
+    return f"{ARA_CHANNEL}:{cid}"
+
+
+def _ara_thread_of(chat_id: str) -> str | None:
+    """The thread a chat id of the "ara" channel names, or None."""
+    prefix = ARA_CHANNEL + ":"
+    if not (chat_id or "").startswith(prefix):
+        return None
+    cid = chat_id[len(prefix):]
+    return cid if _CONV_ID_RE.fullmatch(cid) else None
+
+
+def _ara_chat_rows() -> list[dict]:
+    """Every visible thread (kind `chat`) as a ChatSummary-shaped row."""
+    rows = []
+    for t in _list_convs("all", kind="chat"):
+        conv_unread = bool(t.get("unread"))
+        binned = bool(t.get("binned_at"))
+        group = _chat_list_group(bool(t.get("archived")), 1 if conv_unread else 0, binned)
+        # Whose turn: the user wrote last and Ara owes the answer — her turn
+        # is running (pending) — or Ara answered and nothing is new: read.
+        waiting = group == "read" and bool(t.get("pending"))
+        ts = t.get("updated") or t.get("created") or ""
+        rows.append({
+            "id": _ara_chat_id(t["id"]),
+            "channel": ARA_CHANNEL,
+            "account": None,
+            "key": t["id"],
+            "name": t.get("title") or "Conversation with Ara",
+            "group": False,
+            "unread": 1 if conv_unread else 0,
+            "inbound_seq": 0,
+            "list_group": group,
+            "last_read": None,
+            "archived": bool(t.get("archived")),
+            "muted": bool(t.get("muted")),
+            "starred": bool(t.get("starred")),
+            "binned_at": t.get("binned_at"),
+            "shred_at": t.get("shred_at"),
+            "contact": None,
+            "unknown_sender": False,
+            "last": {"ts": ts, "direction": "in", "kind": "text",
+                     "text": t.get("last_preview") or "", "sender_name": "Ara"},
+            "pending": 0,
+            "draft": None,
+            "companion": None,
+            "companions_closed": [],
+            "instructed": None,
+            "messages": None,
+            "href": f"/conversations.html#conversation-{t['id']}",
+            "thread": t["id"],
+            "project": t.get("project"),
+            "project_title": t.get("project_title"),
+            "active": _utc_stamp(ts) or ts,
+            "participated": True,
+            "in_contacts": False,
+            "protected": True,
+            "waiting": waiting,
+            "waiting_since": ts if waiting else None,
+            "expect_by": None,
+            "no_answer": False,
+            "in_focus": True,
+        })
+    return rows
+
+
+def _chats_page_payload() -> dict:
+    """GET /chats: the messengers' chats (_chats_payload) and, beside them,
+    the conversations with Ara (_ara_chat_rows) — added here only, so what
+    else reads the chat list (triage, the attention list, which has threads
+    as items of their own) sees the messengers' chats alone."""
+    body = _chats_payload()
+    try:
+        rows = _ara_chat_rows()
+    except Exception as exc:  # noqa: BLE001 — the messengers' list stands without them
+        print(f"[web-gateway] chat list: threads not listed ({exc})", flush=True)
+        return body
+    chats = sorted([*body["chats"], *rows], key=lambda c: c["active"], reverse=True)
+    counts = dict(body.get("counts") or {})
+    for row in rows:
+        counts[row["list_group"]] = counts.get(row["list_group"], 0) + 1
+    return {**body, "chats": chats, "counts": counts,
+            "waiting": int(body.get("waiting") or 0) + sum(1 for r in rows if r["waiting"])}
+
+
+def _ara_chat_rewrite(path: str) -> tuple[str, str | None]:
+    """``(path, thread id)``: a write to /chats/ara:<id>/(flags|read|delete)
+    as the thread's own /conversations/<id>/… ; any other path unchanged."""
+    m = re.match(r"^/chats/([^/]+)/(flags|read|delete)/?$", path)
+    if not m:
+        return path, None
+    cid = _ara_thread_of(urllib.parse.unquote(m.group(1)))
+    if cid is None:
+        return path, None
+    return f"/conversations/{cid}/{m.group(2)}", cid
 
 
 def _chat_summary(chat_id: str) -> dict | None:
@@ -11295,7 +12197,8 @@ def _chat_read_state(chat_id: str, doc: dict) -> tuple[int, str]:
     if summary is not None:
         return summary["unread"], summary["list_group"]
     unread = chat_state_mod.arrived_since_read(doc)
-    return unread, _chat_list_group(bool(doc.get("archived")), unread)
+    return unread, _chat_list_group(bool(doc.get("archived")), unread,
+                                    bool(doc.get("binned_at")))
 
 
 # Serializes create-or-get for companion threads. The web-gateway is the only
@@ -11663,12 +12566,18 @@ def _instruction_brief(briefed: list[dict], chat_id: str, mail: bool = False) ->
 # "Arrival turns"): the Chats page's Triage lists the chat by it and spends
 # no second judgement on it until a newer message arrives.
 _TRIAGE_SCALE = (
-    "The triage word says how the Chats page's Triage lists this chat, so "
-    "the user's next sort spends no second judgement on it: `action` — the "
-    "user should do or decide something (answer, pay, sign, confirm, meet a "
-    "deadline; also when you staged a reply that still needs their send "
-    "press); `archive` — nothing to do, worth keeping; `delete` — nothing to "
-    "do, nothing worth keeping. The --triage-note is one short sentence for "
+    "The triage word says where the Conversations page proposes this chat, "
+    "so the next sweep spends no second judgement on it: `action` — Needs "
+    "you: the user should do or decide something (answer, pay, sign, "
+    "confirm, meet a deadline; also when you staged a reply that still needs "
+    "their send press); `archive` — proposed for the Shelf: nothing to do, "
+    "worth keeping; `delete` — proposed for the Bin: nothing to do, nothing "
+    "worth keeping, for advertising and automated notices only. Nothing is "
+    "moved by your word — the user decides — but the Bin takes the WHOLE "
+    "chat, not this message: never give `delete` "
+    "for a chat with a person (a contact, a one-to-one messenger chat, anyone "
+    "the user has written to) — a thank-you that needs nothing is `archive`; "
+    "the gateway turns such a `delete` into `archive` anyway. The --triage-note is one short sentence for "
     "the row, in the language of the chat: what it is and, for action, what "
     "the user should do. ")
 
@@ -12395,7 +13304,8 @@ def _start_chat_arrival_turn(chat_id: str, entry: dict, *,
                              files=None, person: dict | None = None,
                              vip: bool = True, ring: dict | None = None,
                              told: bool = False, again: bool = False,
-                             seq: int | None = None) -> str | None:
+                             seq: int | None = None, stored_files: list | None = None,
+                             swept: bool = False) -> str | None:
     """Queue a companion turn for one arrival; return its job path, or None.
 
     None is the caller's cue that this rail did not take the message, so the
@@ -12421,7 +13331,12 @@ def _start_chat_arrival_turn(chat_id: str, entry: dict, *,
     handle that is done, and the mail is accepted as it is. ``told`` marks
     such a turn for a message the user already knows of (the first turn's
     failure rang it, or they have read past it): no ring waits, and the turn
-    learns that its verdict records."""
+    learns that its verdict records.
+
+    ``stored_files`` are files stored already (_store_message_files) — an
+    arrival that waited for the sweep stored its own when it landed — and
+    ``swept`` marks a turn the sweep starts (_sweep_turns), which starts no
+    sweep when it ends (_sweep_after_turn)."""
     if not CHAT_ARRIVAL_TURNS:
         return None
     message_id = str(entry.get("message_id") or "")
@@ -12481,7 +13396,7 @@ def _start_chat_arrival_turn(chat_id: str, entry: dict, *,
         return None
     # The message's own attachments, materialized in this container so the turn
     # can open them — the same path a forwarded triage message takes.
-    stored = _store_message_files(files) if files else []
+    stored = list(stored_files or []) + (_store_message_files(files) if files else [])
     arrival = {
         "who": entry.get("sender_name") or entry.get("sender") or "",
         "handle": entry.get("sender") or "",
@@ -12490,6 +13405,8 @@ def _start_chat_arrival_turn(chat_id: str, entry: dict, *,
         "vip": bool(vip),
         "seq": seq,
     }
+    if swept:
+        arrival["swept"] = True
     if mail:
         # What a mail says of itself beyond its text, for the block the
         # turn's instruction quotes it in (_mail_arrival_quote) — and how
@@ -12544,7 +13461,8 @@ def _start_chat_arrival_turn(chat_id: str, entry: dict, *,
                                          "inbound_seq": ring.get("inbound_seq"),
                                          "message_id": message_id or None,
                                          "timeout": timeout,
-                                         "timer": timer, "job": job_id}
+                                         "timer": timer, "job": job_id,
+                                         "swept": bool(swept)}
             arrival["ring"] = job_id
             timer.start()
         arrival["job"] = job_id
@@ -12719,6 +13637,10 @@ def _chat_arrival_worker(chat_id: str, cid: str, worker: object = None) -> None:
                 _arrival_gave_up(live, cid, attempts, "the turn did not complete")
             else:
                 _finish_job(job_id, status="error", error=error)
+        # Every urgent turn also sweeps (docs/chat-triage.md, "When it
+        # runs"): once this one has completed, never before it.
+        if ok:
+            _sweep_after_turn(arrivals)
 
 
 def _instructed_person(channel: str, handle: str | None) -> dict | None:
@@ -12844,6 +13766,17 @@ def _instructed_deliver(ring: dict, verdict: dict | None, why: str, *,
     doc = _CHAT_STATE.get(chat_id)
     if doc.get("muted"):
         out = {"delivery": "quiet", "reason": "the chat is muted"}
+    elif doc.get("binned_at"):
+        # In the Bin — the user's or their rule's act, never a turn's: a
+        # ring would reopen an item for a chat they threw away.
+        out = {"delivery": "quiet", "reason": "the chat is in the Bin"}
+    elif ring.get("swept") and doc.get("archived") and not _ring_turn_archived(ring):
+        # A ring that waited for the sweep, on a chat put on the Shelf since
+        # it was deferred (an archived chat's arrival owes no ring at all):
+        # by the user or a rule — a turn's own archive is left to the rules
+        # for it (_instructed_settle, _instructed_ring_timeout). The Shelf is
+        # the answer, and the ring must not undo it.
+        out = {"delivery": "quiet", "reason": "the chat was put on the Shelf"}
     elif _instructed_read_since(doc, ring):
         # A ring would tell the user nothing new, and putting the message
         # through the attention model now would reopen the item their reply
@@ -12883,6 +13816,17 @@ def _instructed_deliver(ring: dict, verdict: dict | None, why: str, *,
         _instructed_note(chat_id, jobs={ring.get("job")}, **out)
     _arrival_told(chat_id, ring.get("message_id") or entry.get("message_id"))
     return out
+
+
+def _ring_turn_archived(ring: dict) -> bool:
+    """Whether the turn this ring waits on archived the chat itself (its
+    record's ``flags``, which the user's own flags take the archive off)."""
+    job = ring.get("job")
+    if not job:
+        return False
+    with _chat_turns_lock:
+        record = _turn_of_job(job)
+        return record is not None and "archived" in record["flags"]
 
 
 def _instructed_read_since(doc: dict, ring: dict) -> bool:
@@ -13074,6 +14018,21 @@ def _parse_triage_verdict(payload: dict) -> dict | None:
     return {"bucket": bucket, "note": " ".join(note.split())[:chat_triage.NOTE_CHARS]}
 
 
+def _triage_protected(chat_id: str) -> bool:
+    """Whether one chat is protected from a delete proposal (_chat_protected).
+    Where the list cannot say — the store away, the chat not on it — it is
+    taken as protected: a word that should have been *delete* and is kept as
+    *archive* costs the user a swipe; the other way round can cost them a
+    conversation."""
+    try:
+        summary = _chat_summary(chat_id)
+    except Exception as exc:  # noqa: BLE001 - see the docstring
+        print(f"[web-gateway] chat triage: cannot tell whether {chat_id} is "
+              f"protected ({exc}); taking it as protected", flush=True)
+        return True
+    return True if summary is None else bool(summary.get("protected"))
+
+
 def _triage_from_arrival(chat_id: str, record: dict, reply: str | None, *,
                          partial: bool = False) -> None:
     """Write a completed arrival turn's triage word into the triage store
@@ -13107,7 +14066,8 @@ def _triage_from_arrival(chat_id: str, record: dict, reply: str | None, *,
     try:
         _TRIAGE_STORE.put_arrival(chat_id, chat_triage.arrival_entry(
             triage["bucket"], triage.get("note") or "", max(places),
-            attention_store.markup_words(reply) if reply else None))
+            attention_store.markup_words(reply) if reply else None,
+            protected=_triage_protected(chat_id)))
     except OSError as exc:
         print(f"[web-gateway] chat triage: could not keep the arrival's word for "
               f"{chat_id} ({exc})", flush=True)
@@ -13537,6 +14497,98 @@ def _delete_conversation(cid: str, *, by_user: bool = False) -> bool:
 CHAT_DELETE_REASON_MAX = 300
 
 
+def _bin_parse(value) -> datetime | None:
+    """A stored UTC stamp as an aware datetime, or None."""
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        when = datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def _conv_bin_closed(conv: dict | None, now: datetime | None = None) -> bool:
+    """Whether a binned thread is closed to agents' messages: binned more
+    than THREAD_BIN_OPEN_HOURS ago. The user's own writing is never closed
+    (it takes the thread out of the Bin)."""
+    when = _bin_parse((conv or {}).get("binned_at"))
+    if when is None:
+        return False
+    now = now or datetime.now(timezone.utc)
+    return now - when >= timedelta(hours=THREAD_BIN_OPEN_HOURS)
+
+
+def _bin_shred_at(binned_at) -> str | None:
+    """When the Shredder erases a chat binned at ``binned_at`` — None for a
+    chat not in the Bin, or with CHAT_BIN_DAYS 0 (kept for good)."""
+    when = _bin_parse(binned_at)
+    if when is None or CHAT_BIN_DAYS <= 0:
+        return None
+    return (when + timedelta(days=CHAT_BIN_DAYS)).astimezone(timezone.utc) \
+        .isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _chat_bin_returns(chat_id: str) -> bool:
+    """Whether a new message brings this chat out of the Bin (issue #505): a
+    chat with a person does (_chat_protected) — anyone else stays binned.
+    Asked only of a binned chat; where the list cannot say, it comes back
+    (a person's message never lands unseen in the Bin)."""
+    if not _CHAT_STATE.get(chat_id).get("binned_at"):
+        return True
+    return _triage_protected(chat_id)
+
+
+def _bin_shred_due(now: datetime | None = None) -> list[str]:
+    """The Shredder: erase every chat and dashboard thread whose grace
+    period in the Bin is over — a chat by _delete_chat, a thread by the
+    user's own delete (tombstoned, 410 for good). Returns the ids erased; a
+    chat that fails stays binned and is tried on the next tick."""
+    if CHAT_BIN_DAYS <= 0:
+        return []
+    now = now or datetime.now(timezone.utc)
+    erased = []
+    for chat_id, doc in _CHAT_STATE.all().items():
+        due = _bin_parse(_bin_shred_at(doc.get("binned_at")))
+        if due is None or due > now:
+            continue
+        _report, error = _delete_chat(chat_id)
+        if error:
+            print(f"[web-gateway] shredder: {chat_id} stays in the Bin ({error})", flush=True)
+            continue
+        erased.append(chat_id)
+    for path in CONVERSATIONS_DIR.glob("*.json"):
+        cid = path.stem
+        if not _CONV_ID_RE.fullmatch(cid):
+            continue
+        conv = _load_conv(cid)
+        if conv is None or conv.get("kind") == "companion":
+            continue
+        due = _bin_parse(_bin_shred_at(conv.get("binned_at")))
+        if due is None or due > now:
+            continue
+        _conv_live_clear(cid)
+        _delete_thread_with_companions(cid, conv)
+        erased.append(cid)
+    try:
+        binned = _binned_projects()
+    except Exception as exc:  # noqa: BLE001 — the store is down: next tick
+        print(f"[web-gateway] shredder: binned projects unknown ({exc})", flush=True)
+        binned = []
+    for item in binned:
+        due = _bin_parse(item.get("shred_at"))
+        if due is None or due > now:
+            continue
+        status, _body = _project_place(item["id"], "shred")
+        if status == 200:
+            erased.append(item["id"])
+    if erased:
+        print(f"[web-gateway] shredder: erased {len(erased)} chat(s)/thread(s)/project(s) past "
+              f"{CHAT_BIN_DAYS:g} days in the Bin", flush=True)
+    return erased
+
+
 def _delete_chat(chat_id: str) -> tuple[dict, str | None]:
     """Erase a chat from the whole system; ``(report, error)``.
 
@@ -13646,6 +14698,8 @@ def _delete_chat(chat_id: str) -> tuple[dict, str | None]:
         companion = (removed or {}).get("companion")
         if companion:
             report["companion"] = _delete_conversation(str(companion))
+        for closed in (removed or {}).get("companions_closed") or []:
+            _delete_conversation(str(closed))
     # The contact, if the card filed one, stays: it is a person in a chamber,
     # not a trace of this chat (the account remains theirs until unlinked).
     _chats_cache_invalidate()
@@ -13795,14 +14849,15 @@ def _merge_chats(channel: str, account: str | None, absorbed_keys,
             if gone is None:
                 continue
             merged.append(absorbed)
-            theirs = str(gone.get("companion") or "")
-            if theirs:
+            # Every companion of the absorbed chat — its open one and those
+            # it had closed — is a companion of the survivor now: the open
+            # one where the survivor had none, the rest among its closed.
+            theirs = [str(c) for c in [gone.get("companion"), *(gone.get("companions_closed") or [])] if c]
+            for tid in theirs:
                 with _conversations_lock:
-                    conv = _load_conv_raw(theirs)
+                    conv = _load_conv_raw(tid)
                     if conv is not None:
                         conv["chat"] = survivor
-                        if doc.get("companion") != theirs:
-                            conv["kind"] = "chat"
                         _save_conv(conv)
     if merged:
         _chats_cache_invalidate()
@@ -15191,19 +16246,19 @@ def _read_chat_flags(payload: dict) -> dict[str, bool]:
     """The flags a request body names: ``{archived?, muted?, starred?}``,
     each a boolean, at least one. Raises ValueError with what is wrong."""
     flags: dict[str, bool] = {}
-    for name in ("archived", "muted", "starred"):
+    for name in ("archived", "muted", "starred", "binned", "kept"):
         if name not in payload:
             continue
         if not isinstance(payload[name], bool):
             raise ValueError(f"{name} must be a boolean")
         flags[name] = payload[name]
     if not flags:
-        raise ValueError("archived, muted and/or starred (boolean) is required")
+        raise ValueError("archived, muted, starred, binned and/or kept (boolean) is required")
     return flags
 
 
 def _set_chat_flags(chat_id: str, flags: dict[str, bool], *, user: bool = False,
-                    scope: list[str] | None = None) -> dict:
+                    scope: list[str] | None = None, placed: dict | None = None) -> dict:
     """Set a chat's flags and everything that follows from them: the list,
     the attention item, the mailbox. Returns the chat's state document.
 
@@ -15224,11 +16279,23 @@ def _set_chat_flags(chat_id: str, flags: dict[str, bool], *, user: bool = False,
 
     ``scope``: the Message-IDs the mailbox's archive reaches, where the
     action was about those only (Spam: the mails the chat held when the user
-    acted), as for _chat_flags_follow; else everything that has landed."""
+    acted), as for _chat_flags_follow; else everything that has landed.
+
+    ``placed``: the move is a user rule's (docs/chat-rules.md), noted on the
+    chat as ``placed_by_rule``; any other move clears that note."""
     before = _CHAT_STATE.get(chat_id)
     doc = _CHAT_STATE.set_flags(chat_id, **flags,
-                                forget_asked=user and flags.get("archived") is False)
+                                forget_asked=user and flags.get("archived") is False,
+                                placed=placed)
+    # Binning is an archive to everything that follows one (the mailbox,
+    # the attention item, a running turn's record): issue #505.
+    if flags.get("binned") and "archived" not in flags:
+        flags = {**flags, "archived": True}
     _turn_flags_overruled(chat_id, flags)
+    if user and (flags.get("archived") or flags.get("muted")) and doc.get("archived"):
+        # Put away on the user's word (or their rule's): what waited in the
+        # chat for the next sweep's turn is answered by that (issue #505).
+        _sweep_drop_deferred(chat_id, "the chat was put away")
     return _chat_flags_follow(chat_id, flags, before, doc, scope=scope)
 
 
@@ -15344,7 +16411,8 @@ def _turn_flags(record: dict, flags: dict[str, bool]) -> tuple[dict, dict]:
     refused = [on if flags[name] else off
                for name, on, off in (("muted", "mute", "unmute"),
                                      ("archived", None, "unarchive"),
-                                     ("starred", "star", "unstar"))
+                                     ("starred", "star", "unstar"),
+                                     ("binned", "bin", "unbin"))
                if name in flags and not (name == "archived" and flags[name])]
     archive = flags.get("archived") is True or (flags.get("muted") is True
                                                  and "archived" not in flags)
@@ -15468,6 +16536,319 @@ def _chat_flags_follow(chat_id: str, flags: dict[str, bool], before: dict, doc: 
     elif flags.get("archived") is False:
         _mailbox_forget(chat_id, "archive")
     return doc
+
+
+# ── Rules: "everything from X goes to the Shelf / the Bin" (issue #505) ─────
+# The user's standing word about a sender, a domain, a contact or a subject
+# (docs/chat-rules.md). The logic is scripts/chat_rules.py; here is what
+# needs the chat list and the flags: the preview over the chats as they
+# stand, the retroactive move, "restore what this rule moved", and the
+# arrival hook (_chat_rule_arrival) the rail calls before the delivery gate.
+# A rule's move is the user's own (the same flags as their press, the
+# mailbox and the attention item following), noted on the chat as
+# `placed_by_rule`; any later move of the chat clears that note.
+
+_RULES = chat_rules.RulesStore(CHAT_STATE_DIR / "rules.json")
+# How many matches a preview shows by name.
+CHAT_RULES_EXAMPLES = 5
+
+
+def _rules_owns(cache: dict):
+    """``owns(contact id, channel, sender)`` for chat_rules.matches: whether
+    the address or handle is one the address-book person holds (their
+    e-mail addresses; their messenger accounts and phone numbers). The
+    person is read once per ``cache``; an unknown id holds nothing."""
+    def owns(contact_id: str, channel: str, sender: str) -> bool:
+        if contact_id not in cache:
+            try:
+                cache[contact_id] = _CONTACTS.get(contact_id)
+            except Exception as exc:  # noqa: BLE001 - an unreadable book holds nobody
+                print(f"[web-gateway] rules: contact {contact_id!r} unreadable ({exc})",
+                      flush=True)
+                cache[contact_id] = None
+        record = cache[contact_id]
+        if not record:
+            return False
+        if _is_mail(channel):
+            return sender.lower() in {str(e).lower() for e in record.get("emails") or []}
+        try:
+            ch, handle = contacts_mod.normalize_handle(channel, sender)
+        except Exception:  # noqa: BLE001 - not a handle of that channel
+            return False
+        if ch == contacts_mod.SMS and handle in (record.get("all_phones") or []):
+            return True
+        key = contacts_mod._match_key(ch, handle)
+        if any(contacts_mod._match_key(*acct) == key for acct in record.get("accounts") or []):
+            return True
+        # A number reaches the person on any channel that is a number.
+        return handle.startswith("+") and handle in (record.get("all_phones") or [])
+    return owns
+
+
+def _rules_chat_facts(chat: dict, doc: dict | None = None) -> dict:
+    """What a rule is matched against for a chat on the list (a
+    ChatSummary): a mail thread by its peer and its subject; a messenger
+    chat by its key — the peer of a one-to-one chat, a group's own id.
+
+    A mail thread's peer is the address its latest mail was shown as from;
+    an arrival is matched by the gate sender instead (_chat_rule_arrival),
+    which the chat state does not keep per thread. Where the state says the
+    gate did not take the peer's mail for that address (``peer_vouched``
+    false: no gate sender), the address is only shown, and is no sender a
+    rule matches — as on arrival. docs/chat-rules.md, "Retroactive"."""
+    channel = chat.get("channel") or ""
+    if _is_mail(channel):
+        peer = (chat.get("peer") or {}).get("address") or ""
+        if doc is not None and doc.get("peer_vouched") is False:
+            peer = ""
+        return {"channel": channel, "mail": True, "sender": peer,
+                "subject": chat.get("name") or ""}
+    return {"channel": channel, "mail": False, "sender": chat.get("key") or ""}
+
+
+def _rules_scan(rule: dict) -> dict:
+    """Which chats on the list (Desk and Shelf; the Bin left out) the rule
+    catches: ``{"hits", "protected", "starred"}`` — lists of ChatSummaries.
+    `protected` are those a guarded rule catches only with
+    include_protected (chat_rules.guarded); `starred` those it would catch
+    but leaves alone (star > rule). Raises where the list cannot be built."""
+    owns = _rules_owns({})
+    out: dict = {"hits": [], "protected": [], "starred": []}
+    docs = _CHAT_STATE.all()
+    for chat in _chats_payload()["chats"]:
+        if chat.get("binned_at") or chat.get("list_group") == "bin":
+            continue
+        facts = _rules_chat_facts(chat, docs.get(chat["id"]))
+        if not chat_rules.matches(rule, facts, owns):
+            continue
+        # What it matched by, for the preview's examples (a subject rule
+        # matches by the subject alone).
+        by_sender = chat_rules.kind(rule.get("match") or {}) != "subject"
+        chat = {**chat, "_matched": (facts.get("sender") or "") if by_sender else ""}
+        if chat.get("starred"):
+            out["starred"].append(chat)
+        elif chat_rules.guarded(rule) and chat.get("protected"):
+            out["protected"].append(chat)
+        else:
+            out["hits"].append(chat)
+    return out
+
+
+def _rules_example(chat: dict) -> dict:
+    # ``matched``: the address or handle the rule matched the chat by (a
+    # mail thread's shown peer, a messenger chat's key); "" for a subject
+    # rule's match alone.
+    return {"id": chat["id"], "name": chat.get("name") or chat["id"],
+            "channel": chat.get("channel"), "last": chat.get("last"),
+            "list_group": chat.get("list_group"),
+            "matched": chat.get("_matched") or ""}
+
+
+def _rules_preview(rule: dict) -> dict:
+    """POST /chats/rules/preview's answer for a (clean) rule."""
+    scan = _rules_scan(rule)
+    return {"count": len(scan["hits"]),
+            "examples": [_rules_example(c) for c in scan["hits"][:CHAT_RULES_EXAMPLES]],
+            "protected_count": len(scan["protected"]),
+            "protected_examples": [_rules_example(c)
+                                   for c in scan["protected"][:CHAT_RULES_EXAMPLES]],
+            "guarded": chat_rules.guarded(rule),
+            "starred_count": len(scan["starred"]),
+            "describe": chat_rules.describe(rule)}
+
+
+def _rules_target_flags(target: str) -> dict:
+    return {"binned": True} if target == "bin" else {"archived": True}
+
+
+def _rules_already_away(doc: dict, rule: dict) -> bool:
+    """Whether the chat is where the rule puts it, or further away: in the
+    Bin for any rule, on the Shelf for a Shelf rule — and muted for any
+    rule. A muted chat is the user's own "out of my way, and quiet": a Bin
+    rule leaves it where it is, so that restoring the rule's chats never
+    meets one (a restore would unarchive it and leave it muted, a state no
+    place describes)."""
+    return (bool(doc.get("binned_at")) or bool(doc.get("muted"))
+            or (rule["target"] == "shelf" and bool(doc.get("archived"))))
+
+
+def _rules_move(chat_id: str, rule: dict) -> bool:
+    """Put one chat where the rule says, as the user's move noted as the
+    rule's. Nothing for a starred chat, nor for one already there or
+    further away (a chat in the Bin is not fetched back to the Shelf).
+    True when the chat was moved."""
+    doc = _CHAT_STATE.get(chat_id)
+    if doc.get("starred"):
+        return False
+    if _rules_already_away(doc, rule):
+        return False
+    # (_set_chat_flags drops what waited for the sweep's turn in the chat.)
+    _set_chat_flags(chat_id, _rules_target_flags(rule["target"]), user=True,
+                    placed=chat_rules.placement(rule))
+    return True
+
+
+def _rules_apply(rule: dict) -> int:
+    """Move the chats the rule catches now (``apply: true``); the guarded
+    rule's protected chats only with include_protected. Returns how many
+    moved."""
+    scan = _rules_scan(rule)
+    chats = scan["hits"] + (scan["protected"] if rule.get("include_protected") else [])
+    moved = 0
+    for chat in chats:
+        try:
+            moved += _rules_move(chat["id"], rule)
+        except Exception as exc:  # noqa: BLE001 - the others still move
+            print(f"[web-gateway] rules: {chat['id']} not moved by {rule['id']} ({exc!r})",
+                  flush=True)
+    return moved
+
+
+def _rules_moved(docs: dict | None = None) -> dict[str, list[str]]:
+    """``{rule id: [chat id]}`` of the chats still where a rule put them."""
+    out: dict[str, list[str]] = {}
+    for chat_id, doc in (docs if docs is not None else _CHAT_STATE.all()).items():
+        placed = doc.get("placed_by_rule")
+        # A muted chat is the user's own place, whatever note it carries (a
+        # rule never moves one: _rules_already_away): restore leaves it be.
+        if doc.get("muted"):
+            continue
+        if chat_rules.still_placed(placed, None, bool(doc.get("archived")),
+                                   bool(doc.get("binned_at"))):
+            out.setdefault(placed["id"], []).append(chat_id)
+    return out
+
+
+def _rules_restore(rule_id: str) -> list[str]:
+    """Bring every chat the rule moved, and that is still where it put it,
+    back to the Desk (the user's own unarchive: the attention item comes
+    back as after their Restore). Returns the ids restored."""
+    restored = []
+    for chat_id in _rules_moved().get(rule_id, []):
+        try:
+            _set_chat_flags(chat_id, dict(chat_rules.RESTORE_FLAGS), user=True)
+            restored.append(chat_id)
+        except Exception as exc:  # noqa: BLE001 - the others still come back
+            print(f"[web-gateway] rules: {chat_id} not restored ({exc!r})", flush=True)
+    return restored
+
+
+def _rules_listing() -> dict:
+    """GET /chats/rules: every rule, oldest first, with how many chats are
+    still where it put them (``moved``) and its line in words."""
+    moved = _rules_moved()
+    return {"rules": [{**r, "moved": len(moved.get(r["id"], [])),
+                       "describe": chat_rules.describe(r)} for r in _RULES.all()]}
+
+
+def _rules_create(body: dict) -> tuple[int, dict]:
+    """POST /chats/rules (and its internal twin): store the rule; with
+    ``apply: true`` move what it catches now. ``(status, answer)``."""
+    try:
+        rule = chat_rules.clean_rule({k: v for k, v in body.items() if k != "apply"})
+    except ValueError as exc:
+        return 400, {"error": str(exc)}
+    if "apply" in body and not isinstance(body["apply"], bool):
+        return 400, {"error": "apply must be a boolean"}
+    try:
+        stored = _RULES.add(rule)
+    except ValueError as exc:
+        return 409, {"error": str(exc)}
+    except OSError as exc:
+        return 500, {"error": f"the rule could not be stored ({exc})"}
+    print(f"[web-gateway] rules: {stored['id']} — {chat_rules.describe(stored)}", flush=True)
+    answer = {"rule": {**stored, "describe": chat_rules.describe(stored)}, "moved": 0}
+    if body.get("apply") is True:
+        try:
+            answer["moved"] = _rules_apply(stored)
+        except Exception as exc:  # noqa: BLE001 - the rule stands; say what did not
+            answer["error"] = f"the rule is stored, but the chats could not be listed ({exc})"
+    _chats_cache_invalidate()
+    return 200, answer
+
+
+def _rules_preview_answer(body: dict) -> tuple[int, dict]:
+    try:
+        rule = chat_rules.clean_rule({k: v for k, v in body.items() if k != "apply"})
+    except ValueError as exc:
+        return 400, {"error": str(exc)}
+    try:
+        return 200, _rules_preview(rule)
+    except Exception as exc:  # noqa: BLE001 - the store away: say so
+        return 502, {"error": "the chat list is unavailable", "detail": str(exc)}
+
+
+def _rules_remove(rule_id: str) -> tuple[int, dict]:
+    gone = _RULES.remove(rule_id)
+    if gone is None:
+        return 404, {"error": "no such rule"}
+    print(f"[web-gateway] rules: {rule_id} removed — {chat_rules.describe(gone)}", flush=True)
+    # What it moved stays where it is (restore is its own act), and still
+    # knows which rule put it there.
+    return 200, {"removed": rule_id}
+
+
+def _rules_restore_answer(rule_id: str) -> tuple[int, dict]:
+    restored = _rules_restore(rule_id)
+    _chats_cache_invalidate()
+    return 200, {"id": rule_id, "restored": len(restored), "chats": restored}
+
+
+def _chat_rule_arrival(chat_id: str, entry: dict, doc: dict, *, move: bool = True) -> dict | None:
+    """The arrival hook (docs/chat-rules.md, "On arrival"): the rule an
+    inbound message goes by, or None — and, with ``move``, the chat put
+    where it says, as the user's move noted as the rule's. Asked by the
+    rail before the delivery gate, so a message a rule takes rings nothing,
+    is judged by nobody and buys no turn, a VIP's and an instructed
+    sender's included. A starred chat is not taken (star > rule). A guarded
+    rule (subject, domain) skips a protected chat unless it includes them.
+
+    A mail is matched by the sender the gate took it for (never the shown
+    sender: anyone can write a name) and its own subject or its thread's; a
+    messenger message by its chat — a one-to-one chat's peer, a group's
+    own id. Any failure is no rule: the arrival is delivered as ever."""
+    try:
+        if doc.get("starred"):
+            return None
+        rules = _RULES.all()
+        if not rules:
+            return None
+        parts = chat_state_mod.split_chat_ref(chat_id) or ("", None, "")
+        channel, key = parts[0], parts[2]
+        if _is_mail(channel):
+            facts = {"channel": channel, "mail": True, "sender": entry.get("gate_sender") or "",
+                     "subject": [entry.get("subject") or "", doc.get("name") or ""]}
+        else:
+            group = _chat_group(doc, channel, key)
+            senders = [key] if group else [key, entry.get("sender") or ""]
+            facts = {"channel": channel, "mail": False, "senders": senders}
+        rule = chat_rules.first_applying(rules, facts, lambda: _triage_protected(chat_id),
+                                         _rules_owns({}))
+        if rule is None:
+            return None
+        if move:
+            # Whatever the arrival or the chat had waiting for the next
+            # sweep's turn is not owed any more: the rule took the chat.
+            _sweep_drop_deferred(chat_id, "a rule took the chat")
+        if move and not _rules_already_away(doc, rule):
+            _set_chat_flags(chat_id, _rules_target_flags(rule["target"]), user=True,
+                            placed=chat_rules.placement(rule))
+        elif move:
+            # There already, or further away, it simply stays: the arrival
+            # does not bring it back, whoever put it there. The new mail
+            # leaves the inbox as the thread's others did.
+            if _is_mail(channel):
+                _mailbox_follow_async(chat_id, "archive")
+        if move:
+            _chats_cache_invalidate()
+            print(f"[web-gateway] rules: {chat_id} arrival {entry.get('message_id') or ''} "
+                  f"to the {rule['target']} by {rule['id']} — no push, no triage, no turn",
+                  flush=True)
+        return rule
+    except Exception as exc:  # noqa: BLE001 - see the docstring
+        print(f"[web-gateway] rules: arrival in {chat_id} not checked ({exc!r}); "
+              "delivered as any message", flush=True)
+        return None
 
 
 # ── A mail thread's page, and a mail's original ──────────────────────────────
@@ -16576,11 +17957,13 @@ def _mail_trim_parse(answer: str) -> list | None:
 
 
 # ── Chat triage (docs/chat-triage.md) ─────────────────────────────────────────
-# The Chats page's Triage button sorts the unread chats into "action", "no
-# action — archive" and "no action — delete". Only the user's press starts a
-# run: there is no schedule, and an arrival never spends a turn on it. Many
-# chats go into one call of a fast model (the router tier unless one is named)
-# — that is where the saving is, against a turn per message. Each chat put
+# The sweep sorts the conversations on the Desk into "action" (Needs you),
+# "archive" (proposed for the Shelf) and "delete" (proposed for the Bin). It
+# runs on the Triage press, on CHAT_SWEEP_SCHEDULE and after every urgent
+# arrival turn (the sweep block below); an arrival never sorts by itself. Many
+# chats go into one tool-less call of the frontier tier — no fast model sorts
+# (issue #505) — and that is where the saving is, against a turn per message.
+# Each chat put
 # under action is then handed to a follow-up turn in its companion thread, on
 # the frontier tier, which writes Ara's note and stages a reply where one is
 # wanted; the sorted lists are shown while those still work. The pass itself
@@ -16589,14 +17972,19 @@ def _mail_trim_parse(answer: str) -> list | None:
 # for the user, and is told to send, archive and queue nothing.
 CHAT_TRIAGE = os.environ.get("CHAT_TRIAGE", "1").strip().lower() not in (
     "0", "false", "no", "off")
+# The frontier tier, never the router tier or a fast model (issue #505): the
+# sorting decides what the user sees first. Empty (an untiered deployment
+# with no model pinned): claude's own default, as every other turn there.
 CHAT_TRIAGE_MODEL = (os.environ.get("CHAT_TRIAGE_MODEL", "").strip()
-                     or ROUTER_MODEL or CLAUDE_MODEL or "haiku")
+                     or FRONTIER_MODEL or CLAUDE_MODEL)
 # Empty (and no frontier tier): the companion thread's own model.
 CHAT_TRIAGE_FOLLOWUP_MODEL = (os.environ.get("CHAT_TRIAGE_FOLLOWUP_MODEL", "").strip()
                               or FRONTIER_MODEL)
 CHAT_TRIAGE_BATCH = max(1, int(os.environ.get("CHAT_TRIAGE_BATCH", "12")))
 CHAT_TRIAGE_CONCURRENCY = max(1, int(os.environ.get("CHAT_TRIAGE_CONCURRENCY", "4")))
-CHAT_TRIAGE_TIMEOUT = float(os.environ.get("CHAT_TRIAGE_TIMEOUT", "180"))
+# A frontier call over a batch of twelve chats takes longer than a fast
+# model's did.
+CHAT_TRIAGE_TIMEOUT = float(os.environ.get("CHAT_TRIAGE_TIMEOUT", "300"))
 # Off by default (0): a follow-up is a full-tool turn on a correspondent's
 # words, and nothing in the backend yet holds that turn to "send nothing,
 # change no flag" — only its prompt does (docs/chat-triage.md, "Follow-ups
@@ -16607,13 +17995,13 @@ CHAT_TRIAGE_FOLLOWUP_CONCURRENCY = max(1, int(os.environ.get(
 
 
 def _triage_classify(prompt: str) -> str | None:
-    """One batch through the fast model: its answer text, or None for a
+    """One batch through the sorting model: its answer text, or None for a
     call that gave none. Spawned as the mail trim's turn is — no tools, no
     MCP server, no session kept, away from /workspace — since every word of
     the prompt but the instruction is a correspondent's."""
     cmd = [
         "claude", "-p", "--output-format=json",
-        "--model", CHAT_TRIAGE_MODEL,
+        *(["--model", CHAT_TRIAGE_MODEL] if CHAT_TRIAGE_MODEL else []),
         "--no-session-persistence",
         "--allowed-tools", "",
         "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
@@ -16720,7 +18108,9 @@ def _triage_payload() -> dict:
     doc = _TRIAGE_STORE.snapshot()
     return {"enabled": CHAT_TRIAGE, "running": _TRIAGE.running, "busy": _TRIAGE.busy,
             "model": CHAT_TRIAGE_MODEL, "run": doc.get("run"),
-            "entries": doc.get("entries") or {}, "notes": doc.get("notes") or []}
+            "entries": doc.get("entries") or {}, "notes": doc.get("notes") or [],
+            # The sweeps: when they run (docs/chat-triage.md, "When it runs").
+            "sweep": _sweep_payload()}
 
 
 def _triage_replied(chat: dict) -> str | None:
@@ -16737,10 +18127,12 @@ def _triage_replied(chat: dict) -> str | None:
 
 
 def _triage_start(again: bool, feedback=None) -> tuple[int, dict]:
-    """Start a run over the unread chats (POST /chats/triage): 202 with the
-    run started, 200 while one is already running (that run's state).
+    """A sweep now, on the user's press (POST /chats/triage): the Desk's
+    chats with no fresh sorting, and the instructed turns waiting for a
+    sweep (_sweep_start). 202 with the run started, 200 while one is already
+    running (that run's state).
     ``feedback`` is a note from the user on how to sort: saved for every
-    run from now on, and the run it comes with sorts every unread chat again
+    run from now on, and the run it comes with sorts every Desk chat again
     (``again``) — but one an arrival turn judged — so the note applies to
     all of them. A note is saved even
     while a run is busy; the answer then says no run started."""
@@ -16761,24 +18153,540 @@ def _triage_start(again: bool, feedback=None) -> tuple[int, dict]:
         except ValueError as exc:
             return 400, {"error": str(exc)}
         again = True
-    if not _TRIAGE.running:
-        # Only the entries of chats that are really gone: deleted (no state
-        # document any more) or merged into another. A chat that is missing
-        # from this one list is not gone — the life store may be serving an
-        # older index for minutes after a restart (a resumed blue-green
-        # slot), and pruning by the list alone then erased every arrival
-        # turn's word for the chats that index did not have yet, so the next
-        # press judged them again and overruled the turn. The test runs under
-        # the store's lock, so an arrival's word written meanwhile is judged
-        # too (exists() is a stat and takes no lock of its own).
-        merged_away = _CHAT_STATE.merged_away()
-        listed = {c["id"] for c in chats}
-        _TRIAGE_STORE.prune(lambda cid: cid in listed or (
-            cid not in merged_away and _CHAT_STATE.exists(cid)))
-    scope = [{"id": c["id"], "seq": c.get("inbound_seq"), "replied": _triage_replied(c)}
-             for c in chats if c.get("list_group") == "unread"]
-    started = _TRIAGE.start(scope, again=again)
+    # The scope is the Desk, read chats included (_sweep_scope); the prune
+    # there drops only the entries of chats that are really gone (_sweep_prune).
+    started = _sweep_start("press", again=again, chats=chats)
     return (202 if started.get("started") else 200), {**started, **_triage_payload()}
+
+
+# ── The sweep (docs/chat-triage.md, "When it runs") ─────────────────────────
+# A sweep sorts every Desk conversation whose sorting is missing or stale
+# (the tool-less pass above, on the frontier tier) and runs the turns of the
+# instructed senders whose instruction is timed `sweep`, which wait for it
+# (kb:instructionTiming, docs/contacts.md). It runs:
+#
+# - on the Triage press (POST /chats/triage), whatever the hour;
+# - on CHAT_SWEEP_SCHEDULE (scripts/chat_sweep.py; RETINUE_DISPLAY_TZ), where
+#   a slot with nothing new since the last sweep costs nothing — no model
+#   call is made;
+# - after every urgent arrival turn — a VIP's, or an instruction timed
+#   `arrival` — once that turn is over, at any hour. The urgent turn is never
+#   held for it, and it is never handed the other chats: it holds tools, and
+#   their words are strangers'. The sweep it starts is the tool-less pass.
+#
+# A sweep only proposes: nothing is moved, archived or binned by it.
+CHAT_SWEEP_SCHEDULE_TEXT = os.environ.get("CHAT_SWEEP_SCHEDULE", chat_sweep.DEFAULT_SCHEDULE)
+try:
+    CHAT_SWEEP_RULES = chat_sweep.parse_schedule(CHAT_SWEEP_SCHEDULE_TEXT)
+except ValueError as _exc:
+    print(f"[web-gateway] CHAT_SWEEP_SCHEDULE is not a schedule ({_exc}); "
+          f"using the default {chat_sweep.DEFAULT_SCHEDULE!r}", flush=True)
+    CHAT_SWEEP_SCHEDULE_TEXT = chat_sweep.DEFAULT_SCHEDULE
+    CHAT_SWEEP_RULES = chat_sweep.parse_schedule(CHAT_SWEEP_SCHEDULE_TEXT)
+# How many chats one automatic sweep (the schedule, an urgent turn) sorts at
+# most, the newest first; the rest are still new at the next slot. Bounds the
+# first sweeps after a deployment, which meet every read chat never sorted.
+CHAT_SWEEP_MAX = max(1, int(os.environ.get("CHAT_SWEEP_MAX", "96")))
+# …and how many one Triage press sorts at most, the newest first: generous,
+# but a bound on what the first press after an upgrade (every read Desk chat
+# never sorted) can spend. The rest are sorted by the next press or sweeps;
+# the page says how many are left (`sweep.unsorted`).
+CHAT_SWEEP_PRESS_MAX = max(1, int(os.environ.get("CHAT_SWEEP_PRESS_MAX", "200")))
+# Instructed turns a sweep runs at once (each a full companion turn), and how
+# many times one waiting arrival is tried before it is given up on.
+CHAT_SWEEP_TURN_CONCURRENCY = max(1, int(os.environ.get("CHAT_SWEEP_TURN_CONCURRENCY", "2")))
+CHAT_SWEEP_TURN_ATTEMPTS = 3
+# How long a sweep that found the sorting busy waits for it before it gives
+# up (the next slot sweeps then).
+CHAT_SWEEP_FOLLOW_WAIT = 3600.0
+CHAT_SWEEP_TICK_SECONDS = 30.0
+
+# The instructed arrivals that wait for the sweep, durably: accepted on
+# arrival, so nothing else remembers them across a restart.
+_SWEEP_DEFERRED = chat_sweep.DeferredTurns(CHAT_STATE_DIR / "sweep-deferred.json")
+_sweep_lock = threading.Lock()
+# turns: the thread running waiting turns; inflight: (chat, key) of records
+# whose turn this process started and has not seen end; follow: a sweep that
+# found the sorting busy and runs once it is free.
+_sweep_state: dict = {"turns": None, "inflight": set(), "follow": None}
+
+
+def _sweep_timing_allows() -> bool:
+    """Whether an instruction may wait for the sweep: only where sweeps run
+    by themselves. With the sorting off or no schedule nothing would come to
+    work it, so a `sweep` timing is worked on arrival then."""
+    return CHAT_TRIAGE and bool(CHAT_SWEEP_RULES) and CHAT_ARRIVAL_TURNS
+
+
+def _sweep_defer(chat_id: str, entry: dict, files, person: dict | None, *, mail: bool,
+                 quiet: bool, again: bool, untold: bool, seq: int | None,
+                 read_seq, stamp: str | None = None) -> bool:
+    """An instructed arrival (not a VIP's) whose instruction is timed
+    `sweep`: owe it a turn at the next sweep instead of one now. True where
+    it is owed (now, or already — a repeated offer), False where it is to be
+    worked now as ever (the timing is `arrival`, sweeps do not run by
+    themselves, or the record could not be written).
+
+    What the arrival turn would have been started with is kept, and what
+    its ring needs: the read count at arrival, so a user who reads the chat
+    before the sweep is not rung for it (_instructed_read_since). A mail
+    stays owed on the chat's state meanwhile (chat_state.owes): it is told
+    when that ring goes out, as for a turn started on arrival."""
+    if person is None or contacts_mod.instruction_timing(person) != "sweep":
+        return False
+    if not _sweep_timing_allows():
+        return False
+    mid = str(entry.get("message_id") or "")
+    if mid and not _SWEEP_DEFERRED.has(chat_id, mid):
+        with _chat_turns_lock:
+            if (chat_id, mid) in _CHAT_ARRIVAL_JOBS:
+                # A repeat of a message whose turn this process has started
+                # already (the sweep's own, or one from before the timing
+                # changed): its handle answers for it, as for any repeat —
+                # a mail's failed turn is retried there.
+                return False
+    waits = not quiet
+    ring = waits and (not again or untold)
+    record = {
+        "message_id": entry.get("message_id"),
+        "entry": {k: v for k, v in entry.items() if k != "chat_id"},
+        "files": _store_message_files(files) if files else [],
+        "seq": seq, "read_seq": int(read_seq or 0),
+        "ring": bool(ring), "told": bool(waits and not ring), "mail": bool(mail),
+        "at": chat_state_mod.iso_z(),
+        # Where the chat stood when the arrival was deferred: an archive
+        # since (the user's Shelf, a rule's) cancels the turn
+        # (_sweep_start_turn). A muted chat stays archived on arrival.
+        "archived": bool(_CHAT_STATE.get(chat_id).get("archived")),
+    }
+    if not mid:
+        # No message id: keyed by the message itself, by the stamp as the
+        # event carried it (``ts`` may have been taken as now for a clock
+        # running fast, which a retry would take anew) — so a retried POST
+        # is no second record (chat_sweep.fingerprint).
+        record["key"] = chat_sweep.fingerprint(chat_id, {**entry, "ts": stamp or entry.get("ts")})
+    try:
+        added = _SWEEP_DEFERRED.add(chat_id, record)
+    except OSError as exc:
+        print(f"[web-gateway] sweep: could not keep the arrival in {chat_id} for the sweep "
+              f"({exc}); working it now", flush=True)
+        return False
+    if added:
+        print(f"[web-gateway] sweep: an instructed arrival in {chat_id} waits for the "
+              "next sweep", flush=True)
+    return True
+
+
+def _sweep_scope(chats: list[dict]) -> list[dict]:
+    """The chats a sweep sorts: the Desk — not archived, not binned, read or
+    unread — but a starred chat (it stands outside the sorting), a chat that
+    waits on the other side (the user wrote last: the Shelf, until an
+    answer comes or the date it was expected by passes), and a chat whose
+    instructed arrival waits for this sweep's turn (that turn gives its
+    word), and a chat whose expected answer did not come (``no_answer``:
+    the page puts it under Needs you whatever a sorting says, so sorting it
+    would buy nothing). Newest first, as the list is."""
+    waiting = _SWEEP_DEFERRED.chats()
+    return [{"id": c["id"], "seq": c.get("inbound_seq"), "replied": _triage_replied(c),
+             "protected": bool(c.get("protected"))}
+            for c in chats
+            if c.get("list_group") in ("unread", "read") and not c.get("archived")
+            and not c.get("binned_at") and not c.get("starred") and not c.get("waiting")
+            and not c.get("no_answer") and c["id"] not in waiting]
+
+
+def _sweep_unsorted(scope: list[dict]) -> bool:
+    """Whether a chat in scope has something no sorting has looked at."""
+    return any(chat_triage.is_new(_TRIAGE_STORE.entry(c["id"]), c.get("seq"), c.get("replied"))
+               for c in scope)
+
+
+def _sweep_has_new(scope: list[dict]) -> bool:
+    """Whether a sweep has anything to do: an instructed arrival waits, or a
+    chat in scope has something no sorting has looked at."""
+    return bool(_SWEEP_DEFERRED.chats()) or _sweep_unsorted(scope)
+
+
+def _sweep_prune(chats: list[dict]) -> None:
+    """Drop the entries of chats that are really gone: deleted (no state
+    document any more) or merged into another. A chat that is missing from
+    this one list is not gone — the life store may be serving an older index
+    for minutes after a restart (a resumed blue-green slot), and pruning by
+    the list alone then erased every arrival turn's word for the chats that
+    index did not have yet, so the next press judged them again and
+    overruled the turn. The test runs under the store's lock, so an
+    arrival's word written meanwhile is judged too (exists() is a stat and
+    takes no lock of its own)."""
+    merged_away = _CHAT_STATE.merged_away()
+    listed = {c["id"] for c in chats}
+    _TRIAGE_STORE.prune(lambda cid: cid in listed or (
+        cid not in merged_away and _CHAT_STATE.exists(cid)))
+
+
+def _sweep_start(reason: str, *, again: bool = False, limit: int | None = None,
+                 chats: list[dict] | None = None) -> dict:
+    """Run a sweep: the waiting instructed turns (in the background) and the
+    sorting over the Desk. Returns what TriageRunner.start says (``started``
+    False while a sorting or its follow-ups are still busy — a scheduled or
+    urgent sweep then runs once they are over). Raises where the chat list
+    cannot be read."""
+    turns = bool(_SWEEP_DEFERRED.chats())
+    _sweep_turns_kick()
+    if not CHAT_TRIAGE:
+        return {"started": False, "disabled": True, "turns": turns}
+    if chats is None:
+        chats = _chats_payload()["chats"]
+    if not _TRIAGE.running:
+        _sweep_prune(chats)
+    scope = _sweep_scope(chats)
+    if reason != "press" and not _TRIAGE.busy and not _sweep_unsorted(scope):
+        # Nothing to sort: nothing is spent — not even the run record the
+        # page shows is rewritten, nor the last sort it names (`last_at`:
+        # a skipped slot sorted nothing). The slot itself is noted by the
+        # tick (`slot`). (Waiting instructed turns, if any, were started
+        # above.) Nothing is left unsorted either, whatever a capped sweep
+        # left before.
+        if _TRIAGE_STORE.sweep().get("deferred"):
+            _TRIAGE_STORE.set_sweep(deferred=0)
+        return {"started": False, "total": 0, "nothing_new": not turns, "turns": turns}
+    if limit is None and reason == "press":
+        # Even the press sorts at most CHAT_SWEEP_PRESS_MAX, the newest
+        # first: the first press after an upgrade meets every read chat
+        # never sorted. The rest are the next press's or sweep's
+        # (``deferred``, shown on the page as not sorted yet).
+        limit = CHAT_SWEEP_PRESS_MAX
+    # Follow-ups (off by default) only for the press: they are full-tool
+    # turns on a correspondent's words, which only the user's press buys.
+    started = _TRIAGE.start(scope, again=again, limit=limit,
+                            followups=reason == "press")
+    if started.get("started"):
+        _TRIAGE_STORE.set_sweep(last_at=chat_state_mod.iso_z(), reason=reason,
+                                deferred=int(started.get("deferred") or 0))
+    elif reason != "press":
+        _sweep_follow(reason)
+    return started
+
+
+def _sweep_follow(reason: str) -> None:
+    """A sweep that found the sorting busy runs once it is free — one such
+    wait at a time, whatever asked for it."""
+    with _sweep_lock:
+        t = _sweep_state.get("follow")
+        if t is not None and t.is_alive():
+            return
+
+        def wait_then_sweep() -> None:
+            deadline = time.time() + CHAT_SWEEP_FOLLOW_WAIT
+            while _TRIAGE.busy and time.time() < deadline:
+                time.sleep(2)
+            try:
+                _sweep_start(reason, limit=CHAT_SWEEP_MAX)
+            except Exception as exc:  # noqa: BLE001 - the next slot tries again
+                print(f"[web-gateway] sweep ({reason}) failed ({exc!r})", flush=True)
+
+        t = threading.Thread(target=wait_then_sweep, name="chat-sweep-follow", daemon=True)
+        _sweep_state["follow"] = t
+    t.start()
+
+
+def _sweep_request(reason: str) -> None:
+    """Start a sweep off the caller's thread (an urgent turn that just
+    ended); a failure is logged, never raised."""
+    def run() -> None:
+        try:
+            _sweep_start(reason, limit=CHAT_SWEEP_MAX)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[web-gateway] sweep ({reason}) failed ({exc!r})", flush=True)
+
+    threading.Thread(target=run, name="chat-sweep", daemon=True).start()
+
+
+def _sweep_after_turn(arrivals: list[dict]) -> None:
+    """Every urgent turn also sweeps: an arrival turn started on arrival — a
+    VIP's, or an instruction timed `arrival` — that is over starts a sweep
+    now, at any hour. A turn the sweep itself started (``swept``) does not.
+    The sweep resets the clock: the next scheduled slot then finds nothing
+    new, unless something came in since, and costs nothing."""
+    if any(not a.get("swept") for a in arrivals):
+        _sweep_request("urgent")
+
+
+def _sweep_turns_kick() -> None:
+    """Start the thread that runs the waiting instructed turns, unless one
+    runs or none waits."""
+    with _sweep_lock:
+        t = _sweep_state.get("turns")
+        if t is not None and t.is_alive():
+            return
+        todo = [(cid, r) for cid, r in _SWEEP_DEFERRED.pending()
+                if (cid, r["key"]) not in _sweep_state["inflight"]]
+        if not todo:
+            return
+        t = threading.Thread(target=_sweep_turns, args=(todo,), name="chat-sweep-turns",
+                             daemon=True)
+        _sweep_state["turns"] = t
+    t.start()
+
+
+def _sweep_turns(todo: list[tuple[str, dict]]) -> None:
+    """Run the waiting instructed turns, chat by chat, a few at once: each
+    chat's arrivals are queued together, so its worker takes them in one
+    turn where they share a brief (_chat_arrival_worker)."""
+    by_chat: dict[str, list[dict]] = {}
+    for cid, record in todo:
+        by_chat.setdefault(cid, []).append(record)
+    with ThreadPoolExecutor(max_workers=CHAT_SWEEP_TURN_CONCURRENCY,
+                            thread_name_prefix="chat-sweep-turn") as pool:
+        for _ in pool.map(lambda item: _sweep_chat_turns(*item), by_chat.items()):
+            pass
+
+
+def _sweep_chat_turns(chat_id: str, records: list[dict]) -> None:
+    """One chat's waiting arrivals: start their turns, wait for them, and
+    settle the records — done ones leave the store; a failed one is tried
+    again at the next sweep (its ring went out by the failure rule, so the
+    retry rings nothing), up to CHAT_SWEEP_TURN_ATTEMPTS."""
+    started: list[tuple[dict, str]] = []
+    for record in records:
+        key = record["key"]
+        with _sweep_lock:
+            _sweep_state["inflight"].add((chat_id, key))
+        try:
+            job_url = _sweep_start_turn(chat_id, record)
+        except Exception as exc:  # noqa: BLE001 - one record must not sink the rest
+            print(f"[web-gateway] sweep: the turn for {chat_id} could not start ({exc!r})",
+                  flush=True)
+            _sweep_turn_failed(chat_id, record, "the turn could not start", rang=False)
+            job_url = None
+        if job_url is None:
+            with _sweep_lock:
+                _sweep_state["inflight"].discard((chat_id, key))
+            continue
+        if job_url == "":
+            with _sweep_lock:
+                _sweep_state["inflight"].discard((chat_id, key))
+            _SWEEP_DEFERRED.remove(chat_id, key)
+            continue
+        started.append((record, job_url))
+    for record, job_url in started:
+        key = record["key"]
+        job_id = job_url.rsplit("/", 1)[-1]
+        # The worker finishes every job it is handed (_chat_arrival_worker),
+        # and the instruction's own timeout has rung the message long before
+        # a turn could run this long; a job the store no longer holds ends
+        # the wait as a failure.
+        job = _get_job(job_id)
+        while job is not None and job.get("status") == "pending":
+            time.sleep(1)
+            job = _get_job(job_id)
+        if job is not None and job.get("status") == "done":
+            _SWEEP_DEFERRED.remove(chat_id, key)
+        else:
+            _sweep_turn_failed(chat_id, record, "the turn did not complete")
+        with _sweep_lock:
+            _sweep_state["inflight"].discard((chat_id, key))
+
+
+def _sweep_turn_failed(chat_id: str, record: dict, why: str, *, rang: bool = True) -> None:
+    """A waiting arrival's turn failed (or could not start): its ring went
+    out by the failure rule, so a retry is told the user knows — unless a
+    mail's ring could not go out and is still owed (chat_state.owes); and
+    after CHAT_SWEEP_TURN_ATTEMPTS it is given up on (a ring still owed then
+    goes out by the failure rule, so no message is swallowed)."""
+    live = _live_chat(chat_id)
+    mid = str(record.get("message_id") or "") or None
+    if record.get("mail") and record.get("ring"):
+        rang = not _arrival_untold(_CHAT_STATE.get(live), mid, record.get("seq"))
+    attempts = int(record.get("attempts") or 0) + 1
+    if attempts >= CHAT_SWEEP_TURN_ATTEMPTS:
+        print(f"[web-gateway] sweep: the turns for an arrival in {chat_id} gave up after "
+              f"{attempts} attempts ({why})", flush=True)
+        if record.get("ring") and not rang:
+            _instructed_deliver({"chat_id": live, "entry": dict(record["entry"], chat_id=live),
+                                 "inbound_seq": record.get("seq"), "message_id": mid,
+                                 "swept": True},
+                                None, why, note=False)
+        _SWEEP_DEFERRED.remove(chat_id, record["key"])
+        return
+    fields = {"attempts": attempts}
+    if rang and record.get("ring"):
+        fields.update(ring=False, told=True)
+    _SWEEP_DEFERRED.update(chat_id, record["key"], **fields)
+
+
+def _sweep_drop_deferred(chat_id: str, why: str) -> int:
+    """Drop every arrival of the chat that waits for the next sweep's turn,
+    each noted as told (_arrival_told): the chat has left the Desk — a rule
+    took it, the user binned or shelved it — and that is the answer to
+    those messages; no turn runs for them and nothing rings. Returns how
+    many were dropped. A turn already started for one runs on."""
+    live = _live_chat(chat_id)
+    dropped = 0
+    for cid, record in _SWEEP_DEFERRED.pending():
+        if cid != chat_id and _live_chat(cid) != live:
+            continue
+        _SWEEP_DEFERRED.remove(cid, record["key"])
+        _arrival_told(live, str(record.get("message_id") or "") or None)
+        dropped += 1
+    if dropped:
+        print(f"[web-gateway] sweep: {dropped} waiting arrival(s) in {live} dropped ({why})",
+              flush=True)
+    return dropped
+
+
+def _sweep_moved_away(doc: dict, record: dict) -> str | None:
+    """Why a waiting arrival is owed no turn any more because of where its
+    chat is now, or None: the chat is in the Bin, or was put on the Shelf
+    since the arrival was deferred (by the user or a rule). For a record
+    from before the place was kept, a muted chat counts as one that was
+    away already (muting is the one archive an arrival does not undo)."""
+    if doc.get("binned_at"):
+        return "the chat is in the Bin"
+    was = record.get("archived")
+    if was is None:
+        was = bool(doc.get("muted"))
+    if doc.get("archived") and not was:
+        return "the chat was put on the Shelf since"
+    return None
+
+
+def _sweep_start_turn(chat_id: str, record: dict) -> str | None:
+    """Start the turn one waiting arrival is owed: the job path; "" where
+    nothing is owed any more (the chat or the message is gone, the chat
+    left the Desk since — binned, or shelved by the user or a rule — or
+    the instruction was taken away and the message was delivered as
+    anyone's); None where it could not start (retried at the next sweep)."""
+    live = _live_chat(chat_id)
+    mid = str(record.get("message_id") or "") or None
+    if (not _CHAT_STATE.exists(live)
+            or (mid and _chat_record_erased(live, message_id=mid))):
+        return ""
+    entry = dict(record["entry"], chat_id=live)
+    doc = _CHAT_STATE.get(live)
+    away = _sweep_moved_away(doc, record)
+    if away:
+        # The user's (or their rule's) answer to the chat: no turn, no
+        # ring, and the arrival owes nothing more.
+        print(f"[web-gateway] sweep: the waiting arrival in {live} gets no turn ({away})",
+              flush=True)
+        _arrival_told(live, mid)
+        return ""
+    if record.get("mail") and chat_state_mod.turn_done(doc, mid):
+        # Its turn completed before a restart that came before this record
+        # could be dropped: nothing more is owed but, where it could not go
+        # out, its ring.
+        if _arrival_untold(doc, mid, record.get("seq")):
+            _instructed_deliver({"chat_id": live, "entry": entry, "swept": True,
+                                 "inbound_seq": record.get("seq"), "message_id": mid},
+                                None, "the turn it waited on is over", note=False)
+        return ""
+    channel = (chat_state_mod.split_chat_id(live) or ("",))[0]
+    mail = bool(record.get("mail"))
+    # The place the arrival has in the chat's count now (a merge renumbers).
+    seq = chat_state_mod.recent_place(doc, mid) or record.get("seq")
+    # The instruction as it stands now: the user may have changed it since.
+    person = _instructed_person(channel, entry.get("gate_sender") if mail else entry.get("sender"))
+    if person is None:
+        # No instruction any more: the message is delivered as anyone's, if
+        # its ring was still owed and the user has not read past it since,
+        # and no turn runs.
+        seen = _instructed_read_since(doc, {"entry": entry, "inbound_seq": seq,
+                                            "read_seq": int(record.get("read_seq") or 0)})
+        if record.get("ring") and not doc.get("muted") and not seen:
+            decision, _item = _attention_arrive_chat(live, doc, entry, None, attended=seq)
+            if decision["deliver"] == "push" or (not ATTENTION_PUSH_GATE and not mail):
+                _chat_push_notification(live, doc, entry,
+                                        urgency="high" if decision["deliver"] == "push" else None)
+        _arrival_told(live, mid)
+        return ""
+    ring = ({"read_seq": int(record.get("read_seq") or 0), "inbound_seq": seq}
+            if record.get("ring") else None)
+    if mid and int(record.get("attempts") or 0) > 0:
+        # A retry mints a fresh handle: the failed one is this sweep's to
+        # replace, not an answer to the message.
+        with _chat_turns_lock:
+            _CHAT_ARRIVAL_JOBS.pop((live, mid), None)
+    job_url = _start_chat_arrival_turn(
+        live, entry, person=person, vip=False, ring=ring, told=bool(record.get("told")),
+        again=False, seq=seq, stored_files=record.get("files") or [], swept=True)
+    if job_url is None:
+        if ring is not None:
+            _instructed_deliver({"chat_id": live, "entry": entry, "inbound_seq": seq,
+                                 "message_id": mid, "swept": True},
+                                None, "no turn could be started", note=False)
+        _sweep_turn_failed(chat_id, record, "no turn could be started", rang=ring is not None)
+    return job_url
+
+
+def _sweep_now_local() -> datetime:
+    return datetime.now(_display_tz())
+
+
+def _sweep_next_at(now: datetime | None = None) -> str | None:
+    slot = chat_sweep.next_slot(CHAT_SWEEP_RULES, now or _sweep_now_local())
+    return slot.isoformat() if slot else None
+
+
+def _sweep_payload() -> dict:
+    """GET /chats/triage's `sweep`: whether one runs, when the last ran, the
+    next scheduled slot (null: no schedule) and the schedule as configured."""
+    rec = _TRIAGE_STORE.sweep()
+    with _sweep_lock:
+        t = _sweep_state.get("turns")
+        turns = t is not None and t.is_alive()
+    return {"running": bool(_TRIAGE.running or turns), "last_at": rec.get("last_at"),
+            "next_at": _sweep_next_at(),
+            "schedule": CHAT_SWEEP_SCHEDULE_TEXT if CHAT_SWEEP_RULES else "off",
+            # The chats whose instructed arrival waits for the next sweep's
+            # turn (shown under New arrivals until it has given its word).
+            "waiting": sorted(_SWEEP_DEFERRED.chats()),
+            # How many Desk chats the last sweep left unsorted for its cap
+            # (CHAT_SWEEP_MAX, CHAT_SWEEP_PRESS_MAX): the next press or
+            # sweep takes them.
+            "unsorted": int(rec.get("deferred") or 0)}
+
+
+def _sweep_tick(now: datetime | None = None) -> str | None:
+    """The schedule's clock: at a slot not handled yet, sweep — unless
+    nothing is new since the last sweep, when the slot is handled with no
+    model call at all. Returns what it did ("swept", "skipped", or None for
+    no slot due). The slot is noted before anything runs, so a sweep that
+    fails is not retried every tick until the next slot."""
+    if not CHAT_SWEEP_RULES:
+        return None
+    now = now or _sweep_now_local()
+    handled = _sweep_slot_parse(_TRIAGE_STORE.sweep().get("slot"))
+    slot = chat_sweep.due(CHAT_SWEEP_RULES, now, handled)
+    if slot is None:
+        return None
+    _TRIAGE_STORE.set_sweep(slot=slot.isoformat())
+    if not CHAT_TRIAGE:
+        _sweep_turns_kick()
+        return "skipped"
+    started = _sweep_start("schedule", limit=CHAT_SWEEP_MAX)
+    if started.get("nothing_new"):
+        return "skipped"
+    print(f"[web-gateway] sweep: the {slot.strftime('%a %H:%M')} slot "
+          f"({started.get('total', 0)} to sort)", flush=True)
+    return "swept"
+
+
+def _sweep_slot_parse(value) -> datetime | None:
+    """A stored slot (ISO with its offset) as an aware datetime, or None."""
+    try:
+        when = datetime.fromisoformat(str(value or ""))
+    except ValueError:
+        return None
+    return when if when.tzinfo else None
+
+
+def _sweep_loop() -> None:
+    while True:
+        try:
+            _sweep_tick()
+        except Exception as exc:  # noqa: BLE001 - the loop must survive a bad slot
+            print(f"[web-gateway] sweep tick failed ({exc!r})", flush=True)
+        time.sleep(CHAT_SWEEP_TICK_SECONDS)
 
 
 def _chat_messages_payload(chat_id: str, before: str | None = None) -> dict:
@@ -16937,7 +18845,8 @@ def _chat_messages_payload(chat_id: str, before: str | None = None) -> dict:
             # list states, as far as the state document knows them.
             "unread": chat_state_mod.arrived_since_read(doc),
             "list_group": _chat_list_group(
-                bool(doc.get("archived")), chat_state_mod.arrived_since_read(doc)),
+                bool(doc.get("archived")), chat_state_mod.arrived_since_read(doc),
+                bool(doc.get("binned_at"))),
             "last_read": doc.get("last_read") or None,
             "archived": bool(doc.get("archived")),
             "muted": bool(doc.get("muted")),
@@ -16952,6 +18861,7 @@ def _chat_messages_payload(chat_id: str, before: str | None = None) -> dict:
             "pending": len(pending),
             "draft": doc.get("draft"),
             "companion": doc.get("companion"),
+            "companions_closed": _chat_companions_closed(doc),
             "instructed": doc.get("instructed") or None,
             "messages": _chat_messages_url(chat_id),
             **_mail_summary_fields(doc, channel, book, account),
@@ -16961,6 +18871,7 @@ def _chat_messages_payload(chat_id: str, before: str | None = None) -> dict:
             _mail_last(summary["last"], sender=newest.get("sender"),
                        sender_name=newest.get("sender_name"),
                        removed=bool(newest.get("removed")), book=book)
+        summary.update(_chat_waiting_fields(doc, summary["list_group"], summary.get("last")))
     summary["inbound_seq"] = shown_seq
     return {
         "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -18872,6 +20783,10 @@ def _attention_tick_loop() -> None:
             print(f"[web-gateway] reminder tick failed: {exc!r}", flush=True)
         _contacts_sync_policy()
         try:
+            _bin_shred_due()
+        except Exception as exc:  # noqa: BLE001 - the loop must survive
+            print(f"[web-gateway] shredder failed ({exc!r})", flush=True)
+        try:
             _chats_autolink(force=False)
         except Exception as exc:  # noqa: BLE001 - the loop must survive
             print(f"[web-gateway] contacts: autolink failed ({exc})", flush=True)
@@ -20151,6 +22066,23 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self._serve_inbox():
             return
+        # A chat with Ara (issue #505) is a dashboard thread: its row's writes
+        # are the thread's own.
+        rewritten, ara_thread = _ara_chat_rewrite(self.path.split("?", 1)[0])
+        if ara_thread is not None:
+            if rewritten.endswith("/read"):
+                conv = _conv_set_flags(ara_thread, unread=False,
+                                       read_at=datetime.now(timezone.utc).isoformat())
+                if conv is None:
+                    self._send_conv_missing(ara_thread)
+                    return
+                _chats_cache_invalidate()
+                self._send_json(200, {"id": _ara_chat_id(ara_thread), "last_read": conv.get("read_at"),
+                                      "unread": 0, "list_group": _chat_list_group(
+                                          bool(conv.get("archived")), 0, bool(conv.get("binned_at")))})
+                return
+            self.path = rewritten
+            _chats_cache_invalidate()
         if self.path.split("?", 1)[0].rstrip("/") == "/internal/apps/reminders/fire":
             self._handle_internal_reminder_fire()
             return
@@ -20187,6 +22119,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path.split("?", 1)[0] in ("/chats/compose", "/chats/compose/"):
             self._handle_chats_compose()
+            return
+        chat_rules_match = _CHAT_RULES_RE.match(self.path.split("?", 1)[0])
+        if chat_rules_match:
+            self._handle_chat_rules_post(*chat_rules_match.groups())
             return
         internal_chat_draft_match = _INTERNAL_CHAT_DRAFT_RE.match(self.path)
         if internal_chat_draft_match:
@@ -20254,6 +22190,14 @@ class Handler(BaseHTTPRequestHandler):
         if chat_send_match:
             self._handle_chat_send(chat_send_match.group(1))
             return
+        expect_match = _CHAT_EXPECT_RE.match(self.path)
+        if expect_match:
+            self._handle_chat_expect(expect_match.group(1))
+            return
+        companion_place = _CHAT_COMPANION_PLACE_RE.match(self.path)
+        if companion_place:
+            self._handle_chat_companion_place(companion_place.group(1), companion_place.group(2))
+            return
         chat_companion_match = _CHAT_COMPANION_RE.match(self.path)
         if chat_companion_match:
             self._handle_chat_companion(chat_companion_match.group(1))
@@ -20294,6 +22238,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.split("?", 1)[0].rstrip("/") == "/projects/item":
             self._handle_project_write()
             return
+        if self.path.split("?", 1)[0].rstrip("/") == "/projects/place":
+            self._handle_project_place()
+            return
         if self.path.split("?", 1)[0].rstrip("/") == "/news/feedback":
             self._handle_news_feedback()
             return
@@ -20331,6 +22278,10 @@ class Handler(BaseHTTPRequestHandler):
         unarchive_match = _CONV_UNARCHIVE_RE.match(self.path)
         if unarchive_match:
             self._handle_conversation_archive(unarchive_match.group(1), False)
+            return
+        conv_comp = _CONV_COMPANION_RE.match(self.path)
+        if conv_comp:
+            self._handle_conversation_companion(conv_comp.group(1), conv_comp.group(2))
             return
         conv_flags_match = _CONV_FLAGS_RE.match(self.path)
         if conv_flags_match:
@@ -20597,8 +22548,8 @@ class Handler(BaseHTTPRequestHandler):
     # ── Conversation tabs ─────────────────────────────────────────────────────
 
     def _handle_chats_triage_start(self) -> None:
-        """POST /chats/triage — the Triage button: sort the unread chats
-        (body ``{again?, feedback?}``; ``again`` sorts those already sorted
+        """POST /chats/triage — the Triage button: a sweep now, over the
+        Desk (body ``{again?, feedback?}``; ``again`` sorts those already sorted
         too, and ``feedback`` saves a note on how to sort and sorts again). It
         spends model calls on the user's press, so a cross-site page may not
         press it for them."""
@@ -20832,7 +22783,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_chats_list(self) -> None:
         try:
-            self._send_json(200, _chats_payload())
+            self._send_json(200, _chats_page_payload())
         except Exception as exc:  # store down — honest 502, like /projects
             self._send_json(502, {"error": "life store unreachable",
                                   "detail": str(exc)})
@@ -21159,11 +23110,96 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(200, {"id": chat_id,
                               "archived": bool(doc.get("archived")),
                               "muted": bool(doc.get("muted")),
-                              "starred": bool(doc.get("starred"))})
+                              "starred": bool(doc.get("starred")),
+                              "binned_at": doc.get("binned_at") or None,
+                              "kept": bool(doc.get("kept")) and not doc.get("archived")})
+
+    def _handle_chat_rules_post(self, internal, preview, rule_id, action) -> None:
+        """The user's rules (docs/chat-rules.md):
+
+            POST /chats/rules/preview        {match, target, include_protected?}
+                 -> {count, examples, protected_count, protected_examples, …}
+            POST /chats/rules                {match, target, include_protected?,
+                                              note?, apply?} -> {rule, moved}
+            POST /chats/rules/<id>/delete    -> {removed}
+            POST /chats/rules/<id>/restore   -> {id, restored, chats}
+
+        A rule moves chats with the user's own authority, so every POST is
+        the user's act: same-origin only (_user_act_same_origin), and only
+        through the reverse proxy (_request_from_edge), as a chat's flags
+        are. The /internal twins are scripts/chat-rules.py's
+        (_chat_rules_agent_allowed)."""
+        if internal:
+            body = self._agent_conversation_payload()
+            if body is None:
+                return
+            if not preview and not self._chat_rules_agent_allowed():
+                return
+        else:
+            if not self._user_act_same_origin():
+                return
+            # And, like a chat's flags, only through the reverse proxy: an
+            # agent inside the container (an arrival turn) must not reach the
+            # user's endpoint in place of the internal one and its proof.
+            ok, reason = self._request_from_edge("chat rules")
+            if not ok:
+                self._send_json(403, {
+                    "error": "rules are the user's own and are set here only from the "
+                             "dashboard through the reverse proxy",
+                    "detail": reason,
+                    "remedy": "On the user's word, Ara sets a rule with scripts/chat-rules.py "
+                              "(POST /internal/chats/rules)."})
+                return
+            body = self._read_json_body()
+            if body is None:
+                self._send_json(400, {"error": "invalid JSON"})
+                return
+        if preview:
+            self._send_json(*_rules_preview_answer(body))
+        elif action == "delete":
+            self._send_json(*_rules_remove(rule_id))
+        elif action == "restore":
+            self._send_json(*_rules_restore_answer(rule_id))
+        else:
+            self._send_json(*_rules_create(body))
+
+    def _chat_rules_agent_allowed(self) -> bool:
+        """Whether an agent's call that changes the rules (add, remove,
+        restore — not a preview) speaks for the user: it carries the proof of
+        a dashboard thread's turn the user started and that is running now
+        (``X-User-Turn``, RETINUE_USER_TURN — _user_turn_valid), and no
+        arrival turn's token. A rule moves every chat it catches, a person's
+        included, from now on; that is the user's word, never what an
+        arrival turn, a triage follow-up, a scheduled job or any session
+        without the proof decided. Answers 403 and returns False otherwise."""
+        if self.headers.get(ARRIVAL_TURN_HEADER, "").strip():
+            self._send_json(403, {"error": "an arrival turn cannot set or change rules: "
+                                           "a rule is the user's own word"})
+            return False
+        if not _user_turn_valid(self.headers.get(USER_TURN_HEADER, "").strip()):
+            self._send_json(403, {"error": "a rule is set only on the user's word: from a "
+                                           "dashboard thread's turn the user started "
+                                           "(RETINUE_USER_TURN), or by the user on the "
+                                           "Conversations page"})
+            return False
+        return True
+
+    def _handle_internal_chat_rules_list(self) -> None:
+        """GET /internal/chats/rules — the rules, for scripts/chat-rules.py:
+        token-gated like every /internal/chats call, read-only."""
+        if _sparql_cross_site(self.headers):
+            self._send_json(403, {"error": "cross-site request rejected"})
+            return
+        token = self.headers.get("X-Conversation-Backend-Token", "")
+        if not CONVERSATION_BACKEND_TOKEN or not hmac.compare_digest(
+                token, CONVERSATION_BACKEND_TOKEN):
+            self._send_json(403, {"error": "forbidden"})
+            return
+        self._send_json(200, _rules_listing())
 
     def _handle_internal_chat_flags(self, raw_id: str) -> None:
-        """An agent sets a chat's flags (body {archived?, muted?, starred?},
-        scripts/chat-flags.py): what a turn does that a standing instruction
+        """An agent sets a chat's flags (body {archived?, muted?, starred?,
+        binned?}, scripts/chat-flags.py): what a turn does that a standing instruction
         told to "file the document, then archive the mail"
         (docs/mail-chats.md, "The gate"), and what Ara does when the user
         asks her to archive or mute a chat.
@@ -21209,6 +23245,10 @@ class Handler(BaseHTTPRequestHandler):
         stands between a turn and the user's word is this, not the turn's
         cooperation. A merged id answers 410.
 
+        ``binned: true`` needs the user-turn proof whatever the chat: without
+        it the call is refused (403) and changes nothing — binning is the
+        user's act, and what lies in the Bin is shredded.
+
         This holds on the turn's own chat while the turn runs, and no
         further: an arrival turn's session holds the backend token every
         agent session holds, so a call it makes without its token about
@@ -21247,6 +23287,16 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._send_json(400, {"error": str(exc)})
             return
+        if record is None and flags.get("binned") is True and not users:
+            # Binning is the user's act alone (issue #505): the Shredder
+            # erases what lies in the Bin. Only a call that proves it speaks
+            # for them — a dashboard thread's turn they started, running now
+            # — may bin; a scheduled job, a follow-up or any other session
+            # proposes instead. (A turn's own call is refused in _turn_flags.)
+            self._send_json(403, {"error": "binning is the user's act: only a dashboard "
+                                           "thread's turn the user started may bin a chat "
+                                           "(RETINUE_USER_TURN); propose it instead"})
+            return
         extra: dict = {}
         if record is not None:
             doc, extra = _turn_flags(record, flags)
@@ -21267,7 +23317,9 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(200, {"id": doc.get("id", chat_id),
                               "archived": bool(doc.get("archived")),
                               "muted": bool(doc.get("muted")),
-                              "starred": bool(doc.get("starred")), **extra})
+                              "starred": bool(doc.get("starred")),
+                              "binned_at": doc.get("binned_at") or None,
+                              "kept": bool(doc.get("kept")) and not doc.get("archived"), **extra})
 
     def _handle_chat_reply_preview(self, raw_id: str) -> None:
         """GET /chats/<id>/reply-preview — to whom a reply in this mail
@@ -21666,6 +23718,12 @@ class Handler(BaseHTTPRequestHandler):
         if instruction is not False and instruction is not None and not isinstance(instruction, str):
             self._send_json(400, {"error": "instruction must be a string (empty removes it)"})
             return
+        # When the instruction is worked (kb:instructionTiming): "arrival",
+        # "sweep", or null/"" for none filed (= arrival); absent leaves it.
+        timing = payload.get("instruction_timing", False)
+        if timing is not False and timing is not None and not isinstance(timing, str):
+            self._send_json(400, {"error": "instruction_timing is 'arrival', 'sweep' or null"})
+            return
         # Handles are read, and a Telegram name resolved to its id over the
         # network, before the lock: a slow gateway must not stall the dashboard.
         try:
@@ -21696,7 +23754,8 @@ class Handler(BaseHTTPRequestHandler):
                                               importance=None if importance is False else importance,
                                               permits=permits or (), vip=bool(vip),
                                               instruction=instruction or None,
-                                              domains=list(domains or []) + add_domains)
+                                              domains=list(domains or []) + add_domains,
+                                              instruction_timing=timing or None)
                     verb, status = "add", 201
                     learned = []
                 else:
@@ -21708,7 +23767,8 @@ class Handler(BaseHTTPRequestHandler):
                                               vip=None if vip is None else bool(vip),
                                               instruction=instruction, domains=domains,
                                               add_domains=add_domains,
-                                              remove_domains=remove_domains)
+                                              remove_domains=remove_domains,
+                                              instruction_timing=timing)
                     verb, status = "update", 200
                     # A rename carries what the profile knows under the old name.
                     learned = (_attention_rename_sender(profile, before["name"], record["name"])
@@ -21930,6 +23990,84 @@ class Handler(BaseHTTPRequestHandler):
                                   "detail": str(exc)})
             return
         self._send_json(201 if created else 200, {"id": cid})
+
+    def _handle_chat_expect(self, raw_id: str) -> None:
+        """Expect an answer within N days (issue #505): body {days} (1 to
+        CHAT_EXPECT_MAX_DAYS) sets the chat's ``expect_by`` that many days
+        from now; {days: null} clears it. While the user's own message is the
+        newest, the chat waits on the Shelf; once ``expect_by`` passes with no
+        answer, it is back on the Desk, the row saying none came. A reply
+        ends the wait whatever was expected. The user's act, same origin.
+        Answers {id, expect_by, list_group}."""
+        if not self._user_act_same_origin():
+            return
+        chat_id = self._chat_id_or_404(raw_id)
+        if chat_id is None:
+            return
+        payload = self._read_json_body()
+        if payload is None or "days" not in payload:
+            self._send_json(400, {"error": "days (a number of days, or null) is required"})
+            return
+        days = payload.get("days")
+        if days is not None and (isinstance(days, bool) or not isinstance(days, (int, float))
+                                 or not 0 < days <= CHAT_EXPECT_MAX_DAYS):
+            self._send_json(400, {"error": f"days must be 1 to {CHAT_EXPECT_MAX_DAYS}, or null"})
+            return
+        when = None if days is None else (datetime.now(timezone.utc) + timedelta(days=days)) \
+            .isoformat(timespec="seconds").replace("+00:00", "Z")
+        doc = _CHAT_STATE.set_expect_by(chat_id, when)
+        _chats_cache_invalidate()
+        try:
+            summary = _chat_summary(chat_id)
+        except Exception:  # noqa: BLE001 — the write stands; the list says the rest
+            summary = None
+        self._send_json(200, {"id": chat_id, "expect_by": doc.get("expect_by"),
+                              "list_group": (summary or {}).get("list_group")})
+
+    def _handle_chat_companion_place(self, raw_id: str, action: str) -> None:
+        """The companion side panel (issue #505). ``close`` (the open
+        conversation's cross): it collapses to its summary at the head of
+        `companions_closed` — or simply goes, when nothing was said in it — and
+        the next question starts a fresh one. ``open`` {id} (a click on a
+        collapsed one): that one is the open conversation again, and the one
+        that was open is closed the same way. Answers the panel:
+        {companion, companions_closed}. Nothing is deleted either way."""
+        if not self._user_act_same_origin():
+            return
+        chat_id = self._chat_id_or_404(raw_id)
+        if chat_id is None:
+            return
+        target = None
+        if action == "open":
+            payload = self._read_json_body()
+            if payload is None:
+                self._send_json(400, {"error": "invalid JSON"})
+                return
+            target = str(payload.get("id") or "")
+            if not _CONV_ID_RE.fullmatch(target):
+                self._send_json(400, {"error": "id (a closed companion of this chat) is required"})
+                return
+        with _companion_lock:
+            if _chat_tombstoned(chat_id) and not _CHAT_STATE.exists(chat_id):
+                self._send_json(404, {"error": f"chat {chat_id} was deleted"})
+                return
+            doc = _CHAT_STATE.get(chat_id)
+            if target is not None:
+                if target not in (doc.get("companions_closed") or []):
+                    self._send_json(409, {"error": "not a closed companion of this chat"})
+                    return
+                if _load_conv(target) is None:
+                    _CHAT_STATE.drop_closed_companion(chat_id, target)
+                    self._send_json(409, {"error": "that conversation is gone"})
+                    return
+            was = doc.get("companion")
+            was_conv = _load_conv(str(was)) if was else None
+            keep = _conv_has_exchange(was_conv)
+            doc = _CHAT_STATE.swap_companion(chat_id, target, keep_open=keep)
+            if was_conv is not None and not keep:
+                _delete_conversation(str(was))
+        self._send_json(200, {"companion": doc.get("companion"),
+                              "companions_closed": _chat_companions_closed(doc)})
 
     def _handle_chat_send(self, raw_id: str) -> None:
         """Send {text} through the chat's own gateway as the user.
@@ -22254,6 +24392,9 @@ class Handler(BaseHTTPRequestHandler):
         # its read covers what had landed at the press and no more
         # (``seen``); the mailbox's read below is scoped by that cover.
         _CHAT_STATE.advance_last_read(chat_id, ts, everything=True, seen=seen)
+        # Whose turn (issue #505): a new message of the user's is a new wait;
+        # by when an answer is expected is asked of it afresh.
+        _CHAT_STATE.set_expect_by(chat_id, None, new_wait=True)
         # The reply is what the chat waited for: its attention item is handled.
         _attention_mark(f"chat:{chat_id}", "done", "replied")
         # And the mailbox follows the chat: a reply reads the thread there
@@ -22997,12 +25138,35 @@ class Handler(BaseHTTPRequestHandler):
             untold = mail and (counted or _arrival_untold(counted_doc, entry["message_id"],
                                                           inbound_seq))
             repeat = again and not untold
+            # The user's rules (docs/chat-rules.md), before anything else
+            # decides about the arrival: a message a rule takes goes to its
+            # place — the Shelf or the Bin, where a chat already there or
+            # further away stays — and is done with. No un-archive, no
+            # attention arrival, no push, no turn (a VIP's or an instructed
+            # sender's neither), no triage; the handover is accepted.
+            # A repeated offer of a mail is asked too, without a move: a rule
+            # that takes it now buys it no turn on the second offer either.
+            ruled = _chat_rule_arrival(chat_id, entry, counted_doc, move=not repeat)
+            if ruled is not None:
+                if untold:
+                    _arrival_told(chat_id, entry["message_id"])
+                body = {"ok": True, "id": chat_id, "pushed": False, "rule": ruled["id"]}
+                # Accepted as the normal path accepts (below): where this
+                # rail takes handovers (CHAT_ARRIVAL_TURNS), and a mail
+                # always — its gateway has nowhere else to forward it to.
+                # With the turns off a messenger's gateway forwards it on,
+                # as the switch means it to.
+                if payload.get("handover") is True and (CHAT_ARRIVAL_TURNS or mail):
+                    body["accepted"] = True
+                self._send_json(200, body)
+                return
             # A new message in an archived chat would otherwise land invisible;
             # muted is the explicit "keep it archived" opt-out. Decided inside
             # the state lock (see ChatState.unarchive_unless_muted): the
             # dashboard can set these flags concurrently now, and deciding
             # from a snapshot read a moment earlier would undo half of a mute.
-            doc = counted_doc if repeat else _CHAT_STATE.unarchive_unless_muted(chat_id)
+            doc = counted_doc if repeat else _CHAT_STATE.unarchive_unless_muted(
+                chat_id, protected=_chat_bin_returns(chat_id))
             gate = payload.get("gate") if isinstance(payload.get("gate"), dict) else None
             # Held classes (an ignored or quieted group) update the mirror
             # silently — the gate already decided they are not worth the user's
@@ -23117,7 +25281,15 @@ class Handler(BaseHTTPRequestHandler):
             # and skip the forward the switch is meant to restore.
             if handover:
                 accepted = True
-                if vip or defer:
+                if defer and _sweep_defer(chat_id, entry, payload.get("files"), person,
+                                          mail=mail, quiet=quiet, again=again,
+                                          untold=untold, seq=inbound_seq,
+                                          read_seq=doc.get("read_seq"), stamp=stamp):
+                    # An instruction timed `sweep`: the turn waits for the
+                    # next sweep, owed durably (_SWEEP_DEFERRED), and so does
+                    # the ring. Accepted now — the chat has the message.
+                    pass
+                elif vip or defer:
                     # One turn, whichever the sender is: a VIP's, briefed by
                     # their instruction when they carry one, or an instructed
                     # sender's, whose ring waits on it. For a mail offered
@@ -24040,6 +26212,37 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send_json(200, {"text": result})
 
+    def _handle_project_place(self) -> None:
+        """Bin, restore or shred a project (body {id, action: bin|unbin|shred};
+        issue #505, _project_place), shelve it or take it back to the Desk
+        (shelve|desk), or keep it against an agent's Bin proposal (keep). The
+        user's own act, like a chat's: same origin and through the reverse
+        proxy only."""
+        if not self._user_act_same_origin():
+            return
+        ok, reason = self._request_from_edge("project place")
+        if not ok:
+            self._send_json(403, {"error": "binning or shredding a project is the user's own "
+                                           "action, accepted only from the dashboard",
+                                  "detail": reason})
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            self._send_json(400, {"error": "invalid JSON"})
+            return
+        pid = str(payload.get("id") or "").strip()
+        action = payload.get("action")
+        if not pid or action not in ("bin", "unbin", "shred") + _PROJECT_PLACE_MORE:
+            self._send_json(400, {"error": "id and action (bin, unbin, shred, shelve, desk, "
+                                           "keep or undo) are required"})
+            return
+        try:
+            status, body = _project_place(pid, action, payload.get("fields"))
+        except Exception as exc:  # noqa: BLE001 — life store down
+            self._send_json(502, {"error": "life store unreachable", "detail": str(exc)})
+            return
+        self._send_json(status, body)
+
     def _handle_project_write(self) -> None:
         """Save a project file edited on its dashboard page.
 
@@ -24351,13 +26554,38 @@ class Handler(BaseHTTPRequestHandler):
         /internal/… when the user asks for the thread to stay archived.
         Unarchiving is the list's Restore: back in the list, and `muted`
         cleared with it, so the two ways back in never disagree."""
-        flags = {"archived": archived} if archived else {"archived": False, "muted": False}
+        flags = ({"archived": archived} if archived
+                 else {"archived": False, "muted": False, "binned_at": None})
         conv = _conv_set_flags(cid, **flags)
         if conv is None:
             self._send_conv_missing(cid)
             return
         _conv_archive_attention(cid, conv, archived)
         self._send_json(200, _conv_summary(conv))
+
+    def _handle_conversation_companion(self, pid: str, action: str | None) -> None:
+        """A conversation's companions (issue #505): no action mints (or
+        returns) the open one — {id}, 201 when made; ``close`` and ``open``
+        {id} work the side panel as on a chat. The user's act, same origin."""
+        if not self._user_act_same_origin():
+            return
+        if action is None:
+            try:
+                cid, created = _thread_companion(pid)
+            except LookupError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            self._send_json(201 if created else 200, {"id": cid})
+            return
+        target = None
+        if action == "open":
+            payload = self._read_json_body()
+            target = str((payload or {}).get("id") or "")
+            if not _CONV_ID_RE.fullmatch(target):
+                self._send_json(400, {"error": "id (a closed companion of this conversation) is required"})
+                return
+        status, body = _thread_companion_place(pid, target)
+        self._send_json(status, body)
 
     def _handle_conversation_flags(self, cid: str) -> None:
         """The user sets a thread's `archived` / `muted` / `starred` flags —
@@ -24376,7 +26604,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "invalid JSON"})
             return
         flags: dict[str, bool] = {}
-        for name in ("archived", "muted", "starred"):
+        for name in ("archived", "muted", "starred", "binned"):
             if name not in payload:
                 continue
             if not isinstance(payload[name], bool):
@@ -24384,8 +26612,25 @@ class Handler(BaseHTTPRequestHandler):
                 return
             flags[name] = payload[name]
         if not flags:
-            self._send_json(400, {"error": "archived, muted and/or starred (boolean) is required"})
+            self._send_json(400, {"error": "archived, muted, starred and/or binned (boolean) is required"})
             return
+        binned = flags.pop("binned", None)
+        if binned is not None:
+            # The Bin (issue #505): binning archives and unstars, keeps the
+            # thread whole, and the Shredder erases it after CHAT_BIN_DAYS;
+            # a chat's companion goes with its chat, never on its own.
+            current = _load_conv(cid)
+            if current is not None and current.get("kind") == "companion" and binned:
+                self._send_json(409, {"error": "a chat's companion thread goes with its chat"})
+                return
+            if binned:
+                flags.update(archived=True, starred=False,
+                             binned_at=(current or {}).get("binned_at")
+                             or datetime.now(timezone.utc).isoformat(timespec="seconds"))
+            else:
+                flags["binned_at"] = None
+        elif flags.get("archived") is False:
+            flags["binned_at"] = None
         conv = _conv_set_flags(cid, **flags)
         if conv is None:
             self._send_conv_missing(cid)
@@ -24432,7 +26677,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(409, {"error": "a chat's companion thread is deleted with its chat"})
             return
         _conv_live_clear(cid)   # a question its running turn asked dies with it
-        _delete_conversation(cid, by_user=True)
+        _delete_thread_with_companions(cid, conv)
         print(f"[web-gateway] deleted thread {cid} at the user's request", flush=True)
         self._send_json(200, {"deleted": True, "id": cid})
 
@@ -24464,6 +26709,12 @@ class Handler(BaseHTTPRequestHandler):
         # star is the user's word that they want it in view. Decided under
         # the conversations lock, so a star set at the same instant wins.
         unless_starred = payload.get("unless_starred") is True
+        # The Bin is the user's (issue #505): an agent can neither bin a
+        # thread nor take one out — an un-archive of a binned thread is
+        # refused like a message to it after THREAD_BIN_OPEN_HOURS.
+        if flags.get("archived") is False and (_load_conv(cid) or {}).get("binned_at"):
+            self._send_conv_binned(cid)
+            return
         conv = _conv_set_flags(cid, unless_starred=unless_starred, **dict(flags))
         if conv is None:
             self._send_conv_missing(cid)
@@ -24525,6 +26776,15 @@ class Handler(BaseHTTPRequestHandler):
                                   "id": cid, "deleted": True, "deleted_at": deleted_at})
         else:
             self._send_json(404, {"error": "not found"})
+
+    def _send_conv_binned(self, cid: str) -> None:
+        """The answer to an agent writing into a thread the user binned more
+        than THREAD_BIN_OPEN_HOURS ago (issue #505): 409 ``closed``. Nothing
+        was written — a message there would never be seen; news on the
+        subject goes into a new thread."""
+        self._send_json(409, {"error": "the user binned this conversation; open a new thread "
+                                       "for anything new on its subject",
+                              "id": cid, "binned": True, "closed": True})
 
     def _agent_conversation_payload(self) -> dict | None:
         """Authorize an agent conversation call and return its JSON body.
@@ -24630,6 +26890,9 @@ class Handler(BaseHTTPRequestHandler):
                 # about is dismissed, and a repeat must not raise it again.
                 self._send_conv_missing(gone)
                 return
+            if existing is not None and _conv_bin_closed(_load_conv(existing)):
+                self._send_conv_binned(existing)
+                return
             if existing is not None:
                 # Word-for-word what the thread already holds: a redelivery,
                 # absorbed here without a model call. Anything else has to be
@@ -24645,6 +26908,9 @@ class Handler(BaseHTTPRequestHandler):
         if key:
             with _conv_keys_lock:
                 existing = _conv_for_key(key)
+                if existing is not None and _conv_bin_closed(_load_conv(existing)):
+                    self._send_conv_binned(existing)
+                    return
                 if existing is not None:
                     self._send_json(200, self._reuse_thread(
                         existing, key, message, payload, context, agent, quiet))
@@ -24755,6 +27021,9 @@ class Handler(BaseHTTPRequestHandler):
         target = _load_conv(cid)
         if target is None:
             self._send_conv_missing(cid)
+            return
+        if _conv_bin_closed(target):
+            self._send_conv_binned(cid)
             return
         if message:
             message = _lint_presentation(message,
@@ -24876,6 +27145,8 @@ class Handler(BaseHTTPRequestHandler):
             params = urllib.parse.parse_qs(conv_query)
             if "all" in params:
                 scope = "all"
+            elif "bin" in params:
+                scope = "bin"
             elif "archived" in params:
                 scope = "archived"
             else:
@@ -24949,8 +27220,12 @@ class Handler(BaseHTTPRequestHandler):
             # Live projects view, computed from the life store on demand. No
             # static file, no extractor job — the .md frontmatter is the source
             # and the triples are indexed by qlever-dir's Markdown converter.
+            # The places (issue #505) ride along, additively; the Projects
+            # page asks for the Shelf's rest (?shelf=1) and the Bin (?bin=1).
+            params = urllib.parse.parse_qs(conv_query, keep_blank_values=True)
             try:
-                self._send_json(200, _fetch_projects())
+                self._send_json(200, _fetch_projects(
+                    places=True, shelf="shelf" in params, bin_="bin" in params))
             except Exception as exc:  # transport/parse — be honest, don't fake data
                 self._send_json(502, {"error": "life store unreachable",
                                       "detail": str(exc)})
@@ -24972,6 +27247,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if conv_path in ("/chats/triage", "/chats/triage/"):
             self._send_json(200, _triage_payload())
+            return
+        if conv_path in ("/chats/rules", "/chats/rules/"):
+            self._send_json(200, _rules_listing(), {"Cache-Control": "no-store"})
+            return
+        if conv_path in ("/internal/chats/rules", "/internal/chats/rules/"):
+            self._handle_internal_chat_rules_list()
             return
         if conv_path in ("/contacts", "/contacts/"):
             self._handle_contacts_get(conv_query)
@@ -25003,6 +27284,15 @@ class Handler(BaseHTTPRequestHandler):
             inline = "inline" in urllib.parse.parse_qs(conv_query)
             self._serve_conversation_attachment(att_match.group(1), att_match.group(2),
                                                 inline=inline)
+            return
+        comp_get = _CONV_COMPANION_RE.match(conv_path)
+        if comp_get and comp_get.group(2) is None:
+            parent = _load_conv(comp_get.group(1))
+            if parent is None:
+                self._send_conv_missing(comp_get.group(1))
+            else:
+                self._send_json(200, {"companion": parent.get("companion"),
+                                      "companions_closed": _chat_companions_closed(parent)})
             return
         conv_match = _CONV_GET_RE.match(conv_path)
         if conv_match:
@@ -25455,6 +27745,12 @@ if __name__ == "__main__":
     # The attention model's clock: breakpoints (digest times, scheduled mode
     # changes) and the half-hourly sweep run here, with no browser open.
     threading.Thread(target=_attention_tick_loop, name="attention-tick", daemon=True).start()
+    # The sweeps' clock (docs/chat-triage.md, "When it runs"). Where no
+    # sweep runs by itself any more (no schedule, sorting off), instructed
+    # turns that waited for one before the restart are worked now.
+    threading.Thread(target=_sweep_loop, name="chat-sweep-tick", daemon=True).start()
+    if not _sweep_timing_allows():
+        _sweep_turns_kick()
     # What the mailboxes are still owed (a read mark, an archive that did not
     # reach its gateway — also before the last restart) is made again here.
     threading.Thread(target=_mailbox_retry_loop, name="mailbox-retry", daemon=True).start()

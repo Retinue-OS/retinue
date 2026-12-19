@@ -5,11 +5,25 @@
 // its participants between the name and the preview (docs/mail-chats.md,
 // "What a chat shows"). Rows link to the chat's own
 // page (chat.html), which renders the full mirror beside its companion thread.
-// With the `full` attribute (chats.html) the list drops the dashboard cap and
-// splits into three tabs — Unread · Read · Archived — by the server's
-// `list_group`. Archived chats are excluded everywhere else; `muted` only
-// changes the badge treatment here (its real meaning — no Web Push, and no
-// un-archive on a new inbound message — is the server's).
+//
+// With the `full` attribute (chats.html) it is the **Conversations page**
+// (issue #505; docs/dashboard.md, "Conversations"): one list for messenger
+// chats, mail threads and conversations with Ara, by the three places —
+// the **Desk** (always shown), the **Shelf** (mixed in, subdued, while its
+// checkbox is on; remembered per device) and the **Bin** (a view of its
+// own). The Desk is always shown sorted, in sections (DESK_SECTIONS) read
+// from the stored sorting (GET /chats/triage): Starred · Needs you ·
+// Proposed for the Shelf · Proposed for the Bin · New arrivals · With Ara.
+// There is no separate triage view: the Triage button runs a sorting now,
+// and the Sorting disclosure holds its status, Sort again and the feedback.
+// The list **holds still** while it is read (holdStill): new and re-sorted
+// rows wait behind a pill, rows taken away elsewhere grey out, and the
+// sections' Shelve all / Bin all act on the rows on screen. Search covers
+// the Desk and the Shelf alike (the Bin when asked); Rules opens the user's
+// standing rules (<retinue-chat-rules>, loaded on demand). Archived chats
+// are excluded from the dashboard card; `muted` only changes the badge
+// treatment here (its real meaning — no Web Push, and no un-archive on a
+// new inbound message — is the server's).
 //
 // **Unread** is a chat whose latest inbound message has been neither replied
 // to nor marked read; **Read** is one where it has. Opening a chat reads
@@ -21,8 +35,7 @@
 // `inbound_seq`, and the server refuses it when a message has landed that
 // the row does not show yet. The server says which group a chat is
 // in (`list_group`); a payload without it is grouped the same way from
-// `archived` and the unread count. The unread badge stays on the row: the tab
-// says whether a chat wants attention, the badge how much has come in.
+// `archived` and the unread count. The unread badge stays on the row.
 //
 // On the full page each row is swiped, messenger-style, rather than carrying
 // buttons that eat a third of a phone's width — the gesture the threads page
@@ -34,19 +47,20 @@
 // blacklist: not wanting to hear from someone is a chat one mutes, on the chat,
 // in front of the user — not a list only Ara can edit.
 //
-//   Unread tab    swipe right  mark read at once
+//   unread row    swipe right  mark read at once
 //                 swipe left   reveal the tray
-//   Read tab      swipe right  nothing (there is nothing to mark)
+//   read row      swipe right  nothing (there is nothing to mark)
 //                 swipe left   reveal the tray
-//   Archived tab  swipe right  restore at once
+//   shelved row   swipe right  restore at once
 //                 swipe left   reveal the tray
+//   binned row    swipe right  restore at once (out of the Bin)
 //
 // No swipe archives a chat at once: a full swipe (or a fling) left only
 // reveals the tray, so Archive is always a deliberate tap on it.
 //
-// The tray offers the same actions on every tab and every channel: Star ·
-// Mark read (Unread only) · Archive · Mute — on Archived, Restore · Mute or
-// Unmute in their place — · Spam · Delete. **Spam** is the one exception: it
+// The tray offers the same actions on every row and every channel: Star ·
+// Mark read (unread only) · Archive · Mute — on a shelved row, Restore · Mute
+// or Unmute in their place — · Spam · Bin; in the Bin, Restore · Shred. **Spam** is the one exception: it
 // is on mail threads only (a messenger chat has no Junk folder; it is muted
 // instead). POST /chats/<id>/spam has the mailbox move the thread's inbound
 // mails to its Junk folder, and only then mutes and archives the chat.
@@ -79,13 +93,13 @@
 // the tray; the partial swipe, right-click and the context-menu key still
 // do. In the mode a tap (Space on a focused row) toggles a row, Shift-click
 // on a wide screen selects a range, and a bar says how many are selected and
-// offers what the tab's tray offers, for all of them: Mark read, Archive,
-// Mute, Restore / Unmute (Archived), Star / Unstar, Spam (only when every
-// selected chat is a mail thread) and Delete. Esc, Cancel, the back gesture
-// (the mode is a history entry) and a tab switch leave it; a selection is one
-// tab's, and a row that leaves the tab (a poll) leaves the selection. The
-// triage view selects too (_triageHtml): over the rows of its open sections,
-// with each section's own button giving way to "Select all". A bulk
+// offers what the rows' trays offer, for all of them: Mark read, Archive,
+// Mute, Restore / Unmute (shelved), Star / Unstar, Spam (only when every
+// selected chat is a mail thread), Bin — in the Bin Restore and Shred. Esc,
+// Cancel, the back gesture (the mode is a history entry) and a switch of
+// view, filter or Shelf leave it; a selection is of the rows on screen (the
+// open sections'), each section's own button giving way to "Select all"
+// while it lasts. A bulk
 // action is one request per chat (BULK_CONCURRENCY at a time, no bulk
 // endpoint) and ONE Undo for the batch ("Archived 7 · Undo") that writes
 // every chat's previous state back; chats whose request failed come back
@@ -94,17 +108,18 @@
 // "Delete 7 chats? Mails move to the Trash"); a bulk Spam is deferred like a
 // single one.
 //
-// **The filter.** Under the full page's tabs, one choice of four narrows the
-// tab (CHAT_FILTERS): the focus mode in force — named as the home names it,
+// **The filter.** Under the search, one choice of four narrows the list
+// (CHAT_FILTERS): the focus mode in force — named as the home names it,
 // and only set there — Participated, Contacts, or All. The server says per
-// chat which it passes; how many chats the choice hides is said under it,
-// with "Show all". The choice is this device's. Neither the dashboard card
-// nor the triage view is filtered.
+// chat which it passes; how many conversations the choice hides is said
+// under it, with "Show all". The choice is this device's. Neither the
+// dashboard card nor a search is filtered.
 //
-// The full page's **＋** starts a new conversation: a short menu of what GET
-// /chats/compose offers (today *New e-mail*, where a mail gateway runs), each
-// opening the compose sheet (components/compose-sheet.js), which goes to the
-// new chat once it is sent or queued. With nothing offered there is no ＋.
+// The full page's **＋** starts a new conversation: with Ara (the thread
+// composer, conversations.html#new), or what GET /chats/compose offers
+// (today *New e-mail*, where a mail gateway runs), each opening the compose
+// sheet (components/compose-sheet.js), which goes to the new chat once it
+// is sent or queued.
 //
 // The list comes from the gateway's GET /chats (the default `src`, still
 // overridable by attribute) — SPARQL over the message ledgers merged with the
@@ -152,8 +167,16 @@ const FILTER_TEST = {
   participated: (c) => c.participated !== false,
   contacts: (c) => c.in_contacts !== false,
 };
-// Triage's sections the user closed, on this device: ids of TRIAGE_SECTIONS.
+// The Desk's sections the user closed, on this device: ids of DESK_SECTIONS
+// (the key predates the Desk: the triage view's sections were closed there).
 const TRIAGE_CLOSED_KEY = 'retinue.chats.triage.closed';
+// The Shelf checkbox, on this device: '1' mixes the shelved rows in.
+export const SHELF_KEY = 'retinue.chats.shelf';
+// What the Desk showed last in this tab (sessionStorage): a return to the
+// page marks what arrived or moved since.
+const SEEN_KEY = 'retinue.chats.desk.seen';
+// Where a new conversation with Ara starts: the thread composer.
+export const NEW_ARA_HREF = '/conversations.html#new';
 const stored = (key) => {
   try { return localStorage.getItem(key); } catch (_e) { return null; }  // private mode
 };
@@ -166,14 +189,6 @@ const storedClosed = () => {
     return new Set(Array.isArray(ids) ? ids.filter((id) => typeof id === 'string') : []);
   } catch (_e) { return new Set(); }
 };
-// The view's sections, in the order shown, with what each is called.
-export const TRIAGE_SECTIONS = [
-  // "— see Ara" is added where follow-ups write her notes (_triageHtml).
-  { id: 'action', title: 'Action suggested' },
-  { id: 'archive', title: 'No action — proposed archive' },
-  { id: 'delete', title: 'No action — proposed delete' },
-  { id: 'unsorted', title: 'Not sorted' },
-];
 // What the full page's ＋ can start (docs/mail-chats.md, "Writing"): the
 // channels whose gateway takes a new conversation, with their accounts.
 const COMPOSE_URL = '/chats/compose';
@@ -205,7 +220,9 @@ const ACTIONS = {
   star: { done: 'Starred', failed: 'Not starred' },
   unstar: { done: 'Unstarred', failed: 'Not unstarred' },
   spam: { done: 'Marked as spam', failed: 'Not marked as spam', retry: 'Retry spam' },
-  delete: { done: 'Deleted', failed: 'Not deleted', retry: 'Retry delete' },
+  delete: { done: 'Shredded', failed: 'Not shredded', retry: 'Retry shred' },
+  bin: { done: 'Moved to the Bin', failed: 'Not moved to the Bin' },
+  unbin: { done: 'Restored', failed: 'Not restored' },
 };
 
 // The flags each flag action writes, exactly as a conversation has them.
@@ -215,6 +232,9 @@ const FLAGS = {
   // Stays archived — it only lets the next message bring the chat back.
   unmute: { muted: false },
   restore: { archived: false, muted: false },
+  // The Bin (issue #505): kept whole for the grace period, then shredded.
+  bin: { binned: true },
+  unbin: { binned: false, archived: false, muted: false },
   star: { starred: true },
   unstar: { starred: false },
 };
@@ -341,7 +361,15 @@ export const CHANNELS = {
   telegram: { label: 'Telegram', mark: 'T', color: '#2aabee' },
   sms: { label: 'SMS', mark: 'M', color: '#8e7cc3' },
   email: { label: 'E-mail', mark: '@', color: '#d0603f' },
+  // A conversation with Ara — a dashboard thread, listed among the chats
+  // (issue #505). Its row opens the thread's own page.
+  ara: { label: 'Ara', mark: 'A', color: '#6ea8fe' },
 };
+
+// Whether a row is a conversation with Ara rather than a messenger chat.
+export function isAra(chat) {
+  return !!chat && chat.channel === 'ara';
+}
 
 // Whether a chat is a mail thread: its name is a subject, its peer a person
 // who is not the chat, and an outbound message "from the device" was sent
@@ -510,7 +538,40 @@ export function previewHtml(chat) {
 }
 
 // The three lists of the full page, in tab order.
-export const LIST_GROUPS = ['unread', 'read', 'archived'];
+export const LIST_GROUPS = ['unread', 'read', 'archived', 'bin'];
+
+// The three places (issue #505) over those groups: the **Desk** holds what
+// is in front of the user, the **Shelf** what is put away (archived, and a
+// read chat waiting on the other side), and the **Bin** what is thrown out.
+// A row keeps its own group: its swipes and its tray are the group's. The
+// full page shows the Desk and the Shelf as one list (the Shelf behind a
+// checkbox) and the Bin as a view of its own (VIEWS).
+export const TABS = ['desk', 'shelf', 'bin'];
+export const TAB_GROUPS = { desk: ['unread', 'read'], shelf: ['archived'], bin: ['bin'] };
+export const VIEWS = ['desk', 'bin'];
+// Whose turn (issue #505), on the row: a chat waiting on the other side says
+// since when, and by when an answer is expected; one whose expected answer
+// did not come says so, back on the Desk.
+const shortDate = (iso) => {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+};
+export function turnHtml(c) {
+  if (isWaiting(c) && c.waiting_since) {
+    const by = c.expect_by ? ` · answer expected by ${esc(shortDate(c.expect_by))}` : '';
+    return `<span class="turn waiting">Waiting since ${esc(shortDate(c.waiting_since))}${by}</span>`;
+  }
+  if (c.no_answer && c.expect_by) {
+    return `<span class="turn no-answer">No answer since you wrote · expected by ${esc(shortDate(c.expect_by))}</span>`;
+  }
+  return '';
+}
+
+export const tabOf = (chat) => {
+  const g = listGroup(chat);
+  if (g === 'read' && isWaiting(chat)) return 'shelf';
+  return g === 'archived' ? 'shelf' : g === 'bin' ? 'bin' : 'desk';
+};
 
 // Which list a chat belongs in by its own flags and count: archived first
 // (an archived chat with unread messages is still archived — muted, or not
@@ -519,8 +580,20 @@ export const LIST_GROUPS = ['unread', 'read', 'archived'];
 // and after a write from here changed what it was computed from.
 export function deriveListGroup(chat) {
   const c = chat || {};
+  if (c.binned_at) return 'bin';
   if (c.archived) return 'archived';
   return Number(c.unread) > 0 ? 'unread' : 'read';
+}
+
+// Whose turn (issue #505): a read chat whose newest message is the user's
+// own waits on the other side, on the Shelf — the server's `waiting`, or,
+// from a payload before it, the row's own last message. An answer expected
+// by a date that has passed makes it the user's turn again (the Desk).
+export function isWaiting(chat) {
+  const c = chat || {};
+  if (typeof c.waiting === 'boolean') return c.waiting;
+  return (c.last || {}).direction === 'out' && Number(c.unread) === 0
+    && !(c.expect_by && Date.parse(c.expect_by) <= Date.now());
 }
 
 // The list a chat is shown in: the server's word where it gave one.
@@ -548,7 +621,7 @@ export function deleteManyText(chats) {
   const what = mails === n ? 'Mails move to the Trash'
     : mails === 0 ? 'For good'
     : 'Mails move to the Trash, other chats are deleted for good';
-  return `Delete ${n} chat${n === 1 ? '' : 's'}? ${what}`;
+  return `Shred ${n} chat${n === 1 ? '' : 's'}? ${what}`;
 }
 
 // Whether Ara has a note on a row, or is writing one: a follow-up queued,
@@ -573,12 +646,287 @@ export function answeredSince(chat, entry) {
   return Number.isFinite(mine) && Number.isFinite(sorted) && mine > sorted;
 }
 
-// Whether triage has work open: a run sorting, or a note Ara still writes.
+// Whether triage has work open: a run sorting, a sweep running (its
+// sorting or the instructed turns that waited for it), or a note Ara still
+// writes.
 export function triageBusy(doc) {
   if (!doc) return false;
   if (doc.running || doc.busy || (doc.run && doc.run.state === 'running')) return true;
+  if (doc.sweep && typeof doc.sweep === 'object' && doc.sweep.running) return true;
   return Object.values(doc.entries || {}).some((e) =>
     e && e.followup && ['queued', 'working'].includes(e.followup.state));
+}
+
+// ── The Desk, always sorted (issue #505) ─────────────────────────────────────
+// The full page is one list: the Desk, in sections read from the stored
+// sorting (GET /chats/triage `entries`, by the existing bucket names). With
+// the Shelf checkbox on, the Shelf's rows are mixed in, subdued: the sections
+// that ask something of the user (Starred, Needs you, the two proposals)
+// stay on top as they are, and the rest of the Desk (New arrivals, With Ara)
+// and the Shelf become one section, newest first. The Bin is a view of its
+// own. `act`/`label`: the section's action over its rows.
+export const DESK_SECTIONS = [
+  // Outside the sorting: triage never proposes a starred chat, and no
+  // section action touches one.
+  { id: 'starred', title: 'Starred' },
+  { id: 'action', title: 'Needs you' },
+  { id: 'archive', title: 'Proposed for the Shelf', act: 'archive', label: 'Shelve' },
+  { id: 'delete', title: 'Proposed for the Bin', act: 'bin', label: 'Bin' },
+  // A Desk chat with no fresh sorting: none yet, a failed one, or one gone
+  // stale (a message since, or the user wrote in it since).
+  { id: 'fresh', title: 'New arrivals' },
+  // A read conversation with Ara still on the Desk: never swept, never
+  // proposed — quiet, after the sorted sections. An unread one is under
+  // Needs you.
+  { id: 'ara', title: 'With Ara' },
+  // With the Shelf checkbox on, in place of New arrivals and With Ara: those
+  // rows and the Shelf's, one list newest first, the shelved rows subdued.
+  // Never mixed into the sections above, where a shelved row would read as
+  // proposed or as needing the user.
+  { id: 'recent', title: 'Desk and Shelf, newest first' },
+];
+// The sections the Shelf checkbox folds into `recent`.
+const MIXED_WITH_SHELF = ['fresh', 'ara'];
+export const BIN_SECTIONS = [{ id: 'bin', title: 'Bin' }];
+
+// Something new in a chat: an unread inbound message, or an answer-by that
+// passed with no answer.
+export const somethingNew = (c) => !!c && (Number(c.unread) > 0 || !!c.no_answer);
+
+// The chats whose instructed arrival waits for the next sweep's turn
+// (GET /chats/triage `sweep.waiting`, read defensively), as a Set.
+export function sweepWaiting(tri) {
+  const s = tri && tri.sweep && typeof tri.sweep === 'object' ? tri.sweep : null;
+  return new Set(s && Array.isArray(s.waiting) ? s.waiting.filter((id) => typeof id === 'string') : []);
+}
+export const WAITS_FOR_SWEEP = 'Waits for the next sweep: its sender’s instruction is worked then.';
+
+// What a stored sorting says about a chat now: its bucket where the word is
+// fresh, else none and why (shown under the row in New arrivals). A word is
+// stale once a message came in since (`inbound_seq`), or the user wrote in
+// the chat since (answeredSince). A Bin proposal for a person's chat is
+// shown as a Shelf proposal (the gateway stores it so; this catches one
+// stored before it did).
+export function sortingOf(chat, entry) {
+  const c = chat || {};
+  const e = entry || null;
+  if (!e) return { bucket: null, why: '' };
+  if (!['action', 'archive', 'delete'].includes(e.bucket)) {
+    return { bucket: null, why: e.error ? `Not sorted: ${e.error}.` : '' };
+  }
+  if (Number.isInteger(c.inbound_seq) && Number.isInteger(e.seq) && c.inbound_seq !== e.seq) {
+    return { bucket: null, why: 'A new message came in since it was sorted.' };
+  }
+  if (answeredSince(c, e)) return { bucket: null, why: 'You wrote in it since it was sorted.' };
+  if (e.bucket === 'delete' && c.protected) return { bucket: 'archive', why: '' };
+  return { bucket: e.bucket, why: '' };
+}
+
+// Where each chat goes on the Desk as things stand: `{order, ids: {section:
+// [chat id]}, meta: {chat id: {entry, why, shelved?}}}`, each section newest
+// first (Starred, Needs you and New arrivals: something new first). `passes`
+// is the chat filter; `shelf` the checkbox — on, New arrivals, With Ara and
+// the Shelf's rows are one section, `recent`, newest first by activity alone
+// (each Desk row keeps its note; a shelved row is `shelved` in `meta`), and
+// `order` names it in place of the two; `waiting` the chats whose instructed
+// arrival waits for the next sweep (sweepWaiting): New arrivals, saying so,
+// whatever an older sorting said.
+export function deskPlacement(chats, entries, { shelf = false, passes = () => true, waiting = null } = {}) {
+  const waits = waiting instanceof Set ? waiting : new Set(Array.isArray(waiting) ? waiting : []);
+  const ids = Object.fromEntries(DESK_SECTIONS.map((s) => [s.id, []]));
+  const meta = {};
+  const words = entries || {};
+  const list = (Array.isArray(chats) ? chats : []).filter((c) => c && passes(c)).sort(byActivity);
+  for (const c of list) {
+    const tab = tabOf(c);
+    if (tab === 'bin') continue;
+    // A starred chat stays on the Desk, also while waiting on the other side.
+    if (c.starred && !c.archived) { ids.starred.push(c.id); continue; }
+    if (tab === 'shelf') {
+      if (shelf) { meta[c.id] = { entry: null, why: '', shelved: true }; ids.recent.push(c.id); }
+      continue;
+    }
+    if (isAra(c)) { (Number(c.unread) > 0 ? ids.action : ids.ara).push(c.id); continue; }
+    // Its answer-by passed with no answer: the user's turn to ask again.
+    if (c.no_answer) { ids.action.push(c.id); continue; }
+    if (waits.has(c.id)) {
+      meta[c.id] = { entry: null, why: WAITS_FOR_SWEEP };
+      ids.fresh.push(c.id);
+      continue;
+    }
+    const entry = words[c.id] || null;
+    const s = sortingOf(c, entry);
+    meta[c.id] = { entry, why: s.why };
+    ids[s.bucket || 'fresh'].push(c.id);
+  }
+  // Something new first — Starred as the issue has it, and Needs you and
+  // New arrivals as the Desk always had it (unread before read) — each part
+  // still newest first.
+  const byId = new Map(list.map((c) => [c.id, c]));
+  for (const sec of ['starred', 'action', 'fresh']) {
+    ids[sec] = [...ids[sec].filter((id) => somethingNew(byId.get(id))),
+      ...ids[sec].filter((id) => !somethingNew(byId.get(id)))];
+  }
+  if (!shelf) {
+    return { order: DESK_SECTIONS.map((s) => s.id).filter((id) => id !== 'recent'), ids, meta };
+  }
+  // The Shelf mixed in: the rest of the Desk and the Shelf, newest first.
+  const mixed = new Set([...MIXED_WITH_SHELF.flatMap((sec) => ids[sec]), ...ids.recent]);
+  ids.recent = list.filter((c) => mixed.has(c.id)).map((c) => c.id);
+  for (const sec of MIXED_WITH_SHELF) ids[sec] = [];
+  return { order: DESK_SECTIONS.map((s) => s.id).filter((id) => !MIXED_WITH_SHELF.includes(id)), ids, meta };
+}
+
+// The Bin view's one section, newest first.
+export function binPlacement(chats, { passes = () => true } = {}) {
+  const list = (Array.isArray(chats) ? chats : []).filter((c) => c && passes(c) && tabOf(c) === 'bin');
+  return { order: ['bin'], ids: { bin: list.sort(byActivity).map((c) => c.id) }, meta: {} };
+}
+
+const sectionMap = (place) => {
+  const at = new Map();
+  for (const sec of place.order) for (const id of place.ids[sec] || []) at.set(id, sec);
+  return at;
+};
+
+// **The list holds still** while the user reads it. `layout` is what is on
+// screen (the placement at the last merge), `live` the placement now. The
+// rows shown are the layout's, in its order; a row the live placement no
+// longer has anywhere is `gone` (greyed, it leaves on the next merge), one it
+// has in another section stays where it is (`moved`). What is held back:
+// `arrivals` (rows not on screen at all), `changes` (rows moved or gone),
+// and per section `held` — live rows of it not shown there, which its action
+// does not include.
+export function holdStill(layout, live) {
+  const liveAt = sectionMap(live);
+  const shownAt = sectionMap(layout);
+  const sections = layout.order.map((id) => ({
+    id,
+    rows: (layout.ids[id] || []).map((cid) => ({
+      id: cid, gone: !liveAt.has(cid), moved: liveAt.has(cid) && liveAt.get(cid) !== id,
+    })),
+  }));
+  let arrivals = 0;
+  let changes = 0;
+  const held = {};
+  for (const [cid, sec] of liveAt) {
+    if (!shownAt.has(cid)) arrivals += 1;
+    if (shownAt.get(cid) !== sec) held[sec] = (held[sec] || 0) + 1;
+  }
+  for (const s of sections) for (const r of s.rows) if (r.gone || r.moved) changes += 1;
+  return { sections, arrivals, changes, held };
+}
+
+// The layout after a merge: the live placement whole (`ids` null — the pill,
+// a return to the page), or only the given rows moved to where the live
+// placement has them (the user's own act on them: it shows at once, and
+// nothing else moves). A row put in is placed before the next row of its
+// live section that is on screen.
+export function mergeLayout(layout, live, ids = null) {
+  const copy = (p) => ({ order: [...p.order], ids: Object.fromEntries(p.order.map((s) => [s, [...(p.ids[s] || [])]])) });
+  if (!layout || ids === null) return copy(live);
+  const out = copy(layout);
+  for (const s of live.order) if (!out.ids[s]) { out.order.push(s); out.ids[s] = []; }
+  const touched = new Set(ids);
+  for (const s of out.order) out.ids[s] = out.ids[s].filter((id) => !touched.has(id));
+  const liveAt = sectionMap(live);
+  for (const id of touched) {
+    const sec = liveAt.get(id);
+    if (!sec) continue;
+    const order = live.ids[sec];
+    const here = out.ids[sec];
+    const k = order.indexOf(id);
+    const next = order.slice(k + 1).find((x) => here.includes(x));
+    if (next === undefined) here.push(id);
+    else here.splice(here.indexOf(next), 0, id);
+  }
+  return out;
+}
+
+// Why a row on screen left the list elsewhere (it greys out with this).
+export function goneReason(chat) {
+  if (!chat) return 'Deleted elsewhere';
+  if (tabOf(chat) === 'bin') return 'Moved to the Bin elsewhere';
+  if (isWaiting(chat) && !chat.archived) return 'Answered — waiting on the Shelf';
+  if (tabOf(chat) === 'shelf') return 'Shelved elsewhere';
+  return 'Moved elsewhere';
+}
+
+// What a row the sorting moved says, where it stays until the next merge.
+export function movedNote(live, id) {
+  const sec = sectionMap(live).get(id);
+  const def = DESK_SECTIONS.find((s) => s.id === sec);
+  return def ? `Now under ${def.title}.` : 'Moved.';
+}
+
+// What a held-back pill says: "3 new · show", "2 changed · show".
+export function pillText(arrivals, changes) {
+  const parts = [];
+  if (arrivals) parts.push(`${arrivals} new`);
+  if (changes) parts.push(`${changes} changed`);
+  return parts.length ? `${parts.join(' · ')} · show` : '';
+}
+
+// A section action's button: what it acts on, and — while held-back changes
+// touch the section — what it leaves out ("Bin 14 shown — 2 new not
+// included").
+export function sectionActionText(label, shown, held) {
+  if (!held) return `${label} all`;
+  return `${label} ${shown} shown — ${held} new not included`;
+}
+
+// Search (issue #505, action matrix): over the Desk and the Shelf alike,
+// whatever the checkbox; the Bin only when asked. Words, case-insensitive,
+// every word somewhere in the chat's name, participants, peer, account or
+// preview.
+export function matchesQuery(chat, query) {
+  const words = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return true;
+  const c = chat || {};
+  const p = c.peer && typeof c.peer === 'object' ? c.peer : {};
+  const hay = [c.name, participantsText(c), p.name, p.address, c.account, c.key,
+    (c.last || {}).text, (c.last || {}).sender_name, c.draft && c.draft.text]
+    .filter((x) => typeof x === 'string').join('\n').toLowerCase();
+  return words.every((w) => hay.includes(w));
+}
+
+// The sweep's word (GET /chats/triage `sweep`, read defensively — a gateway
+// before it says nothing): running, when it last sorted, when next.
+const clock = (iso) => {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const today = new Date().toDateString() === d.toDateString();
+  return today ? d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+};
+export function sweepText(tri) {
+  const s = tri && tri.sweep && typeof tri.sweep === 'object' ? tri.sweep : null;
+  if (!s) return '';
+  if (s.running) return 'Sorting now…';
+  const parts = [];
+  if (s.last_at) parts.push(`Sorted ${fmtAge(s.last_at)}`);
+  const left = Number(s.unsorted) || 0;
+  if (left > 0) parts.push(`${left} more not sorted yet`);
+  if (s.next_at && clock(s.next_at)) parts.push(`next ${clock(s.next_at)}`);
+  return parts.join(' · ');
+}
+
+// The Rules panel's content: `<retinue-chat-rules>`, from its own module
+// (components/chat-rules.js), imported only when the panel opens. Until that
+// module is there (or when it fails to load) the panel says so. `importer`
+// is for tests.
+export async function mountRules(container, importer = () => import('./chat-rules.js')) {
+  try {
+    await importer();
+    if (typeof customElements !== 'undefined' && customElements.get && !customElements.get('retinue-chat-rules')) {
+      throw new Error('not defined');
+    }
+    container.innerHTML = '<retinue-chat-rules></retinue-chat-rules>';
+    return true;
+  } catch (_e) {
+    container.innerHTML = '<p class="rules-none">Rules are not available.</p>';
+    return false;
+  }
 }
 
 const nameKey = (c) => `${c.channel}\u0000${c.name}`;
@@ -592,24 +940,41 @@ function accountsByName(shown) {
 }
 
 class RetinueChats extends RetinueCard {
+  // What a render reads, at rest: connectedCallback sets it up for real (and
+  // again on every connection); this lets an element that was never
+  // connected render too.
+  constructor() {
+    super();
+    this._scope = 'desk';
+    this._pending = new Map();
+    this._failed = new Map();
+    this._selected = new Set();
+    this._triClosed = new Set();
+    this._layouts = { desk: null, bin: null };
+    this._merge = { desk: '', bin: '' };
+    this._mergeIds = new Set();
+    this._fresh = { desk: new Set(), bin: new Set() };
+    this._known = new Map();
+    this._onScreen = [];
+    this._query = '';
+  }
+
   connectedCallback() {
     this._full = this.hasAttribute('full');
-    // The full page's tab: unread | read | archived. Held on the element, as
-    // the filter it replaced was — a refresh, a write or a breakpoint flip
-    // keeps it; a fresh page starts on Unread, where what wants attention is.
-    this._scope = 'unread';
+    // The full page's view: 'desk' (the one list: the Desk, and with the
+    // Shelf checkbox the Shelf mixed in) or 'bin' (the Bin view). Held on
+    // the element — a refresh, a write or a breakpoint flip keeps it; a
+    // fresh page starts on the Desk, where what wants attention is.
+    this._scope = 'desk';
     // A write from here changed a chat's group since the last list was
-    // fetched: the payload's own `counts` describe the list before it, so the
-    // tabs count the rows instead until the next fetch.
+    // fetched: the payload's own `counts` describe the list before it, so
+    // the counts are the rows' own until the next fetch.
     this._dirty = false;
     // Bumped by a flag write. A refresh that began before one is stale by the
     // time it answers — it carries the pre-hide list — and rendering it would
     // put the row back and flip the button to the wrong inverse until the next
     // poll. The epoch is how such an answer is recognised and dropped.
     this._epoch = 0;
-    // The full page's rows swipe (swipe-rows.js): a committed swipe is the
-    // row's quick action for that side — Mark read or Restore to the right,
-    // Archive to the left.
     // A deferred Spam (id → 'spam'): rows that left the list and whose
     // action is not sent yet; and the rows whose action failed (id → {kind,
     // reason, unconfigured}), shown back with the server's reason.
@@ -623,6 +988,7 @@ class RetinueChats extends RetinueCard {
     this._anchor = null;
     this._bulkArmed = false;
     this._shownIds = [];
+    this._onScreen = [];
     this._swipe = new SwipeRows(this, {
       onQuick: (id, action, el) => (action === 'read'
         ? this._markRead(id, el) : this._setFlags(id, action, el)),
@@ -631,43 +997,69 @@ class RetinueChats extends RetinueCard {
       selecting: () => this._selecting,
       onSelect: (id, _el, e) => this._toggleSelect(id, e),
     });
-    // Triage (full page): whether the view is open, the last GET/POST
-    // /chats/triage answer, a line to show about the press (an error), the
-    // section whose "Delete all" is armed, and the poll while work is open.
-    this._triage = false;
+    // The stored sorting (GET /chats/triage, or a press's answer), a line
+    // about the press (an error), whether the first answer is in (before it
+    // the Desk is not laid out: every chat would look new), and the poll
+    // while a run works. The Sorting disclosure's open state.
     this._tri = null;
     this._triMsg = '';
-    this._triArmed = '';
-    // A "Delete all" under way: {total, done} — the section says so in place
-    // of its button until the last request has answered.
-    this._triDeleting = null;
+    this._triReady = !this._full;
     this._triTimer = null;
-    // The sections the user closed (remembered on this device), and the
-    // list's filter (the same).
+    this._sortingOpen = false;
+    // The list holds still (holdStill): per view, what is on screen; per
+    // view, a merge asked for ('user', 'quiet', 'initial' or ''); the rows a
+    // user's act merges alone; the rows marked new; what each row was when
+    // last seen (a row gone elsewhere keeps its name and avatar greyed).
+    this._layouts = { desk: null, bin: null };
+    this._merge = { desk: '', bin: '' };
+    this._mergeIds = new Set();
+    this._fresh = { desk: new Set(), bin: new Set() };
+    this._known = new Map();
+    this._baseline = this._full ? this._loadBaseline() : null;
+    this._held = null;
+    this._sectionRows = {};
+    this._sectionAct = {};
+    // The sections the user closed, the Shelf checkbox and the list's filter
+    // (each remembered on this device); the search, and whether it takes in
+    // the Bin.
     this._triClosed = storedClosed();
+    this._shelfOn = stored(SHELF_KEY) === '1';
     const kept = stored(FILTER_KEY);
     this._filter = CHAT_FILTERS.includes(kept) ? kept : 'all';
-    // The back gesture leaves selection mode and the triage view (each is a
-    // history entry).
+    this._query = '';
+    this._searchBin = false;
+    this._rulesOpen = false;
+    // The back gesture leaves selection mode (a history entry).
     this._onPop = () => {
-      if (this._triDropHash) {
-        // The landing of a Close that ended a selection in a view opened
-        // cold (_closeTriage): the view's entry becomes the list's.
-        this._triDropHash = false;
-        try { this._dropTriageHash(); } catch (_e) { /* none */ }
-        return;
-      }
       if (this._selecting) this._exitSelect(false);
-      else if (this._triage && !(history.state && history.state.chatsTriage)) this._closeTriage(false);
-      // The forward gesture back onto the view.
-      else if (!this._triage && history.state && history.state.chatsTriage) this._restoreTriage();
     };
     this._onKey = (e) => {
       if (e.key === 'Escape' && this._selecting) { e.preventDefault(); this._exitSelect(); }
     };
+    // Leaving the page and coming back merges what was held back: the tab
+    // shown again, or the page restored from the back-forward cache.
+    this._onVisible = (e) => {
+      const back = e && e.type === 'pageshow' ? !!e.persisted
+        : document.visibilityState === 'visible' && document.hidden !== true;
+      if (back && this._full) {
+        this._requestMerge('user');
+        this._sig = '';
+        this.load();
+      }
+    };
     if (this._full) {
       window.addEventListener('popstate', this._onPop);
       document.addEventListener('keydown', this._onKey);
+      document.addEventListener('visibilitychange', this._onVisible);
+      window.addEventListener('pageshow', this._onVisible);
+      // The triage view is gone (issue #505): a #triage link lands on the
+      // Desk, which is always sorted. The hash leaves the address in place.
+      if (location.hash === '#triage') {
+        try {
+          const { chatsTriage: _t, ...rest } = history.state || {};
+          history.replaceState(rest, '', `${location.pathname || ''}${location.search || ''}`);
+        } catch (_e) { /* the address keeps it; nothing reads it */ }
+      }
     }
     // Crossing the layout breakpoint changes how many rows fit (cap vs all).
     this._offFrame = onFrameChange(() => {
@@ -681,10 +1073,6 @@ class RetinueChats extends RetinueCard {
     this._timer = setInterval(() => this.load(), REFRESH_MS);
     // A Spam the chat page's menu handed over, with its Undo here.
     if (this._full) this._adoptHandoff();
-    // Back from a chat opened in the triage view (or a reload of it).
-    if (this._full && (location.hash === '#triage' || (history.state && history.state.chatsTriage))) {
-      this._restoreTriage();
-    }
   }
 
   // Take up what a chat page left (handOffChatAction): the row is hidden at
@@ -705,6 +1093,8 @@ class RetinueChats extends RetinueCard {
   disconnectedCallback() {
     window.removeEventListener('popstate', this._onPop);
     document.removeEventListener('keydown', this._onKey);
+    document.removeEventListener('visibilitychange', this._onVisible);
+    window.removeEventListener('pageshow', this._onVisible);
     if (this._newAway) this._newAway();
     this._newAway = null;
     if (this._offFrame) this._offFrame();
@@ -721,10 +1111,11 @@ class RetinueChats extends RetinueCard {
   // Unlike the one-shot base loader, a refreshing card must not blank itself
   // over one failed fetch: keep the last rendered list and let the next tick
   // reconcile. Only a failure with nothing rendered yet shows the offline
-  // state.
+  // state. The full page asks for the stored sorting beside the list.
   async load() {
     const epoch = this._epoch;
     if (this._full && this._compose === null) this._loadCompose();
+    if (this._full && !this._triTimer && !this._triAsking) this._pollTriage();
     try {
       const res = await fetch(this.dataUrl, { cache: 'no-store' });
       if (!res.ok) throw new Error(String(res.status));
@@ -737,62 +1128,55 @@ class RetinueChats extends RetinueCard {
       // the region's scroll and the filter wiring for nothing.
       const sig = JSON.stringify([data.chats || [], data.counts || null, data.focus || null]);
       if (sig === this._sig) { this._data = data; this._dirty = false; return; }
-      // A rebuild under a finger mid-swipe would drop the row it is dragging,
-      // and one under the open ＋ menu the item about to be pressed; the
-      // next tick picks the change up.
-      // …and one under typing in triage's feedback field would drop its
-      // focus (its words are kept in _triFb either way).
-      if (this._swipe.dragging || this._newOpen || this._typingFeedback()) return;
+      if (this._busyHands()) return;
       // A failed row whose chat the list no longer has is nothing to show.
       for (const id of [...this._failed.keys()]) {
         if (!(data.chats || []).some((c) => c.id === id)) this._failed.delete(id);
       }
-      this._sig = sig;
+      this._data = data;
       this._dirty = false;
-      this.renderState({ state: 'ok', data });
+      this._sig = sig;
+      this._refreshView();
     } catch (_err) {
       if (!this._data) this.renderState({ state: 'offline' });
     }
   }
 
-  // RetinueCard renders static content; the full page's scope filter and its
-  // per-row tray buttons are the interactive parts, wired after each render.
+  // Draw what came in, unless it would be drawn under the user's hands: a
+  // finger mid-swipe (the row it drags), the open ＋ menu (the item about to
+  // be pressed), typing in the search or the feedback field (its focus). The
+  // next tick picks the change up then. False when it waited.
+  _refreshView() {
+    if (!this._data || this._busyHands()) return false;
+    for (const c of this._data.chats || []) this._known.set(c.id, c);
+    this.renderState({ state: 'ok', data: this._data });
+    return true;
+  }
+
+  // RetinueCard renders static content; the head's controls, the sections and
+  // the rows' trays are the interactive parts, wired after each render.
   renderState(s) {
     super.renderState(s);
-    this.shadowRoot.querySelectorAll('[data-scope]').forEach((el) => {
-      el.addEventListener('click', () => this._setScope(el.getAttribute('data-scope')));
-      // A tablist moves with the arrow keys (and Home/End), focus following
-      // the selection — the one tab stop the row has (roving tabindex).
-      el.addEventListener('keydown', (e) => {
-        const at = LIST_GROUPS.indexOf(el.getAttribute('data-scope'));
-        const to = { ArrowRight: at + 1, ArrowLeft: at - 1, Home: 0, End: LIST_GROUPS.length - 1 }[e.key];
-        if (to === undefined) return;
-        e.preventDefault();
-        const scope = LIST_GROUPS[(to + LIST_GROUPS.length) % LIST_GROUPS.length];
-        this._setScope(scope);
-        const tab = this.shadowRoot.querySelector(`[data-scope="${scope}"]`);
-        if (tab) tab.focus();
+    this._wire(this.shadowRoot);
+    wireDictation(this.shadowRoot);
+    const fb = this.shadowRoot.querySelector('[data-tri-fb]');
+    if (fb) {
+      fb.addEventListener('input', () => {
+        this._triFb = fb.value;
+        const send = this.shadowRoot.querySelector('[data-triage="feedback"]');
+        if (send) send.disabled = !fb.value.trim();
       });
-    });
-    this.shadowRoot.querySelectorAll('[data-flag]').forEach((el) =>
-      el.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        const id = el.getAttribute('data-flag');
-        const action = el.getAttribute('data-set');
-        if (action === 'delete') this._confirmDelete(id, el);
-        else if (DEFERRED[action]) this._defer(id, action);
-        else if (action === 'read') this._markRead(id);
-        else this._setFlags(id, action);
-      }));
-    this.shadowRoot.querySelectorAll('[data-bulk]').forEach((el) =>
-      el.addEventListener('click', (e) => {
-        e.preventDefault();
-        const what = el.getAttribute('data-bulk');
-        if (what === 'cancel') this._exitSelect();
-        else if (what === 'start') this._enterSelect(null);
-        else this._bulk(what);
-      }));
+    }
+    const fbBox = this.shadowRoot.querySelector('[data-tri-fb-box]');
+    if (fbBox) fbBox.addEventListener('toggle', () => { this._triFbOpen = fbBox.open; });
+    const sorting = this.shadowRoot.querySelector('[data-sorting]');
+    if (sorting) sorting.addEventListener('toggle', () => { this._sortingOpen = sorting.open; });
+    const search = this.shadowRoot.querySelector('[data-chat-search]');
+    if (search) search.addEventListener('input', () => this._setQuery(search.value));
+    const sb = this.shadowRoot.querySelector('[data-search-bin]');
+    if (sb) sb.addEventListener('change', () => this._setSearchBin(sb.checked));
+    const shelfBox = this.shadowRoot.querySelector('[data-shelf-box]');
+    if (shelfBox) shelfBox.addEventListener('change', () => this._setShelf(shelfBox.checked));
     this.shadowRoot.querySelectorAll('[data-chat-filter]').forEach((el) => {
       el.addEventListener('click', () => this._setFilter(el.getAttribute('data-chat-filter')));
       // A radio group moves with the arrow keys, past a choice that is off.
@@ -807,22 +1191,13 @@ class RetinueChats extends RetinueCard {
         if (radio) radio.focus();
       });
     });
-    this.shadowRoot.querySelectorAll('[data-tri-toggle]').forEach((el) =>
-      el.addEventListener('click', (e) => {
-        e.preventDefault();
-        this._toggleTriageSection(el.getAttribute('data-tri-toggle'));
-      }));
-    this.shadowRoot.querySelectorAll('[data-tri-pick]').forEach((el) =>
-      el.addEventListener('click', (e) => {
-        e.preventDefault();
-        this._pickTriageSection(el.getAttribute('data-tri-pick'));
-      }));
+    this.shadowRoot.querySelectorAll('[data-scope]').forEach((el) =>
+      el.addEventListener('click', () => this._setScope(el.getAttribute('data-scope'))));
     this.shadowRoot.querySelectorAll('[data-triage]').forEach((el) =>
       el.addEventListener('click', (e) => {
         e.preventDefault();
         const what = el.getAttribute('data-triage');
-        if (what === 'open') this._openTriage();
-        else if (what === 'close') this._closeTriage();
+        if (what === 'run') this._startTriage(false);
         else if (what === 'again') this._startTriage(true);
         else if (what === 'feedback') this._sendTriageFeedback();
       }));
@@ -831,24 +1206,104 @@ class RetinueChats extends RetinueCard {
         e.preventDefault();
         this._removeTriageNote(el.getAttribute('data-tri-note-rm'));
       }));
-    const fb = this.shadowRoot.querySelector('[data-tri-fb]');
-    if (fb) {
-      fb.addEventListener('input', () => {
-        this._triFb = fb.value;
-        const send = this.shadowRoot.querySelector('[data-triage="feedback"]');
-        if (send) send.disabled = !fb.value.trim();
-      });
-    }
-    wireDictation(this.shadowRoot);
-    const fbBox = this.shadowRoot.querySelector('[data-tri-fb-box]');
-    if (fbBox) fbBox.addEventListener('toggle', () => { this._triFbOpen = fbBox.open; });
-    this.shadowRoot.querySelectorAll('[data-tri-all]').forEach((el) =>
+    this.shadowRoot.querySelectorAll('[data-rules]').forEach((el) =>
       el.addEventListener('click', (e) => {
         e.preventDefault();
-        this._triageAll(el.getAttribute('data-tri-all'));
+        this._toggleRules();
+      }));
+    this._wireRules();
+    this._wireNew();
+  }
+
+  // What sits in the list panel (re-drawn alone by a search): the sections'
+  // switches and actions, the pill, the bar, the rows' trays and swipes.
+  _wire(root) {
+    root.querySelectorAll('[data-flag]').forEach((el) =>
+      el.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const id = el.getAttribute('data-flag');
+        const action = el.getAttribute('data-set');
+        if (action === 'delete') this._confirmDelete(id, el);
+        else if (DEFERRED[action]) this._defer(id, action);
+        else if (action === 'read') this._markRead(id);
+        else this._setFlags(id, action);
+      }));
+    root.querySelectorAll('[data-bulk]').forEach((el) =>
+      el.addEventListener('click', (e) => {
+        e.preventDefault();
+        const what = el.getAttribute('data-bulk');
+        if (what === 'cancel') this._exitSelect();
+        else if (what === 'start') this._enterSelect(null);
+        else this._bulk(what);
+      }));
+    root.querySelectorAll('[data-tri-toggle]').forEach((el) =>
+      el.addEventListener('click', (e) => {
+        e.preventDefault();
+        this._toggleTriageSection(el.getAttribute('data-tri-toggle'));
+      }));
+    root.querySelectorAll('[data-tri-pick]').forEach((el) =>
+      el.addEventListener('click', (e) => {
+        e.preventDefault();
+        this._pickTriageSection(el.getAttribute('data-tri-pick'));
+      }));
+    root.querySelectorAll('[data-tri-all]').forEach((el) =>
+      el.addEventListener('click', (e) => {
+        e.preventDefault();
+        this._sectionAll(el.getAttribute('data-tri-all'));
+      }));
+    root.querySelectorAll('[data-merge]').forEach((el) =>
+      el.addEventListener('click', (e) => {
+        e.preventDefault();
+        this._showHeld();
       }));
     if (this._full) this._swipe.wire(this.shadowRoot);
-    this._wireNew();
+  }
+
+  // ── Rules ─────────────────────────────────────────────────────────────────
+  // The Rules entry opens a panel with <retinue-chat-rules> (the rules the
+  // user set: "bin everything from X"), whose module is loaded only then
+  // (mountRules). The panel stays open across renders: its element is kept
+  // and put back rather than rebuilt.
+  _toggleRules(open = !this._rulesOpen) {
+    this._rulesOpen = !!open;
+    if (!this._rulesOpen) this._rulesEl = null;
+    this._rerender();
+  }
+
+  _rulesHtml() {
+    if (!this._full || !this._rulesOpen) return '';
+    return '<section class="rules" aria-label="Rules">' +
+      '<div class="rules-head"><h3>Rules</h3>' +
+      '<button type="button" class="rules-close" data-rules title="Close the rules" aria-label="Close the rules">&#10005;</button>' +
+      '</div><div class="rules-body" data-rules-body><p class="muted">Loading the rules…</p></div></section>';
+  }
+
+  _wireRules() {
+    const body = this.shadowRoot.querySelector('[data-rules-body]');
+    if (!body) return;
+    if (this._rulesEl) {
+      // The element mounted before: the same one, in the new panel.
+      body.innerHTML = '';
+      if (typeof body.appendChild === 'function' && typeof this._rulesEl === 'object') {
+        body.appendChild(this._rulesEl);
+      } else {
+        body.innerHTML = this._rulesEl;
+      }
+      return;
+    }
+    if (this._rulesLoading) return;
+    this._rulesLoading = true;
+    mountRules(body).then(() => {
+      this._rulesLoading = false;
+      const el = body.querySelector ? body.querySelector('retinue-chat-rules') : null;
+      // Kept across renders: the element itself where there is one, else
+      // what the panel says.
+      this._rulesEl = el || body.innerHTML;
+      // A render while it loaded drew a new panel: put it there.
+      const now = this.shadowRoot && this.shadowRoot.querySelector('[data-rules-body]');
+      if (now && now !== body && this._rulesOpen) this._wireRules();
+    });
   }
 
   // ── ＋: a new conversation ─────────────────────────────────────────────────
@@ -900,15 +1355,19 @@ class RetinueChats extends RetinueCard {
 
   // The ＋ and its menu: a disclosure (a button that shows and hides a short
   // list of ordinary buttons, as the chat page's ⋮ is), beside the tabs.
+  // The first entry is always a new conversation with Ara: the thread
+  // composer (conversations.html#new), where the Threads page's
+  // "+ New conversation with Ara" used to start one.
   _newHtml() {
-    const offers = this._full && Array.isArray(this._compose) ? this._compose : [];
-    if (!offers.length) return '';
+    if (!this._full) return '';
+    const offers = Array.isArray(this._compose) ? this._compose : [];
     const open = !!this._newOpen;
     const what = (o) => (/^e-mail$/i.test(o.label) ? 'e-mail' : o.label);
     return `<div class="new-wrap" data-new-wrap>` +
       `<button type="button" class="new-btn" data-new aria-expanded="${open}" aria-controls="chats-new" ` +
       `title="Start a new conversation" aria-label="Start a new conversation">&#65291;</button>` +
       `<div class="new-menu" id="chats-new" data-new-menu${open ? '' : ' hidden'}>` +
+      `<a class="new-item" href="${NEW_ARA_HREF}" data-new-ara>New conversation with Ara</a>` +
       offers.map((o, i) => `<button type="button" class="new-item" data-new-offer="${i}">` +
         `New ${esc(what(o))}</button>`).join('') +
       `</div></div>`;
@@ -972,12 +1431,15 @@ class RetinueChats extends RetinueCard {
     });
   }
 
-  // Switch the full page's tab; the list is already here, so no fetch.
+  // Switch the full page's view — the list (Desk, Shelf mixed in when
+  // checked) or the Bin; the list is already here, so no fetch. The view
+  // switched to is laid out afresh.
   _setScope(scope) {
-    if (!LIST_GROUPS.includes(scope) || scope === this._scope) return;
-    // A selection is one tab's: switching tabs ends it.
+    if (!VIEWS.includes(scope) || scope === this._scope) return;
+    // A selection is one view's: switching ends it.
     if (this._selecting) this._exitSelect(true, false);
     this._scope = scope;
+    this._requestMerge('quiet', [scope]);
     this._swipe.reset();
     if (this._data) this.renderState({ state: 'ok', data: this._data });
   }
@@ -1015,6 +1477,7 @@ class RetinueChats extends RetinueCard {
     if (this._selecting) this._exitSelect(true, false);
     this._filter = filter;
     store(FILTER_KEY, filter);
+    this._requestMerge('quiet');
     this._swipe.reset();
     this._rerender();
   }
@@ -1041,7 +1504,7 @@ class RetinueChats extends RetinueCard {
         `${off ? ' disabled' : ''}>${esc(LABELS[f])}</button>`;
     };
     const note = hidden > 0
-      ? `<p class="cf-note" role="status">${hidden} ${hidden === 1 ? 'chat' : 'chats'} hidden by the filter ` +
+      ? `<p class="cf-note" role="status">${hidden} ${hidden === 1 ? 'conversation' : 'conversations'} hidden by the filter ` +
         '<button type="button" class="cf-clear" data-chat-filter="all">Show all</button></p>'
       : '';
     return `<div class="chat-filter" role="radiogroup" aria-label="Show">${CHAT_FILTERS.map(radio).join('')}</div>${note}`;
@@ -1105,7 +1568,7 @@ class RetinueChats extends RetinueCard {
         this._failed.set(id, { kind, reason: out.reason, unconfigured: !!out.unconfigured });
       }
     });
-    this._changed();
+    this._changed(ids);
     if (ids.length === 1 && !outs[0].ok) {
       const li = this._swipe.rowEl(ids[0]);
       if (li) this._swipe.open(li, false);
@@ -1163,106 +1626,174 @@ class RetinueChats extends RetinueCard {
     if (gone.size && this._data && Array.isArray(this._data.chats)) {
       this._data.chats = this._data.chats.filter((c) => !gone.has(c.id));
     }
-    this._changed();
+    this._changed(ids);
     return outs;
   }
 
-  // ── Triage ─────────────────────────────────────────────────────────────────
-  // The Triage button opens a view of the chats sorted three ways — action
-  // suggested (see Ara), no action / archive, no action / delete — by one
-  // fast pass over the unread chats that only this press starts (POST
-  // /chats/triage; a chat sorted before and not spoken in since is not sorted
-  // again). Ara's note on each action chat comes after, from a turn in its
-  // companion: the view shows the lists at once and the notes as they land.
-  // Every row is the list's own row — it opens the chat, swipes and has the
-  // tray as on its tab — and the sections add "Archive all" and "Delete all"
-  // (two taps). A section's heading closes and opens it (remembered on this
-  // device): closed, it keeps its count and offers nothing over rows that
-  // are not on screen. A row leaves the view when it is archived or deleted; one
-  // spoken in since it was sorted waits under "Not sorted" for the next
-  // press. The view is a history entry: back closes it.
-  _openTriage() {
-    if (!this._full || this._triage) return;
+  // ── The Desk, always sorted; the Bin view ────────────────────────────────
+  // There is no separate triage view (issue #505): the Desk itself shows the
+  // stored sorting (GET /chats/triage, asked with every refresh), in the
+  // sections of DESK_SECTIONS. Opening the page starts nothing. The Triage
+  // button runs a sorting now (POST /chats/triage, {again: true} for Sort
+  // again) and the page polls while it works; what it changes waits behind
+  // the pill like any other change. The run's status, Sort again and the
+  // feedback on the sorting sit under the small "Sorting" disclosure.
+  //
+  // **The list holds still** (holdStill, mergeLayout): what is on screen is
+  // `_layouts[view]`, the placement at the last merge. A refresh changes the
+  // rows' contents in place (a count, a preview), but inserts, removes and
+  // reorders nothing: new rows and rows the sorting moved wait behind the
+  // pill ("3 new · show"), and a row taken away elsewhere greys out with its
+  // reason. The pill, returning to the page (it becomes visible again) and
+  // the user's own switches (the Shelf checkbox, the filter, the view) merge
+  // everything; the user's own act on rows merges just those rows, so what
+  // they did shows at once and nothing else moves. Rows a pill or a return
+  // brought in carry a "new" mark until the next merge. Section actions act
+  // on the rows on screen (`_sectionAct`), never on what the section holds
+  // by now.
+
+  // The layout to show for the view, merged as asked since the last render.
+  _layoutFor(view, live) {
+    let layout = this._layouts[view];
+    const merge = this._merge[view];
+    if (!layout || (view === 'desk' && this._triReady === false) || merge) {
+      const next = mergeLayout(null, live);
+      // The pill or a return marks what it brought in; the first layout
+      // marks what came since this tab last showed the Desk; a quiet redraw
+      // (the user's own switch) keeps the marks as they were.
+      if (merge === 'user') this._fresh[view] = this._freshAgainst(layout, next);
+      else if (merge === 'initial' && view === 'desk' && this._baseline) {
+        this._fresh[view] = this._freshAgainst(this._baseline, next);
+      } else if (merge !== 'quiet') this._fresh[view] = new Set();
+      layout = next;
+      this._merge[view] = '';
+    } else if (this._mergeIds.size) {
+      layout = mergeLayout(layout, live, [...this._mergeIds]);
+    }
+    this._mergeIds.clear();
+    this._layouts[view] = layout;
+    if (view === 'desk' && this._triReady && this._full) this._saveBaseline(layout);
+    return layout;
+  }
+
+  // The rows `next` places that `before` did not have there: the "new" marks.
+  _freshAgainst(before, next) {
+    const was = before ? sectionMap(before) : new Map();
+    const out = new Set();
+    for (const sec of next.order) {
+      for (const id of next.ids[sec] || []) {
+        // A shelved row mixed in is never marked new.
+        if (sec === 'recent' && this._shelvedNow(id)) continue;
+        // New arrivals and With Ara are the mixed section's Desk rows: a
+        // row that only changed between them and it (the checkbox) is not new.
+        const before = was.get(id);
+        const same = before === sec || (sec === 'recent' && MIXED_WITH_SHELF.includes(before))
+          || (before === 'recent' && MIXED_WITH_SHELF.includes(sec));
+        if (!same) out.add(id);
+      }
+    }
+    return out;
+  }
+
+  // Whether a chat is on the Shelf as the last answer has it.
+  _shelvedNow(id) {
+    const c = ((this._data && this._data.chats) || []).find((x) => x && x.id === id);
+    return !!c && tabOf(c) === 'shelf';
+  }
+
+  // What the Desk showed, kept for this tab's session: coming back to the
+  // page (from a chat, a reload) marks what arrived or moved since.
+  _saveBaseline(layout) {
+    try {
+      sessionStorage.setItem(SEEN_KEY, JSON.stringify(layout));
+    } catch (_e) { /* no session storage: no marks on return */ }
+  }
+
+  _loadBaseline() {
+    try {
+      const doc = JSON.parse(sessionStorage.getItem(SEEN_KEY) || 'null');
+      if (doc && Array.isArray(doc.order) && doc.ids && typeof doc.ids === 'object') return doc;
+    } catch (_e) { /* none */ }
+    return null;
+  }
+
+  // Merge everything into the view on the next render: `kind` 'user' (the
+  // pill, a return to the page: merged rows are marked new) or 'quiet' (a
+  // switch of the user's: the list is simply redrawn).
+  _requestMerge(kind = 'user', views = ['desk', 'bin']) {
+    for (const v of views) this._merge[v] = kind;
+  }
+
+  _showHeld() {
+    this._requestMerge('user', [this._scope]);
+    this._bulkArmed = false;
+    this._swipe.reset();
+    this._rerender();
+  }
+
+  // The Shelf checkbox: shelved rows mixed in (subdued), remembered here.
+  _setShelf(on) {
+    this._shelfOn = !!on;
+    store(SHELF_KEY, this._shelfOn ? '1' : '0');
     if (this._selecting) this._exitSelect(true, false);
-    this._triage = true;
-    this._triArmed = '';
-    this._triMsg = '';
-    // The view is in the URL (#triage), so it outlives the page: a chat
-    // opened from it and left again lands back on it (_restoreTriage), as
-    // does a reload. `triageEntry` says the list's own entry lies below it.
-    try {
-      history.pushState({ ...(history.state || {}), chatsTriage: true, triageEntry: true }, '',
-        `${location.pathname || ''}${location.search || ''}#triage`);
-    } catch (_e) { /* none */ }
-    this._swipe.reset();
-    this._rerender();
-    this._startTriage(false);
-  }
-
-  // Back on the view without a press: the page was left for a chat (or
-  // reloaded) with #triage in its URL, or the forward gesture returned to
-  // it. It shows what the last run said (GET /chats/triage) and sorts
-  // nothing — a new run is the Triage or Sort again button's.
-  _restoreTriage() {
-    if (!this._full || this._triage) return;
-    this._triage = true;
-    this._triArmed = '';
-    this._triMsg = '';
-    try {
-      if (!(history.state && history.state.chatsTriage)) {
-        history.replaceState({ ...(history.state || {}), chatsTriage: true }, '');
-      }
-    } catch (_e) { /* none */ }
-    this._triRestoring = true;
-    this._swipe.reset();
-    this._rerender();
-    this._pollTriage().finally(() => { this._triRestoring = false; });
-  }
-
-  // `back`: take the view's history entry off too (not when the back
-  // gesture already did).
-  _closeTriage(back = true) {
-    if (!this._triage) return;
-    // A selection is the view's: it ends with it. Its history entry (above
-    // the view's) is taken off in the same traversal as the view's own — a
-    // back queued for it alone would land on the view's entry once the view
-    // is closed, and the popstate handler would open it again.
-    const above = this._selecting && !!(history.state && history.state.chatsSelect) ? 1 : 0;
-    if (this._selecting) this._exitSelect(false, false);
-    this._triage = false;
-    this._triArmed = '';
-    if (this._triTimer) clearTimeout(this._triTimer);
-    this._triTimer = null;
-    try {
-      const st = history.state || {};
-      if (back && st.chatsTriage && st.triageEntry) {
-        history.go(-(1 + above));
-      } else if (back && st.chatsTriage && above) {
-        // Opened cold, with a selection above: back to the view's entry,
-        // which loses its #triage on landing (_onPop) rather than reopening.
-        this._triDropHash = true;
-        history.back();
-      } else if (back && st.chatsTriage) {
-        // Opened cold on #triage (a link, a bookmark): no list entry below
-        // to go back to — the URL loses its #triage in place.
-        this._dropTriageHash();
-      } else if (back && above) {
-        history.back();
-      }
-    } catch (_e) { /* none */ }
+    this._requestMerge('quiet', ['desk']);
     this._swipe.reset();
     this._rerender();
   }
 
-  // The current entry stops being the triage view's: no chatsTriage, and the
-  // URL without its #triage.
-  _dropTriageHash() {
-    const { chatsTriage: _t, chatsSelect: _s, ...rest } = history.state || {};
-    history.replaceState(rest, '', `${location.pathname || ''}${location.search || ''}`);
+  // Search: over the Desk and the Shelf alike, the Bin only when asked.
+  _setQuery(q) {
+    const was = !!this._query.trim();
+    this._query = String(q || '');
+    // Into or out of a search, the head changes (the Sorting disclosure is
+    // the Desk's) and a selection ends: a whole render. Within one, only
+    // the list, so the field keeps its focus and caret.
+    if (this._selecting || was !== !!this._query.trim()) {
+      if (this._selecting) this._exitSelect(true, false);
+      this._requestMerge('quiet');
+      this._rerender();
+      this._refocusSearch();
+      return;
+    }
+    this._renderPanel();
   }
 
-  // The press: sort what is new (`again`: everything unread). A run already
-  // going is shown as it is; the answer carries the state either way.
+  _refocusSearch() {
+    const f = this.shadowRoot && this.shadowRoot.querySelector('[data-chat-search]');
+    if (!f || typeof f.focus !== 'function') return;
+    f.focus();
+    try { f.setSelectionRange(f.value.length, f.value.length); } catch (_e) { /* not a text field here */ }
+  }
+
+  _setSearchBin(on) {
+    this._searchBin = !!on;
+    if (this._selecting) this._exitSelect(true, false);
+    this._rerender();
+  }
+
+  // Only the list under the head is redrawn (the search field keeps its
+  // focus and caret); a whole render where the panel is not there.
+  _renderPanel() {
+    const panel = this.shadowRoot && this.shadowRoot.querySelector('[data-panel]');
+    if (!panel || !this._data) { this._rerender(); return; }
+    this._swipe.reset();
+    panel.innerHTML = this._panelHtml(this._data);
+    this._wire(panel);
+  }
+
+  _busyHands() {
+    return !!(this._swipe.dragging || this._newOpen || this._typing());
+  }
+
+  // Whether the user is typing in the search or the feedback field: no
+  // rebuild then (the next refresh picks the change up).
+  _typing() {
+    const a = this.shadowRoot && this.shadowRoot.activeElement;
+    return !!(a && a.matches && a.matches('[data-tri-fb], [data-chat-search]'));
+  }
+
+  // The press: sort now (`again`: everything on the Desk again). A run
+  // already going is shown as it is; the answer carries the state either way.
   async _startTriage(again) {
     this._triMsg = '';
     try {
@@ -1274,19 +1805,20 @@ class RetinueChats extends RetinueCard {
       if (!res.ok) {
         this._triMsg = (doc && doc.error) ? `Triage could not start: ${doc.error}.`
           : `Triage could not start (the server answered ${res.status}).`;
-        if (doc && doc.run) this._tri = doc;
+        if (doc && (doc.run || doc.entries)) this._tri = doc;
       } else {
         this._tri = doc;
       }
     } catch (_err) {
       this._triMsg = 'Triage could not start: the dashboard is offline.';
     }
-    if (this._triage) this._rerender();
+    this._sortingOpen = true;
+    this._rerender();
     this._triageSchedule();
   }
 
   // Feedback: a note on how to sort, saved for every run from now on, and
-  // a run that sorts every unread chat again with it (POST /chats/triage
+  // a run that sorts the Desk again with it (POST /chats/triage
   // {feedback}). The note is kept while the press is refused (a run busy);
   // the field is emptied once the server has it.
   async _sendTriageFeedback() {
@@ -1313,14 +1845,8 @@ class RetinueChats extends RetinueCard {
     } finally {
       this._triSending = false;
     }
-    if (this._triage) this._rerender();
+    this._rerender();
     this._triageSchedule();
-  }
-
-  // Whether the user is typing in triage's feedback field: no rebuild then.
-  _typingFeedback() {
-    const a = this.shadowRoot && this.shadowRoot.activeElement;
-    return !!(a && a.matches && a.matches('[data-tri-fb]'));
   }
 
   // Take a note back (POST /chats/triage/notes {remove}); it starts no run.
@@ -1336,7 +1862,7 @@ class RetinueChats extends RetinueCard {
     } catch (_err) {
       this._triMsg = 'Feedback not removed: the dashboard is offline.';
     }
-    if (this._triage) this._rerender();
+    this._rerender();
   }
 
   // The feedback box: the saved notes, each with ✕, and a field whose words
@@ -1364,86 +1890,51 @@ class RetinueChats extends RetinueCard {
       `</details>`;
   }
 
+  // GET /chats/triage: the stored sorting. Asked with every refresh of the
+  // list, and every TRIAGE_POLL_MS while a run works. Its first answer (or
+  // failure) is when the Desk takes its first layout: before it, every chat
+  // would be a new arrival.
   async _pollTriage() {
     this._triTimer = null;
-    if (!this._triage) return;
+    if (!this._full) return;
     const wasRunning = triageBusy(this._tri);
-    let got = false;
+    let got = null;
+    this._triAsking = true;
     try {
       const res = await fetch(TRIAGE_URL, { cache: 'no-store' });
-      if (res.ok) { this._tri = await res.json(); got = true; }
+      if (res.ok) got = await res.json();
     } catch (_err) {
-      // The next poll asks again.
+      // The next refresh asks again.
+    } finally {
+      this._triAsking = false;
     }
-    // A view with nothing yet to show (a restore whose answer failed) says so
-    // and asks again (_triageSchedule), rather than sitting empty.
-    this._triLoadFailed = !got && !this._tri;
-    if (!this._triage) return;
+    // The same answer as last time changes nothing on screen: no rebuild.
+    const sig = got ? JSON.stringify(got) : this._triSig;
+    const changed = sig !== this._triSig;
+    if (got) { this._tri = got; this._triSig = sig; }
+    const first = !this._triReady;
+    if (first) {
+      this._triReady = true;
+      this._requestMerge('initial', ['desk']);
+    }
     // Sorting done or a note landed: the list too (a staged draft shows on
     // the row).
     if (wasRunning && !triageBusy(this._tri)) this.load();
-    // Not under a finger or under typing: the feedback field would lose
-    // its focus (its words are kept either way).
-    if (!this._swipe.dragging && !this._typingFeedback()) this._rerender();
+    if (first || changed) this._refreshView();
     this._triageSchedule();
   }
 
   _triageSchedule() {
-    // While a run sorts or a note is on its way — or while the view still
-    // has nothing to show because its last ask failed.
-    if (this._triTimer || !this._triage || !(triageBusy(this._tri) || this._triLoadFailed)) return;
+    // While a run sorts or a note is on its way.
+    if (this._triTimer || !this._full || !triageBusy(this._tri)) return;
     this._triTimer = setTimeout(() => this._pollTriage(), TRIAGE_POLL_MS);
   }
 
-  // Which chats each section shows: every chat triage has a word on, and
-  // every unread chat besides (not sorted yet). A chat archived since leaves
-  // the view; one with a message newer than its sorting is not sorted.
-  _triageSections(d) {
-    const entries = (this._tri && this._tri.entries) || {};
-    const all = (Array.isArray(d.chats) ? d.chats : []).filter((c) => !this._pending.has(c.id));
-    all.sort(byActivity);
-    const out = { action: [], archive: [], delete: [], unsorted: [] };
-    // An unread chat with no word: it came in after the sorting only where a
-    // sorting finished — not before any ran (a cold #triage, a lost store),
-    // after one that was cut off, or while one still works its way to it.
-    const done = !!(this._tri && this._tri.run && this._tri.run.state === 'done');
-    const noWord = done ? 'Came in after the sorting.' : 'Not sorted yet.';
-    for (const c of all) {
-      if (listGroup(c) === 'archived') continue;
-      const e = entries[c.id];
-      if (!e) {
-        if (listGroup(c) === 'unread') out.unsorted.push({ chat: c, entry: null, why: noWord });
-        continue;
-      }
-      // "Not sorted" promises that the next press sorts the chat, and a press
-      // sorts only the Unread tab: a chat that is read by now (opened, or
-      // read on another device) whose word failed or went stale leaves the
-      // view, as a read chat never sorted does — else it would wait there
-      // for a sorting that never comes.
-      const unread = listGroup(c) === 'unread';
-      if (!['action', 'archive', 'delete'].includes(e.bucket)) {
-        if (unread) out.unsorted.push({ chat: c, entry: e, why: e.error ? `Not sorted: ${e.error}.` : 'Not sorted.' });
-      } else if (Number.isInteger(c.inbound_seq) && Number.isInteger(e.seq) && c.inbound_seq !== e.seq) {
-        if (unread) out.unsorted.push({ chat: c, entry: e, why: 'A new message came in since it was sorted.' });
-      } else if (answeredSince(c, e)) {
-        // The user wrote in it after the sorting: its word (an action, most
-        // likely taken) no longer describes the chat. Read now, it leaves
-        // the view like any read chat never sorted; still unread, the next
-        // press sorts it again.
-        if (listGroup(c) === 'unread') out.unsorted.push({ chat: c, entry: e, why: 'You wrote in it since it was sorted.' });
-      } else {
-        out[e.bucket].push({ chat: c, entry: e });
-      }
-    }
-    return out;
-  }
-
-  // What the view says about the run above the sections.
+  // What the Sorting disclosure says about the run.
   _triageStatus() {
     const t = this._tri;
     if (this._triMsg) return { text: this._triMsg, err: true };
-    if (!t && this._triLoadFailed) return { text: 'The last sorting could not be loaded — trying again…', err: true };
-    if (!t) return { text: this._triRestoring ? 'Loading the last sorting…' : 'Starting…' };
+    if (!t) return { text: this._triReady ? 'The sorting could not be loaded.' : 'Loading the sorting…' };
     if (t.enabled === false) return { text: 'Triage is switched off on this deployment (CHAT_TRIAGE).', err: true };
     const run = t.run || {};
     const writing = Object.values(t.entries || {}).filter((e) =>
@@ -1465,8 +1956,8 @@ class RetinueChats extends RetinueCard {
     return { text: 'Not sorted yet.' };
   }
 
-  // The note under a row: what the sorting said, and on an action chat
-  // Ara's own note — on its way, written, or not come.
+  // The note under a sorted row: what the sorting said, and on an action
+  // chat Ara's own note — on its way, written, or not come.
   _triageNoteHtml(item) {
     const e = item.entry;
     const lines = [];
@@ -1487,104 +1978,153 @@ class RetinueChats extends RetinueCard {
     return lines.length ? `<span class="tnote">${lines.join('')}</span>` : '';
   }
 
-  _triageHtml(d) {
-    const secs = this._triageSections(d);
+  // The small "Sorting" disclosure on the Desk: the sweep's or the run's
+  // line as its summary; inside, the status, Sort again and the feedback.
+  _sortingHtml() {
     const st = this._triageStatus();
-    const sorting = !!(this._tri && (this._tri.running || (this._tri.run || {}).state === 'running'));
-    // No second press while a run sorts or Ara's notes are on their way: the
-    // server refuses it then (a new run would set two turns on one chat).
     const busy = triageBusy(this._tri);
-    const head = '<div class="tri-head">' +
-      '<button type="button" class="tri-back" data-triage="close" title="Back to all chats">&#8249; Chats</button>' +
-      '<h2 class="tri-title">Triage</h2>' +
-      `<button type="button" class="tri-again" data-triage="again"${busy ? ' disabled' : ''} ` +
-      'title="Sort every unread chat again, also those sorted before">Sort again</button></div>' +
+    const sweep = sweepText(this._tri);
+    const summary = sweep || st.text;
+    return `<details class="sorting" data-sorting${this._sortingOpen ? ' open' : ''}>` +
+      `<summary><span class="sorting-label">Sorting</span> <span class="sorting-line${
+        st.err ? ' err' : ''}${busy ? ' busy' : ''}">${esc(summary)}</span></summary>` +
       `<p class="tri-status${st.err ? ' err' : ''}${st.busy ? ' busy' : ''}" role="status">${esc(st.text)}</p>` +
-      this._triageFeedbackHtml(busy);
+      `<div class="tri-head"><button type="button" class="tri-again" data-triage="again"${busy ? ' disabled' : ''} ` +
+      'title="Sort every chat on the Desk again, also those sorted before">Sort again</button></div>' +
+      this._triageFeedbackHtml(busy) + '</details>';
+  }
+
+  // The view's sections as they are on screen: the head of each, its rows
+  // (or none, closed), and its action over the rows shown.
+  _panelHtml(d) {
+    const all = Array.isArray(d.chats) ? d.chats : [];
+    if (this._query.trim()) return this._searchHtml(all);
+    const passes = (c) => this._passes(c);
+    const bin = this._scope === 'bin';
+    const live = bin ? binPlacement(all, { passes })
+      : deskPlacement(all, (this._tri && this._tri.entries) || {},
+        { shelf: this._shelfOn, passes, waiting: sweepWaiting(this._tri) });
+    const layout = this._layoutFor(this._scope, live);
+    const hs = holdStill(layout, live);
+    this._held = hs;
+    const byId = new Map(all.map((c) => [c.id, c]));
+    const shownChats = [];
+    for (const s of hs.sections) for (const r of s.rows) if (byId.has(r.id)) shownChats.push(byId.get(r.id));
+    const accountsOf = accountsByName(shownChats);
+    const titles = Object.fromEntries([...DESK_SECTIONS, ...BIN_SECTIONS].map((s) => [s.id, s]));
+    this._onScreen = [];
+    this._sectionRows = {};
+    this._sectionAct = {};
     const shownIds = [];
-    const all = [].concat(...TRIAGE_SECTIONS.map((sec) => secs[sec.id].map((it) => it.chat)));
-    const accountsOf = accountsByName(all);
-    // A selection is of rows on screen: one in a closed section, or gone
-    // from the view (a poll, an archive), leaves it.
-    const open = this._triageShown(secs);
-    if (this._selecting) {
-      const here = new Set(open.map((c) => c.id));
-      for (const id of [...this._selected]) if (!here.has(id)) this._selected.delete(id);
-    }
-    // An armed Delete all whose section is gone is disarmed too: a row that
-    // leaves (an archive) and comes back (its Undo) must be armed for again.
-    if (!secs.delete.length) this._triArmed = '';
-    const body = TRIAGE_SECTIONS.map((sec) => {
-      const items = secs[sec.id];
-      if (!items.length) return '';
+    const live2 = new Map(live.order.map((s) => [s, live.ids[s] || []]));
+    const body = hs.sections.map((sec) => {
+      const def = titles[sec.id] || { id: sec.id, title: sec.id };
+      const rows = sec.rows.filter((r) => !this._pending.has(r.id));
+      if (!rows.length) return '';
       const closed = this._triClosed.has(sec.id);
+      const usable = rows.filter((r) => !r.gone && byId.has(r.id));
+      const act = usable.filter((r) => !r.moved && !(byId.get(r.id) || {}).starred).map((r) => r.id);
+      this._sectionRows[sec.id] = closed ? [] : usable.map((r) => r.id);
+      this._sectionAct[sec.id] = closed ? [] : act;
+      if (!closed) usable.forEach((r) => this._onScreen.push(byId.get(r.id)));
       let bulk = '';
       if (closed) {
-        // A closed section offers nothing over rows that are not on screen
-        // (not even the progress of a Delete all under way); an armed Delete
-        // all is disarmed with them.
-        if (sec.id === 'delete') this._triArmed = '';
-      } else if (sec.id === 'delete' && this._triDeleting) {
-        // Under way: no second "Delete all" until every request answered.
-        const p = this._triDeleting;
-        bulk = `<button type="button" class="tri-all delete busy" disabled aria-busy="true">${
-          esc(`Deleting… ${Math.min(p.done, p.total)} of ${p.total}`)}</button>`;
-      } else if (this._selecting) {
+        // A closed section offers nothing over rows that are not on screen.
+      } else if (this._selecting && usable.length) {
         // While selecting, the bar is the one place that acts: the section
         // picks its rows instead ("Select all", or none once all are).
-        const every = items.every((it) => this._selected.has(it.chat.id));
+        const every = usable.every((r) => this._selected.has(r.id));
         bulk = `<button type="button" class="tri-all pick" data-tri-pick="${sec.id}">${
           every ? 'Select none' : 'Select all'}</button>`;
-      } else if (sec.id === 'archive') {
-        bulk = `<button type="button" class="tri-all archive" data-tri-all="archive">Archive all</button>`;
-      } else if (sec.id === 'delete') {
-        // Armed for the rows it was armed over: a poll that changed them
-        // (a chat sorted in while it still sorts, one gone) disarms it, so
-        // the second tap never deletes a row the first one did not see.
-        if (this._triArmed === 'delete' && this._triArmedKey !== triKey(items)) this._triArmed = '';
-        bulk = this._triArmed === 'delete'
-          ? `<button type="button" class="tri-all delete confirm" data-tri-all="delete">${
-            esc(deleteManyText(items.map((it) => it.chat)))}</button>`
-          : `<button type="button" class="tri-all delete" data-tri-all="delete">Delete all</button>`;
+      } else if (def.act && act.length) {
+        const held = hs.held[sec.id] || 0;
+        bulk = `<button type="button" class="tri-all ${def.act}" data-tri-all="${sec.id}">${
+          esc(sectionActionText(def.label, act.length, held))}</button>`;
       }
+      // Closed, Starred keeps a dot when something in it is new.
+      const dot = closed && sec.id === 'starred' && (live2.get('starred') || []).some((id) => somethingNew(byId.get(id)))
+        ? '<span class="sec-dot" role="img" aria-label="Something new"></span>' : '';
       // "see Ara" only where her follow-ups write notes (CHAT_TRIAGE_FOLLOWUPS;
       // off by default): an action row opens on her pane only when it has one.
-      const ara = sec.id === 'action' && items.some(araWrites);
-      const rows = closed ? '' : items.map((it) => {
-        shownIds.push(it.chat.id);
-        const href = sec.id === 'action' && araWrites(it)
-          ? `/chat.html?id=${encodeURIComponent(it.chat.id)}&pane=ara` : '';
-        return this._rowHtml(it.chat, listGroup(it.chat), accountsOf,
-          { note: this._triageNoteHtml(it), href });
+      const ara = sec.id === 'action' && rows.some((r) => araWrites({ entry: (live.meta[r.id] || {}).entry }));
+      const items = closed ? '' : rows.map((r) => {
+        const c = byId.get(r.id);
+        if (r.gone || !c) {
+          const was = this._known.get(r.id);
+          return this._goneRowHtml(r.id, was,
+            c && this._inView(c) && !this._passes(c) ? 'Hidden by the filter now' : goneReason(c));
+        }
+        shownIds.push(r.id);
+        const meta = live.meta[r.id] || { entry: null, why: '' };
+        const item = { chat: c, entry: meta.entry, why: meta.why };
+        const href = sec.id === 'action' && araWrites(item)
+          ? `/chat.html?id=${encodeURIComponent(c.id)}&pane=ara` : '';
+        const note = (r.moved ? `<span class="tnote"><span class="tn-why">${
+          esc(movedNote(live, r.id))}</span></span>` : '') +
+          (['action', 'archive', 'delete', 'fresh'].includes(sec.id)
+            || (sec.id === 'recent' && !meta.shelved) ? this._triageNoteHtml(item) : '');
+        return this._rowHtml(c, bin ? 'bin' : listGroup(c), accountsOf, {
+          note, href, shelved: sec.id === 'recent' && tabOf(c) === 'shelf',
+          fresh: (this._fresh[this._scope] || new Set()).has(r.id),
+        });
       }).join('');
-      // The heading is the section's own switch: closed, it keeps its count
-      // and shows no rows (remembered on this device).
       return `<section class="tri-sec ${sec.id}${closed ? ' closed' : ''}" aria-labelledby="tri-${sec.id}">` +
         `<div class="tri-sec-head"><h3 id="tri-${sec.id}">` +
         `<button type="button" class="tri-toggle" data-tri-toggle="${sec.id}" aria-expanded="${!closed}" ` +
-        `aria-controls="tri-list-${sec.id}" title="${closed ? 'Show' : 'Hide'} these chats">` +
+        `aria-controls="tri-list-${sec.id}" title="${closed ? 'Show' : 'Hide'} these">` +
         `<span class="tri-caret" aria-hidden="true">${closed ? '&#9656;' : '&#9662;'}</span>` +
-        `${esc(sec.title)}${ara ? ' — see Ara' : ''} ` +
-        `<span class="tri-n">${items.length}</span></button></h3>${bulk}</div>` +
-        (closed ? '' : `<ul class="list" id="tri-list-${sec.id}">${rows}</ul>`) + '</section>';
+        `${esc(def.title)}${ara ? ' — see Ara' : ''} ` +
+        `<span class="tri-n">${usable.length}</span>${dot}</button></h3>${bulk}</div>` +
+        (closed ? '' : `<ul class="list" id="tri-list-${sec.id}">${items}</ul>`) + '</section>';
     }).join('');
     this._shownIds = shownIds;
-    const empty = !shownIds.length
-      ? `<p class="muted">${!this._tri && this._triRestoring ? 'Loading…'
-        : sorting || !this._tri ? 'Sorting your unread chats…' : 'Nothing left to triage.'}</p>` : '';
-    return head + (shownIds.length || this._selecting ? this._barHtml(open) : '') + body + empty;
+    // A selection is of rows on screen.
+    if (this._selecting) {
+      const here = new Set(this._onScreen.map((c) => c.id));
+      for (const id of [...this._selected]) if (!here.has(id)) this._selected.delete(id);
+    }
+    const pill = pillText(hs.arrivals, hs.changes);
+    const pillHtml = pill ? `<button type="button" class="pill" data-merge>${esc(pill)}</button>` : '';
+    if (!body) {
+      const filtered = all.some((c) => this._inView(c) && !this._passes(c));
+      return pillHtml + `<p class="muted">${filtered ? 'Nothing here matches the filter.' : this._emptyText(all.length > 0)}</p>`;
+    }
+    return pillHtml + body;
   }
 
-  // The view's chats that are on screen — those of the open sections, in
-  // the order shown: what a selection, its bar and a Shift-range run over.
-  _triageShown(secs = this._data ? this._triageSections(this._data) : null) {
-    if (!secs) return [];
-    return [].concat(...TRIAGE_SECTIONS.filter((sec) => !this._triClosed.has(sec.id))
-      .map((sec) => secs[sec.id].map((it) => it.chat)));
+  // A row taken away elsewhere: greyed, its reason in place of the preview,
+  // nothing to swipe or open; it leaves on the next merge.
+  _goneRowHtml(id, was, reason) {
+    const name = was ? was.name : '';
+    return `<li class="gone" data-gone="${esc(id)}"><div class="row">` +
+      (was ? avatarHtml(was) : '<span class="av" aria-hidden="true"></span>') +
+      `<span class="name">${esc(name)}</span><span class="when"></span>` +
+      `<span class="prev"><span class="pv-gone">${esc(reason)}</span></span></div></li>`;
+  }
+
+  // Search results: every match on the Desk and the Shelf, with the Bin's
+  // when asked — one list, newest first, shelved and binned rows subdued.
+  _searchHtml(all) {
+    const hits = all.filter((c) => !this._pending.has(c.id) && matchesQuery(c, this._query)
+      && (this._searchBin || tabOf(c) !== 'bin')).sort(byActivity);
+    const accountsOf = accountsByName(hits);
+    this._onScreen = hits;
+    this._shownIds = hits.map((c) => c.id);
+    this._sectionRows = {};
+    this._sectionAct = {};
+    this._held = null;
+    if (this._selecting) {
+      const here = new Set(this._shownIds);
+      for (const id of [...this._selected]) if (!here.has(id)) this._selected.delete(id);
+    }
+    if (!hits.length) return `<p class="muted">Nothing found${this._searchBin ? '' : ' on the Desk or the Shelf'}.</p>`;
+    const rows = hits.map((c) => this._rowHtml(c, tabOf(c) === 'bin' ? 'bin' : listGroup(c), accountsOf,
+      { shelved: tabOf(c) !== 'desk' })).join('');
+    return `<p class="found" role="status">${hits.length} found</p><ul class="list">${rows}</ul>`;
   }
 
   _toggleTriageSection(id) {
-    if (!TRIAGE_SECTIONS.some((sec) => sec.id === id)) return;
+    if (![...DESK_SECTIONS, ...BIN_SECTIONS].some((sec) => sec.id === id)) return;
     if (this._triClosed.has(id)) this._triClosed.delete(id);
     else this._triClosed.add(id);
     store(TRIAGE_CLOSED_KEY, JSON.stringify([...this._triClosed]));
@@ -1593,11 +2133,11 @@ class RetinueChats extends RetinueCard {
     this._rerender();
   }
 
-  // A section's "Select all" while selecting: all of its rows, or — all of
-  // them selected already — none.
+  // A section's "Select all" while selecting: all of its rows on screen, or
+  // — all of them selected already — none.
   _pickTriageSection(id) {
-    if (!this._triage || !this._selecting || !this._data || this._triClosed.has(id)) return;
-    const ids = (this._triageSections(this._data)[id] || []).map((it) => it.chat.id);
+    if (!this._selecting || this._triClosed.has(id)) return;
+    const ids = (this._sectionRows && this._sectionRows[id]) || [];
     if (!ids.length) return;
     const every = ids.every((x) => this._selected.has(x));
     ids.forEach((x) => (every ? this._selected.delete(x) : this._selected.add(x)));
@@ -1606,48 +2146,16 @@ class RetinueChats extends RetinueCard {
     this._rerender();
   }
 
-  // "Archive all" (one Undo for the section) and "Delete all" (two taps,
-  // no Undo) over the rows the section shows.
-  async _triageAll(bucket) {
-    if (!this._triage || this._flagging || !this._data) return;
-    const ids = (this._triageSections(this._data)[bucket] || []).map((it) => it.chat.id);
-    if (!ids.length) return;
-    if (bucket === 'archive') {
-      this._triArmed = '';
-      await this._runBulk(ids, 'archive');
-      return;
-    }
-    if (bucket !== 'delete') return;
-    const key = triKey(this._triageSections(this._data).delete);
-    if (this._triArmed !== 'delete' || this._triArmedKey !== key) {
-      // The first tap — or a second one over rows that changed since the
-      // first: (re-)armed for what is listed now, and nothing deleted.
-      this._triArmed = 'delete';
-      this._triArmedKey = key;
-      this._rerender();
-      return;
-    }
-    this._triArmed = '';
-    this._flagging = true;
-    // Deleting takes a while (a mail thread's mails move to the Trash one
-    // request at a time): the section says it is under way, and how far,
-    // instead of offering "Delete all" again over rows still being deleted.
-    const progress = { total: ids.length, done: 0 };
-    this._triDeleting = progress;
-    this._rerender();
-    try {
-      const outs = await this._deleteMany(ids, () => {
-        progress.done += 1;
-        if (this._triDeleting === progress) this._rerender();
-      });
-      const ok = outs.filter((o) => o && o.ok).length;
-      showNotice(ok === ids.length ? `${ACTIONS.delete.done} ${ok}`
-        : `${ACTIONS.delete.done} ${ok} of ${ids.length} — ${ids.length - ok} failed`);
-    } finally {
-      this._flagging = false;
-      if (this._triDeleting === progress) this._triDeleting = null;
-      if (this._triage) this._rerender();
-    }
+  // "Shelve all" and "Bin all", each with one Undo for the section, over the
+  // rows the section shows — the snapshot on screen, never what the section
+  // holds by now. Nothing a section offers erases: the Bin keeps every chat
+  // for its grace period (issue #505).
+  async _sectionAll(sec) {
+    if (this._flagging || !this._data) return;
+    const def = DESK_SECTIONS.find((s) => s.id === sec);
+    const ids = (this._sectionAct && this._sectionAct[sec]) || [];
+    if (!def || !def.act || !ids.length) return;
+    await this._runBulk([...ids], def.act);
   }
 
   // ── Multi-select ───────────────────────────────────────────────────────────
@@ -1660,9 +2168,7 @@ class RetinueChats extends RetinueCard {
   _enterSelect(id) {
     if (!this._full) return;
     if (!this._selecting) {
-      // In triage the bar takes over from the sections' own buttons, an
-      // armed "Delete all" with them.
-      this._triArmed = '';
+      // The bar takes over from the sections' own buttons.
       this._selecting = true;
       this._selected = new Set();
       try { history.pushState({ ...(history.state || {}), chatsSelect: true }, ''); } catch (_e) { /* none */ }
@@ -1723,21 +2229,26 @@ class RetinueChats extends RetinueCard {
   _bulkActions(chats) {
     const all = (f) => chats.length > 0 && chats.every(f);
     const out = [];
-    if (this._triage) {
-      // Triage's rows are unread or read, never archived: Mark read where
-      // every one selected is unread.
-      if (all((c) => listGroup(c) === 'unread')) out.push('read');
-      out.push('archive', 'mute');
-    } else if (this._scope === 'archived') {
+    if (this._scope === 'bin' || all((c) => tabOf(c) === 'bin')) {
+      // The Bin: back out, or shredded now (two taps) — nothing else.
+      out.push('unbin', 'delete');
+      return out;
+    }
+    // A selection holding a binned row (a search over the Bin) offers what
+    // every row can take: nothing but Restore for those.
+    if (chats.some((c) => tabOf(c) === 'bin')) return out;
+    if (all((c) => tabOf(c) === 'shelf' && c.archived)) {
+      // Shelved rows (the Shelf checkbox, a search): back to the Desk.
       out.push('restore', all((c) => c.muted) ? 'unmute' : 'mute');
     } else {
-      if (this._scope === 'unread') out.push('read');
+      if (all((c) => listGroup(c) === 'unread')) out.push('read');
       out.push('archive', 'mute');
     }
     out.push(all((c) => c.starred) ? 'unstar' : 'star');
     // Spam only where every chat selected is a mail thread.
     if (all(isMail)) out.push('spam');
-    out.push('delete');
+    // A starred chat stays on the Desk: no Bin for a selection holding one.
+    if (!chats.some((c) => c.starred)) out.push('bin');
     return out;
   }
 
@@ -1750,7 +2261,7 @@ class RetinueChats extends RetinueCard {
     const chats = inScope.filter((c) => this._selected.has(c.id));
     const n = chats.length;
     const LABEL = { read: 'Mark read', archive: 'Archive', mute: 'Mute', unmute: 'Unmute', restore: 'Restore',
-      star: '&#9733; Star', unstar: 'Unstar', spam: 'Spam', delete: 'Delete' };
+      star: '&#9733; Star', unstar: 'Unstar', spam: 'Spam', delete: 'Shred', bin: 'Bin', unbin: 'Restore' };
     const btn = (what) => {
       if (what === 'delete' && this._bulkArmed) {
         return `<button type="button" class="bulk delete confirm" data-bulk="delete">${
@@ -1829,7 +2340,7 @@ class RetinueChats extends RetinueCard {
       if (outs[k] && outs[k].ok) this._failed.delete(id);
       else this._failed.set(id, { kind: what, reason: (outs[k] && outs[k].reason) || 'No answer' });
     });
-    this._changed();
+    this._changed(ids);
     const undos = outs.filter((o) => o && o.ok && o.undo).map((o) => o.undo);
     const ok = outs.filter((o) => o && o.ok).length;
     const said = ok === ids.length ? `${ACTIONS[what].done} ${ok}`
@@ -1845,7 +2356,7 @@ class RetinueChats extends RetinueCard {
       } finally {
         this._flagging = false;
       }
-      this._changed();
+      this._changed(ids);
     });
   }
 
@@ -1880,7 +2391,10 @@ class RetinueChats extends RetinueCard {
       return { ok: true, undo };
     }
     const flags = FLAGS[what];
-    const before = chat ? { archived: !!chat.archived, muted: !!chat.muted, starred: !!chat.starred } : null;
+    // Undo writes back what the row had; `binned` only where the Bin is
+    // involved (the action bins, or the chat was binned).
+    const before = chat ? { archived: !!chat.archived, muted: !!chat.muted, starred: !!chat.starred,
+      ...((chat.binned_at || 'binned' in flags) ? { binned: !!chat.binned_at } : {}) } : null;
     const out = await this._postFlags(id, flags);
     if (!out.ok) return out;
     return {
@@ -1900,6 +2414,7 @@ class RetinueChats extends RetinueCard {
     const chat = this._chat(id);
     if (chat) {
       chat.archived = !!doc.archived; chat.muted = !!doc.muted; chat.starred = !!doc.starred;
+      chat.binned_at = doc.binned_at || null;
       chat.list_group = deriveListGroup(chat);
     }
     if (doc.muted) shelf.muted(`chat:${id}`);
@@ -1907,13 +2422,12 @@ class RetinueChats extends RetinueCard {
     return { ok: true, doc };
   }
 
-  // The chats of the tab showing, as body() lists them.
+  // The chats on screen, as the panel lists them (the open sections' rows
+  // not greyed out, or the search's): what a selection and its bar act on.
   _scopeChats() {
-    // In triage: the rows of its open sections.
-    if (this._triage) return this._triageShown();
-    const all = (this._data && Array.isArray(this._data.chats) ? this._data.chats : [])
-      .filter((c) => !this._pending.has(c.id));
-    return all.filter((c) => listGroup(c) === this._scope && this._passes(c));
+    const ids = new Set(this._data && Array.isArray(this._data.chats) ? this._data.chats.map((c) => c.id) : []);
+    return (this._onScreen || []).filter((c) => c && ids.has(c.id) && !this._pending.has(c.id))
+      .map((c) => this._chat(c.id) || c);
   }
 
   // Three actions over the same two flags, exactly as a conversation has:
@@ -1935,7 +2449,8 @@ class RetinueChats extends RetinueCard {
     const flags = typeof action === 'string' ? FLAGS[action] : action;
     if (!id || !flags || this._flagging) return;
     const chat0 = (this._data && this._data.chats || []).find((c) => c.id === id);
-    const before = chat0 ? { archived: !!chat0.archived, muted: !!chat0.muted } : null;
+    const before = chat0 ? { archived: !!chat0.archived, muted: !!chat0.muted,
+      ...((chat0.binned_at || 'binned' in flags) ? { binned: !!chat0.binned_at } : {}) } : null;
     this._flagging = true;
     try {
       const res = await fetch(`/chats/${encodeURIComponent(id)}/flags`, {
@@ -1950,6 +2465,7 @@ class RetinueChats extends RetinueCard {
       const chat = (this._data && this._data.chats || []).find((c) => c.id === id);
       if (chat) {
         chat.archived = !!doc.archived; chat.muted = !!doc.muted; chat.starred = !!doc.starred;
+        chat.binned_at = doc.binned_at || null;
         // Archive and Restore move the row between tabs; the server's group
         // was computed before them, so the flags just written decide it.
         chat.list_group = deriveListGroup(chat);
@@ -1959,9 +2475,9 @@ class RetinueChats extends RetinueCard {
       if (doc.muted) shelf.muted(`chat:${id}`);
       else if (doc.archived) shelf.archived(`chat:${id}`, true);
       this._failed.delete(id);
-      this._changed();
+      this._changed([id]);
       // What took the row out of view (or brought it back) can be taken back.
-      const said = { archive: 'Archived', mute: 'Muted', restore: 'Restored' }[action];
+      const said = { archive: 'Archived', mute: 'Muted', restore: 'Restored', bin: 'Moved to the Bin', unbin: 'Restored' }[action];
       if (said && before) {
         offerUndo(`${said} · ${chat ? chat.name : ''}`, () => this._setFlags(id, before));
       }
@@ -2001,7 +2517,7 @@ class RetinueChats extends RetinueCard {
       // can leave messages unread, and the shelf shows what the row does.
       const left = chat ? chat.unread : (doc && doc.unread);
       shelf.observe(`chat:${id}`, { unread: Number(left) || 0 });
-      this._changed();
+      this._changed([id]);
       // Undo needs the mark this replaced; a server that does not say it
       // (one that predates the answer's `previous`) gets no Undo offered.
       if (before && Object.prototype.hasOwnProperty.call(doc, 'previous')) {
@@ -2025,7 +2541,7 @@ class RetinueChats extends RetinueCard {
       const chat = (this._data && this._data.chats || []).find((c) => c.id === id);
       if (chat) this._adoptRead(chat, doc, Number(before.unread) || 0);
       shelf.observe(`chat:${id}`, { unread: chat ? Number(chat.unread) || 0 : 0 });
-      this._changed();
+      this._changed([id]);
     } catch (_err) {
       // A 409 is the mark having moved on (a reply, a read elsewhere): what
       // the chat is now is what the next list shows — fetch it now.
@@ -2059,11 +2575,15 @@ class RetinueChats extends RetinueCard {
 
   // A write from here landed: re-render from the list as it now stands, and
   // drop any refresh already on the wire (it answers from before the write).
-  _changed() {
+  // The rows the write was about (`ids`) move to where they now belong at
+  // once — what the user did shows — while everything else on screen holds
+  // still (holdStill).
+  _changed(ids = []) {
     this._dirty = true;
     this._swipe.reset();
     this._sig = '';
     this._epoch += 1;
+    for (const id of ids) this._mergeIds.add(id);
     if (this._data) this.renderState({ state: 'ok', data: this._data });
   }
 
@@ -2140,6 +2660,10 @@ class RetinueChats extends RetinueCard {
       .prev .pv-draft { color: var(--accent, #6ea8fe); font-style: italic; }
       .prev .pv-removed { font-style: italic; }
       .prev .pv-pending { color: var(--outbound, #f0b45e); }
+      /* Whose turn (issue #505): a line under the preview. */
+      .turn { grid-column: 2 / 4; font-size: .74rem; color: var(--muted, #8b93a3); min-width: 0;
+              overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .turn.no-answer { color: var(--outbound, #f0b45e); }
       /* A mail thread's participants, between its subject and the preview:
          the row grows a third line, and the avatar spans all three. */
       .row.has-people { grid-template-rows: auto auto auto; }
@@ -2155,6 +2679,8 @@ class RetinueChats extends RetinueCard {
       .mute-mark { grid-column: 3; justify-self: end; color: var(--muted, #8b93a3);
                    font-size: .68rem; }
       .foot { display: flex; flex-direction: column; gap: 10px; padding-top: 12px; }
+      .foot.quiet { flex-direction: row; justify-content: center; gap: 18px; }
+      .foot.quiet .all-link { font-size: .78rem; color: var(--muted, #8b93a3); }
       .all-link { color: var(--accent, #6ea8fe); text-decoration: none; font-size: .85rem;
                   text-align: center; padding: 2px; }
       .all-link:hover { text-decoration: underline; }
@@ -2266,47 +2792,118 @@ class RetinueChats extends RetinueCard {
       .tnote .tn-ara { color: var(--fg, #e7ebf2); padding-left: 8px; border-left: 2px solid var(--outbound, #f0b45e);
                        display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
       .tnote .tn-ara.working, .tnote .tn-ara.off { color: var(--muted, #8b93a3); font-style: italic; }
+      /* The head (issue #505): Desk and Shelf as checkboxes, the Bin a view. */
+      .places { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px;
+                min-height: 38px; }
+      .place { display: inline-flex; align-items: center; gap: 5px; font-size: .88rem; color: var(--muted, #8b93a3);
+               cursor: pointer; }
+      .place.on { color: var(--fg, #e7ebf2); font-weight: 600; }
+      .place input { accent-color: var(--accent, #6ea8fe); margin: 0; }
+      .place-bin, .place-back, .rules-btn { background: transparent; border: 0; color: var(--accent, #6ea8fe);
+               font: inherit; font-size: .85rem; cursor: pointer; padding: 6px 4px; }
+      .place-title { margin: 0; font-size: 1rem; }
+      .bin-count { color: var(--muted, #8b93a3); font-size: .75rem; }
+      .rules-btn { flex: none; height: 38px; }
+      .place-bin:focus-visible, .place-back:focus-visible, .rules-btn:focus-visible, .pill:focus-visible {
+        outline: 2px solid var(--fg, #e7ebf2); outline-offset: 1px; }
+      /* Search: Desk and Shelf alike, the Bin when asked. */
+      .search-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 8px 0; }
+      .search-field { flex: 1; min-width: 180px; }
+      .search-field input { width: 100%; box-sizing: border-box; border-radius: 10px; padding: 7px 10px;
+                            border: 1px solid var(--line, rgba(231, 235, 242, .12)); background: var(--card-2, #1c2230);
+                            color: var(--fg, #e7ebf2); font: inherit; font-size: .88rem; }
+      .search-bin { font-size: .78rem; color: var(--muted, #8b93a3); display: inline-flex; gap: 4px; align-items: center; }
+      .found { margin: 0 2px 6px; font-size: .78rem; color: var(--muted, #8b93a3); }
+      /* The Sorting disclosure: the run's line, Sort again, feedback. */
+      .sorting { margin: 0 0 10px; font-size: .8rem; }
+      .sorting > summary { cursor: pointer; color: var(--muted, #8b93a3); list-style-position: inside; }
+      .sorting > summary:focus-visible { outline: 2px solid var(--fg, #e7ebf2); outline-offset: 2px; }
+      .sorting-label { color: var(--accent, #6ea8fe); font-weight: 600; }
+      .sorting-line.err { color: #ff8a80; }
+      .sorting[open] > summary { margin-bottom: 6px; }
+      /* Held back: the pill that merges what came in. */
+      .pill { display: block; margin: 0 auto 10px; border: 0; border-radius: 999px; padding: 6px 14px;
+              background: var(--accent, #6ea8fe); color: #0b0d12; font: inherit; font-size: .8rem; font-weight: 700;
+              cursor: pointer; position: sticky; top: 4px; z-index: 3; box-shadow: 0 4px 14px rgba(0, 0, 0, .35); }
+      /* A row taken away elsewhere: greyed until the next merge. */
+      li.gone .row { opacity: .45; cursor: default; }
+      .pv-gone { font-style: italic; }
+      /* Shelved rows mixed in: subdued. */
+      li.swipe.shelved .row { opacity: .62; }
+      li.swipe.shelved .row:hover { opacity: .85; }
+      .new-mark { display: inline-block; margin-right: 6px; padding: 0 5px; border-radius: 6px;
+                  background: rgba(110, 168, 254, .2); color: var(--accent, #6ea8fe); font-size: .66rem;
+                  font-weight: 700; text-transform: uppercase; vertical-align: 1px; }
+      .sec-dot { display: inline-block; width: 7px; height: 7px; margin-left: 6px; border-radius: 50%;
+                 background: var(--accent, #6ea8fe); vertical-align: middle; }
+      .tri-sec.starred .tri-sec-head h3 { color: var(--outbound, #f0b45e); }
+      .tri-sec.ara .tri-sec-head h3 { color: var(--muted, #8b93a3); }
+      .tri-all.archive { background: var(--card-2, #1c2230); }
+      .tri-all.bin { background: #d0564f; color: #fff; }
+      .turn.shred { color: var(--muted, #8b93a3); }
+      a.new-item { text-decoration: none; display: block; }
+      /* Rules: a panel under the head. */
+      .rules { margin: 8px 0; padding: 10px 12px; border-radius: 12px; background: var(--card-2, #1c2230); }
+      .rules-head { display: flex; align-items: center; gap: 8px; }
+      .rules-head h3 { flex: 1; margin: 0; font-size: .9rem; }
+      .rules-close { background: transparent; border: 0; color: var(--muted, #8b93a3); cursor: pointer; font: inherit; }
+      .rules-none { margin: 6px 0 0; color: var(--muted, #8b93a3); font-size: .82rem; }
     `;
   }
 
-  // How many chats each tab holds: the payload's own `counts` while the list
-  // is as fetched, the rows themselves once a write from here moved one (or
-  // where the payload carries no counts).
+  // How many chats each group holds: the payload's own `counts` while the
+  // list is as fetched, the rows themselves once a write from here moved one
+  // (or where the payload carries no counts).
   _counts(d, all) {
     const given = d && d.counts;
-    if (!this._dirty && given && LIST_GROUPS.every((g) => typeof given[g] === 'number')) {
-      return { unread: given.unread, read: given.read, archived: given.archived };
+    // A server from before the Bin states no `bin` count: none is binned.
+    if (!this._dirty && given && ['unread', 'read', 'archived'].every((g) => typeof given[g] === 'number')) {
+      return { unread: given.unread, read: given.read, archived: given.archived,
+        bin: typeof given.bin === 'number' ? given.bin : 0 };
     }
-    const n = { unread: 0, read: 0, archived: 0 };
+    const n = { unread: 0, read: 0, archived: 0, bin: 0 };
     for (const c of all) n[listGroup(c)] += 1;
     return n;
   }
 
-  // The full page's three tabs, a tablist over the one list below it. The
-  // Unread tab says how many chats are unread (the rows' badges say how many
-  // messages). Starred chats lead whichever list is showing.
-  _filterHtml(counts) {
+  // The full page's head: the Desk's checkboxes (Desk always on, Shelf on
+  // or off), the way to the Bin and back, Triage, Rules, ＋ — then the
+  // search and the filter. In the Bin view the head says so and leads back.
+  _headHtml(counts, hidden) {
     if (!this._full) return '';
-    const LABELS = { unread: 'Unread', read: 'Read', archived: 'Archived' };
-    const tab = (scope) => {
-      const on = this._scope === scope;
-      const n = scope === 'unread' && counts && counts.unread > 0
-        ? ` <span class="tab-count">${Number(counts.unread)}</span>` : '';
-      return `<button type="button" role="tab" id="chats-tab-${scope}" ` +
-        `class="filter-tab${on ? ' on' : ''}" aria-selected="${on}" aria-controls="chats-panel" ` +
-        `tabindex="${on ? '0' : '-1'}" data-scope="${scope}">${LABELS[scope]}${n}</button>`;
-    };
-    return `<div class="filter" role="tablist" aria-label="Chats">${LIST_GROUPS.map(tab).join('')}</div>`;
+    const bin = this._scope === 'bin';
+    const unread = counts && counts.unread > 0
+      ? ` <span class="tab-count" title="${Number(counts.unread)} unread">${Number(counts.unread)}</span>` : '';
+    const nBin = counts && counts.bin > 0 ? ` <span class="bin-count">${Number(counts.bin)}</span>` : '';
+    const places = bin
+      ? '<div class="places"><button type="button" class="place-back" data-scope="desk">&#8249; Desk</button>' +
+        '<h3 class="place-title">Bin</h3></div>'
+      : '<div class="places" role="group" aria-label="Show">' +
+        `<label class="place on"><input type="checkbox" checked disabled aria-label="Desk (always shown)"> Desk${unread}</label>` +
+        `<label class="place${this._shelfOn ? ' on' : ''}"><input type="checkbox" data-shelf-box${
+          this._shelfOn ? ' checked' : ''}> Shelf</label>` +
+        `<button type="button" class="place-bin" data-scope="bin" title="The Bin: thrown out, restorable until shredded">Bin${nBin}</button>` +
+        '</div>';
+    const tri = bin ? '' : '<button type="button" class="tri-btn" data-triage="run" ' +
+      'title="Sort the Desk now: what needs you, what to shelve, what to bin">Triage</button>';
+    const rules = '<button type="button" class="rules-btn" data-rules aria-expanded="' +
+      `${!!this._rulesOpen}" title="Your standing rules: what goes straight to the Shelf or the Bin">Rules</button>`;
+    const search = '<div class="search-row"><div class="dict-field line search-field">' +
+      `<input type="search" data-chat-search data-dictate-field="chats-search" value="${esc(this._query)}" ` +
+      `placeholder="Search conversations" aria-label="Search conversations" autocomplete="off">` +
+      `${dictateButtonHtml('chats-search', 'Dictate a search')}</div>` +
+      `<label class="search-bin"><input type="checkbox" data-search-bin${this._searchBin ? ' checked' : ''}> ` +
+      'Search the Bin</label></div>';
+    return `<div class="list-head">${places}${tri}${rules}${this._newHtml()}</div>` +
+      this._rulesHtml() + search + this._chatFilterHtml(hidden) +
+      (bin || this._query.trim() ? '' : this._sortingHtml());
   }
 
-  // What an empty tab says. An empty list says one thing on every tab.
+  // What an empty view says. An empty list says one thing everywhere.
   _emptyText(any) {
-    if (!any || !this._full) return 'No chats yet.';
-    return {
-      unread: 'Nothing unread.',
-      read: 'No read chats.',
-      archived: 'No archived chats.',
-    }[this._scope];
+    if (!any || !this._full) return 'No conversations yet.';
+    if (this._scope === 'bin') return 'The Bin is empty.';
+    return this._shelfOn ? 'Nothing on the Desk or the Shelf.' : 'Nothing on the Desk.';
   }
 
   // One chat's row: the link, its swipe layers and its tray. `scope` is the
@@ -2352,11 +2949,17 @@ class RetinueChats extends RetinueCard {
     // button says what before the second tap: the mails move to the
     // mailbox's Trash (nothing is expunged), then the chat is erased here.
     const mailbox = c.account || 'the mailbox';
+    // Shred: the Bin's alone — erased for good, after a second tap.
     const del = isMail(c)
-      ? again('delete', 'Delete',
+      ? again('delete', 'Shred',
           `Moves the thread's mails to the Trash of ${mailbox}, then erases the chat here`,
-          'Move mails to Trash?')
-      : again('delete', 'Delete', 'Erase this chat and all its messages from the system');
+          'Shred for good?')
+      : again('delete', 'Shred', 'Erase this chat and all its messages from the system', 'Shred for good?');
+    // Bin (issue #505): out of every list, kept whole and restorable until
+    // the grace period ends. Not for a starred chat, which stays on the Desk.
+    const bin = c.starred ? '' : act('Bin', 'bin',
+      `Into the Bin: kept and restorable${c.shred_at ? ` until ${String(c.shred_at).slice(0, 10)}` : ''}, then shredded`);
+    const inBin = scope === 'bin';
     // Spam: a mail thread's alone — its mails go to the Junk folder, and
     // the chat is muted and archived. A messenger chat is muted instead.
     const spam = isMail(c)
@@ -2368,41 +2971,48 @@ class RetinueChats extends RetinueCard {
     // What a swipe does is in the tray too — Mark read and Archive beside
     // Star and Mute — so a keyboard, which opens the tray with the
     // context-menu key, reaches everything a finger does.
-    const tray = star + (archived
+    const tray = inBin
+      ? act('Restore', 'unbin', 'Take this chat out of the Bin, back into the list') + del
+      : star + (archived
       ? act('Restore', 'restore', 'Put this chat back in the list') +
         (c.muted
           ? act('Unmute', 'unmute', 'Stay archived, but come back when it speaks')
           : act('Mute', 'mute', 'Keep it out of the list, even when it speaks')) +
-        spam + del
+        spam + bin
       : (scope === 'unread'
         ? act('Mark read', 'read', 'Mark everything in this chat as read') : '') +
         act('Archive', 'archive', 'Out of the list until the next message') +
         act('Mute', 'mute',
             'Out of the list, and the next message does not bring it back') +
-        spam + del);
+        spam + bin);
     // The two sides of a swipe, per tab: right marks read (Unread),
     // restores (Archived) or does nothing (Read — nothing to mark); left
     // uncovers the tray everywhere and commits nothing, however far or fast
     // (no data-quick-left): archiving takes a tap on the tray's button.
-    const quick = { unread: 'read', archived: 'restore' }[scope] || '';
-    const QUICK_LABEL = { read: 'Mark read', restore: 'Restore' };
+    const quick = { unread: 'read', archived: 'restore', bin: 'unbin' }[scope] || '';
+    const QUICK_LABEL = { read: 'Mark read', restore: 'Restore', unbin: 'Restore' };
     const under = !this._full ? ''
       : (quick ? `<div class="quick ${quick}" aria-hidden="true">${QUICK_LABEL[quick]}</div>` : '') +
         `<div class="tray">${tray}</div>`;
     const people = participantsText(c);
     const picked = this._selecting && this._selected.has(c.id);
     return (this._full
-      ? `<li class="swipe${failed ? ' failed' : ''}${picked ? ' selected' : ''}" data-id="${esc(c.id)}"` +
+      ? `<li class="swipe${failed ? ' failed' : ''}${picked ? ' selected' : ''}${opts.shelved ? ' shelved' : ''}` +
+        `${opts.fresh ? ' fresh' : ''}" data-id="${esc(c.id)}"` +
         (quick ? ` data-quick="${quick}"` : '') + '>'
       : '<li>') + under +
       `<a class="row${unread ? ' has-unread' : ''}${people ? ' has-people' : ''}"` +
       (this._full ? ' draggable="false" ' : ' ') +
       (this._selecting ? `aria-pressed="${picked}" ` : '') +
-      `href="${opts.href || `/chat.html?id=${encodeURIComponent(c.id)}`}">` +
+      `href="${opts.href || (isAra(c) && c.href) || `/chat.html?id=${encodeURIComponent(c.id)}`}">` +
       (this._selecting
         ? `<span class="sel-mark${picked ? ' on' : ''}" aria-hidden="true">${picked ? '&#10003;' : ''}</span>`
         : `${avatarHtml(c)}`) +
-      `<span class="name">${c.starred ? STAR_MARK : ''}${esc(c.name)}` +
+      `<span class="name">${c.starred ? STAR_MARK : ''}` +
+      // Merged in since the user last looked (holdStill): marked until the
+      // next merge.
+      (opts.fresh ? '<span class="new-mark">new</span>' : '') +
+      `${esc(c.name)}` +
       ((accountsOf[nameKey(c)] || new Set()).size > 1
         ? `<span class="acct" title="${c.account
             ? `On the account ${esc(c.account)}`
@@ -2414,59 +3024,56 @@ class RetinueChats extends RetinueCard {
       (people ? `<span class="ppl" title="${esc(people)}">${esc(people)}</span>` : '') +
       `<span class="prev">${prev}</span>` +
       badge +
+      turnHtml(c) +
+      (scope === 'bin' && c.shred_at
+        ? `<span class="turn shred">Shredded on ${esc(shortDate(c.shred_at))}</span>` : '') +
       (opts.note || '') +
       '</a></li>';
   }
 
   body(d) {
     this._data = d;
-    if (this._full && this._triage) return this._triageHtml(d);
-    // A row whose Spam waits for its Undo window is out of view.
+    if (this._full) return this._fullHtml(d);
+    // The dashboard card: every chat on the Desk, newest first (starred
+    // first, unread before read), capped on a phone. Not held still: a card
+    // is a glance.
     const all = (Array.isArray(d.chats) ? d.chats : []).filter((c) => !(this._pending && this._pending.has(c.id)));
-    // The API contract returns the list ordered by last activity; keep that
-    // guarantee client-side too, so a hand-edited fixture cannot scramble it.
     all.sort(byActivity);
-    // The full page shows one tab's chats; the dashboard card shows every chat
-    // that is not archived. The Archived tab is where archived chats remain
-    // reachable — and where Restore puts them back.
-    const scope = this._full ? this._scope : '';
-    const inScope = (c) => (scope ? listGroup(c) === scope : listGroup(c) !== 'archived');
-    // The full page's filter narrows the tab; how many chats of it that
-    // hides is said under the filter, so none is hidden unsaid.
-    const ofTab = all.filter(inScope);
-    const kept = this._full ? ofTab.filter((c) => this._passes(c)) : ofTab;
-    const hidden = ofTab.length - kept.length;
-    // Starred chats first, each group still by last activity.
-    const chats = starredFirst(kept);
-    // A selected row that left the tab (a poll, a write) leaves the selection.
-    if (this._selecting) {
-      const here = new Set(chats.map((c) => c.id));
-      for (const id of [...this._selected]) if (!here.has(id)) this._selected.delete(id);
-    }
-    // The tabs, and beside them the ＋ where there is something to start.
-    const filter = this._filterHtml(this._full ? this._counts(d, all) : null);
-    const plus = this._newHtml();
-    // Triage: on the full page, beside the tabs.
-    const tri = this._full
-      ? '<button type="button" class="tri-btn" data-triage="open" ' +
-        'title="Sort the unread chats: what needs you, what to archive, what to delete">Triage</button>'
-      : '';
-    const tabs = (plus || tri ? `<div class="list-head">${filter}${tri}${plus}</div>` : filter) +
-      this._chatFilterHtml(hidden) + this._barHtml(chats);
-    // The tabs' panel: what the selected tab shows, rows or its empty line.
-    const panel = (inner) => (this._full
-      ? `<div role="tabpanel" id="chats-panel" aria-labelledby="chats-tab-${scope}">${inner}</div>`
-      : inner);
-    if (!chats.length) {
-      const none = hidden > 0 ? 'No chat here matches the filter.' : this._emptyText(all.length > 0);
-      return `${tabs}${panel(`<p class="muted">${none}</p>`)}${this._footHtml()}`;
-    }
-    const shown = (this._full || isWideFrame()) ? chats : chats.slice(0, MAX_CARD_CHATS);
+    const ofDesk = all.filter((c) => tabOf(c) === 'desk');
+    const unreadFirst = (list) => [...list.filter((c) => listGroup(c) === 'unread'),
+      ...list.filter((c) => listGroup(c) !== 'unread')];
+    const chats = starredFirst(unreadFirst(ofDesk));
+    if (!chats.length) return `<p class="muted">${this._emptyText(all.length > 0)}</p>${this._footHtml()}`;
+    const shown = isWideFrame() ? chats : chats.slice(0, MAX_CARD_CHATS);
     this._shownIds = shown.map((c) => c.id);
-    // Which account a row is, where a name repeats (accountsByName).
     const accountsOf = accountsByName(shown);
-    const rows = shown.map((c) => this._rowHtml(c, scope, accountsOf)).join('');
-    return `${tabs}${panel(`<ul class="list">${rows}</ul>`)}${this._footHtml()}`;
+    const rows = shown.map((c) => this._rowHtml(c, '', accountsOf)).join('');
+    return `<ul class="list">${rows}</ul>${this._footHtml()}`;
+  }
+
+  // Whether a chat belongs to the view showing, filter aside: the Bin's
+  // rows in the Bin view; the Desk's, and with the checkbox the Shelf's, in
+  // the list.
+  _inView(c) {
+    const place = tabOf(c);
+    if (this._scope === 'bin') return place === 'bin';
+    return place === 'desk' || (place === 'shelf' && (this._shelfOn || (c.starred && !c.archived)));
+  }
+
+  // The full page: the head, the bar (or Select), and the panel — the
+  // Desk's sections (with the Shelf when checked), the Bin's, or what the
+  // search found.
+  _fullHtml(d) {
+    const all = (Array.isArray(d.chats) ? d.chats : []);
+    const hidden = this._query.trim() ? 0 : all.filter((c) => this._inView(c) && !this._passes(c)).length;
+    if (this._triReady === false && this._scope === 'desk') {
+      // The Desk waits for the sorting before its first layout.
+      return this._headHtml(this._counts(d, all), hidden) + '<p class="muted">Loading…</p>';
+    }
+    const panel = this._panelHtml(d);
+    const head = this._headHtml(this._counts(d, all), hidden);
+    const bar = this._onScreen.length || this._selecting ? this._barHtml(this._onScreen) : '';
+    return `${head}${bar}<div data-panel id="chats-panel">${panel}</div>${this._footHtml()}`;
   }
 
   // The card leads deeper (the full list). The full page's way back out is
@@ -2474,8 +3081,13 @@ class RetinueChats extends RetinueCard {
   // every list page — not a link after the last chat, which a long list put
   // out of reach until it was scrolled to its end.
   _footHtml() {
-    if (this._full) return '';
-    return '<div class="foot"><a class="all-link" href="/chats.html">All chats &#8594;</a></div>';
+    // The kinds of thread this list leaves out — project edit commands and
+    // the Ask-Ara connector's cowork threads — are listed on the thread page.
+    if (this._full) {
+      return '<div class="foot quiet"><a class="all-link" href="/conversations.html?list=edits">Edit commands</a>' +
+        '<a class="all-link" href="/conversations.html?list=cowork">Cowork sessions</a></div>';
+    }
+    return '<div class="foot"><a class="all-link" href="/chats.html">All conversations &#8594;</a></div>';
   }
 }
 

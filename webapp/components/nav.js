@@ -19,11 +19,12 @@
 // itself, and the page listening on this element does the going. A modified
 // click follows the button's href, the home, like any link.
 //
-//   <retinue-nav current="chats"></retinue-nav>
-//   <retinue-nav back current="chats"></retinue-nav>   (a drill-down)
+//   <retinue-nav current="conversations"></retinue-nav>
+//   <retinue-nav back current="conversations"></retinue-nav>   (a drill-down)
 //
-// `current` names the page (home · chats · threads · projects · news · apps ·
-// contacts · sends · settings); without it the page is recognised by its
+// `current` names the page (home · conversations · projects · news · apps ·
+// contacts · sends · settings; `chats` and `threads` are old names of
+// conversations); without it the page is recognised by its
 // path. `back` may come and go (the thread viewer on the home sets it while a
 // thread is open). Plain links, so the row works offline from the service
 // worker's shell cache (the sends page is the gateway's own, so it needs the
@@ -52,8 +53,11 @@ import { hasShellSettingsPage, openShellSettings } from './shell.js';
 
 const PAGES = [
   { id: 'home', href: '/', label: 'Home', paths: ['/', '/index.html'] },
-  { id: 'chats', href: '/chats.html', label: 'Chats', paths: ['/chats.html', '/chat.html'] },
-  { id: 'threads', href: '/conversations.html', label: 'Threads', paths: ['/conversations.html'] },
+  // One list for messenger chats, mail threads and conversations with Ara
+  // (issue #505): a chat's page and a thread's are its drill-downs. `chats`
+  // and `threads` are the names `current` had before, still understood.
+  { id: 'conversations', href: '/chats.html', label: 'Conversations',
+    paths: ['/chats.html', '/chat.html', '/conversations.html'], aliases: ['chats', 'threads'] },
   { id: 'projects', href: '/projects.html', label: 'Projects', paths: ['/projects.html', '/project.html'] },
   { id: 'news', href: '/news.html', label: 'News', paths: ['/news.html'] },
   // The chambers' own apps (docs/chamber-apps.md): the list is a page of
@@ -79,7 +83,7 @@ const CSS = `
   /* Text tabs with an accent rule under the page you are on: they read as
      places, not as a filter — the segmented Active/Archived controls on the
      list pages below are filters, and two filled bars stacked would blur the
-     difference. A phone narrower than the seven labels scrolls the row
+     difference. A phone narrower than the labels scrolls the row
      sideways rather than truncating a word. */
   .tabs { flex: 1; min-width: 0; display: flex; gap: 2px; overflow-x: auto;
           scrollbar-width: none; -webkit-overflow-scrolling: touch; }
@@ -110,7 +114,10 @@ const CSS = `
 `;
 
 function currentPage(attr) {
-  if (attr) return attr;
+  if (attr) {
+    const named = PAGES.find((p) => (p.aliases || []).includes(attr));
+    return named ? named.id : attr;
+  }
   const path = location.pathname;
   const hit = [...PAGES, SENDS, SETTINGS].find((p) => p.paths.includes(path));
   return hit ? hit.id : '';

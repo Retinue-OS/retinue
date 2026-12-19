@@ -144,11 +144,12 @@ import { canRecord, micErrorText, recordingRowHtml, statusRowHtml, Waveform, VOI
 import { pastedFiles, pastedText } from './clipboard.js';
 import {
   avatarHtml, avatarInitials, avatarKey, colorFor, CHANNELS, contactHref, isMail, participantsText,
-  handOffChatAction, commitChatAction,
+  handOffChatAction, commitChatAction, reasonOf, isWaiting,
 } from './chats.js';
 import { openAttentionSheet, instructedSummary } from './attention-sheet.js';
 import { shelf, goLive, takeRestore, threadFacts } from './shelf-store.js';
 import { UNDO_MS, offerUndo } from './swipe-rows.js';
+import { placeButtonsHtml, bindPlaceButtons, PLACE_CSS } from './place-buttons.js';
 // Registers <retinue-conversation>, the companion pane (see _companionHtml).
 // The chat mirror renders no Markdown of its own — what other people sent is
 // shown as sent (linkify below) — so the Markdown renderer and its styles
@@ -826,6 +827,10 @@ class RetinueChatPage extends HTMLElement {
     // and draft, its model picker, its polling, its dictation and its
     // read-aloud — belongs to <retinue-conversation> (see _companionHtml).
     this._companionId = '';
+    // The companions the user closed with the cross (issue #505): their
+    // summary lines, most recently closed first — [{id, summary, unread}].
+    this._closed = [];
+    this._placing = false;     // a close or open is on the wire
     this._pane = 'chat';       // chat | companion (phone pane indicator)
     this._draft = '';          // chat composer text
     this._draftByAra = false;  // composer holds the staged agent draft
@@ -1038,6 +1043,7 @@ class RetinueChatPage extends HTMLElement {
         if (!id) return;
         this._companionId = String(id);
         if (this._chat) this._chat.companion = this._companionId;
+        this._refreshCloseBtn();
       });
     }
     this._watchKeyboard();
@@ -1209,6 +1215,8 @@ class RetinueChatPage extends HTMLElement {
       // actually says something — the element mints it on that first turn
       // (see _companionHtml).
       this._companionId = this._chat.companion || '';
+      this._closed = Array.isArray(this._chat.companions_closed)
+        ? this._chat.companions_closed.filter((c) => c && typeof c === 'object' && c.id) : [];
       this._seen = new Set(this._messages.map((m) => m.id));
       // The sends still waiting for approval, whoever queued them: shown at
       // the thread's end on every load, so a reload does not lose them.
@@ -1487,6 +1495,15 @@ class RetinueChatPage extends HTMLElement {
       // be on its way", then what it did and flagged — updates its own line
       // in place; a send since then retires it (_instructedFresh).
       if (doc.chat) this._chat.instructed = doc.chat.instructed || null;
+      if (doc.chat) this._chat.expect_by = doc.chat.expect_by || null;
+      this._refreshExpect();
+      if (doc.chat && Array.isArray(doc.chat.companions_closed) && !this._placing) {
+        const next = doc.chat.companions_closed.filter((c) => c && typeof c === 'object' && c.id);
+        if (JSON.stringify(next) !== JSON.stringify(this._closed)) {
+          this._closed = next;
+          this._refreshClosed();
+        }
+      }
       this._refreshInstructed();
       this._ensurePreview();
     } catch (_err) {
@@ -2347,9 +2364,18 @@ class RetinueChatPage extends HTMLElement {
       if (changed) shelf.observe(this._shelfKey(), { unread: this._unreadCount() });
       changed = changed || moved;
     }
-    const flags = ['archived', 'muted', 'starred'];
-    if (flagsFresh && flags.some((f) => f in s && !!s[f] !== !!c[f])) {
+    const flags = ['archived', 'muted', 'starred', 'kept'];
+    // The place moved elsewhere: in or out of the Bin, or whose turn it is.
+    const binMoved = ('binned_at' in s && !!s.binned_at !== !!c.binned_at)
+      || ('waiting' in s && s.waiting !== c.waiting);
+    if ('waiting' in s && s.waiting !== c.waiting) c.waiting = s.waiting;
+    if (flagsFresh && (binMoved || flags.some((f) => f in s && !!s[f] !== !!c[f]))) {
       for (const f of flags) if (f in s) c[f] = !!s[f];
+      if (binMoved && 'binned_at' in s) {
+        c.binned_at = s.binned_at || null;
+        if ('shred_at' in s) c.shred_at = s.shred_at;
+        this._refreshActionsUi();
+      }
       this._refreshFlagsUi();
     }
     // The people on the thread: a mail that arrives can add some, and turn a
@@ -3148,14 +3174,14 @@ class RetinueChatPage extends HTMLElement {
       body = '<div class="center muted">&#8230;</div>';
     } else if (this._state === 'error') {
       body = `<div class="center muted"><p>${esc(this._error)}</p>` +
-        `<p><a class="backlink" href="${CHATS_URL}">&#8249; All chats</a></p></div>`;
+        `<p><a class="backlink" href="${CHATS_URL}">&#8249; All conversations</a></p></div>`;
     } else {
       body = this._headHtml() + this._panesHtml();
     }
     // A drag in flight loses its grip to the rebuild: end it here, saved.
     if (this._gripDrag) this._gripDrag.end();
     this._toggleMenu(false);
-    this.shadowRoot.innerHTML = `<style>${CSS}${VOICE_CSS}</style>` +
+    this.shadowRoot.innerHTML = `<style>${CSS}${PLACE_CSS}${VOICE_CSS}</style>` +
       `<section class="page">${body}</section>`;
     if (this._state === 'ok') {
       this._applySizes();
@@ -3230,6 +3256,7 @@ class RetinueChatPage extends HTMLElement {
       `<button role="tab" data-pane-tab="chat" aria-selected="true">Chat</button>` +
       `<button role="tab" data-pane-tab="companion" aria-selected="false">Ara</button>` +
       `</nav>` +
+      this._placeHtml() +
       `<button class="menu-btn" data-minimize title="Minimize to the shelf" aria-label="Minimize">` +
       `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" ` +
       `stroke-linecap="round" aria-hidden="true"><path d="M6 17h12"/></svg></button>` +
@@ -3246,12 +3273,49 @@ class RetinueChatPage extends HTMLElement {
       `${on ? '&#9733;' : '&#9734;'}</button>`;
   }
 
-  // The chat's menu, at the header's right end: the attention sheet, Archive
-  // and Mute, then Spam (mail threads only) and Delete (_actionsHtml). They
-  // used to take a ⓘ in the header and a row of switches under it — a whole
-  // row on a phone for controls that are rarely touched. The button carries a
-  // dot while the chat is archived or muted, so the state stays visible with
-  // the menu shut. A header with the room for them (the CSS's container
+  // Where the chat is, and the moves to the other two places: Desk · Shelf ·
+  // Bin as three icon buttons in the header itself, on a phone too
+  // (place-buttons.js, the same group a thread with Ara and a project carry).
+  // The current place's button is marked and does nothing. A chat waiting on
+  // the other side (whose turn, isWaiting) is on the Shelf without being
+  // archived. Its Desk button keeps it on the Desk (`kept`, the server's)
+  // while leaving its answer-by as it was; Shelf on such a kept chat only
+  // ends the keeping ({kept: false}), so it waits again — on the Shelf, back
+  // on the Desk at the same answer-by — rather than being archived. A starred chat stays on the Desk
+  // while it waits, as the list has it. Binning a starred chat unstars it
+  // (the server's rule, chat_state.set_flags; a thread's is the same).
+  _place() {
+    const c = this._chat || {};
+    if (c.binned_at) return 'bin';
+    if (c.archived) return 'shelf';
+    return isWaiting(c) && !c.starred ? 'shelf' : 'desk';
+  }
+
+  _placeHtml() {
+    const c = this._chat || {};
+    const place = this._place();
+    const waiting = place === 'shelf' && !c.archived && !c.binned_at;
+    const shred = c.shred_at ? ` until ${String(c.shred_at).slice(0, 10)}` : '';
+    const by = c.expect_by ? ` (still expected by ${String(c.expect_by).slice(0, 10)})` : '';
+    return placeButtonsHtml(place, {
+      label: 'Place of this chat',
+      titles: {
+        desk: waiting ? `Back on the Desk while you wait for their answer${by}`
+          : (c.binned_at ? 'Out of the Bin, back on the Desk' : 'Back on the Desk (unmuted)'),
+        shelf: c.kept ? `Back to waiting on the Shelf${by}`
+          : c.binned_at ? 'Out of the Bin, onto the Shelf'
+          : 'Onto the Shelf: comes back when a message arrives, unless muted',
+        bin: `Into the Bin: kept and restorable${shred}, then shredded${c.starred ? ' (unstars it)' : ''}`,
+      },
+    });
+  }
+
+  // The chat's menu, at the header's right end: the attention sheet, Mute,
+  // then Spam (mail threads only) and, in the Bin, Shred (_actionsHtml). The
+  // places are the header's own buttons (_placeHtml). The menu used to take a
+  // ⓘ in the header and a row of switches under it — a whole row on a phone
+  // for controls that are rarely touched. The button carries a dot while the
+  // chat is muted, so the state stays visible with the menu shut. A header with the room for them (the CSS's container
   // query) shows the same items as a row of buttons instead, and no ⋮: the
   // list is then always on show, whatever its `hidden` says.
   _menuHtml() {
@@ -3266,10 +3330,10 @@ class RetinueChatPage extends HTMLElement {
       this._switchesHtml() + this._actionsHtml() + `</div></div></div>`;
   }
 
-  // Archived or muted: what the ⋮ button's dot shows.
+  // Muted: what the ⋮ button's dot shows (the place is on the header).
   _flagged() {
     const c = this._chat || {};
-    return !!(c.archived || c.muted);
+    return !!c.muted;
   }
 
   _toggleMenu(open) {
@@ -3308,14 +3372,13 @@ class RetinueChatPage extends HTMLElement {
     }
   }
 
-  // The menu's switches, under Attention details: Archive and Mute (Star is
-  // the star before the name, _starHtml). Each shows the state it is in and
-  // offers the other: "Archive" / "Archived · Unarchive" — as a button in a
-  // wide header just the offer, "Unarchive". The flags mean what they mean on
-  // threads — a starred chat leads the chat list and nothing else; an
-  // archived chat comes back when a message arrives unless it is muted;
-  // muting archives too and silences its push — and POST /chats/<id>/flags
-  // settles or reopens the chat's attention item with the archive.
+  // The menu's switch, under Attention details: Mute (Star is the star
+  // before the name, _starHtml; the places are the header's buttons). It
+  // shows the state it is in and offers the other: "Mute" / "Muted ·
+  // Unmute" — as a button in a wide header just the offer. Muting archives
+  // too (the chat goes onto the Shelf) and silences its push, and a new
+  // message does not bring it back; POST /chats/<id>/flags settles or
+  // reopens the chat's attention item with the archive.
   _switchesHtml() {
     const c = this._chat || {};
     const sw = (flag, on, offLabel, onLabel, hint) =>
@@ -3324,31 +3387,34 @@ class RetinueChatPage extends HTMLElement {
       (on ? `<b>${esc(onLabel)}</b><span class="sep"> · </span>Un${esc(offLabel.toLowerCase())}` : esc(offLabel)) +
       `</button>`;
     return `<div class="items" data-flags>` +
-      sw('archived', !!c.archived, 'Archive', 'Archived',
-         'Leaves the chat list; comes back when a message arrives, unless muted') +
-      sw('muted', !!c.muted, 'Mute', 'Muted', 'Archived, no push, and a new message does not bring it back') +
+      sw('muted', !!c.muted, 'Mute', 'Muted', 'On the Shelf, no push, and a new message does not bring it back') +
       `</div>`;
   }
 
-  // Under the switches: Spam (a mail thread's alone — a messenger chat has no
-  // Junk folder) and Delete. Spam is the chat list's to carry out: the page
-  // hands it over (chats.js handOffChatAction) and leaves for the list, which
-  // hides the row and offers the same 15 s Undo there, sending nothing until
-  // it ends. Delete asks for a second tap, as in the list — the armed button
-  // says what it does ("Move mails to Trash?" on a mail thread) — and once
-  // the chat is erased the page leaves for the list; a refusal stays here,
-  // with the server's reason under the button.
+  // Under the switch: Spam (a mail thread's alone — a messenger chat has no
+  // Junk folder) and, in the Bin, Shred. Spam is the chat list's to carry
+  // out: the page hands it over (chats.js handOffChatAction) and leaves for
+  // the list, which hides the row and offers the same 15 s Undo there,
+  // sending nothing until it ends. Shred asks for a second tap, as in the
+  // list — the armed button says what it does ("Move mails to Trash?" on a
+  // mail thread) — and once the chat is erased the page leaves for the list;
+  // a refusal stays here, with the server's reason under the button. Into
+  // and out of the Bin is the header's place buttons (_placeHtml).
   _actionsHtml() {
     const c = this._chat || {};
     const mail = isMail(c);
     const mailbox = c.account || 'the mailbox';
     const armed = !!this._deleteArmed;
-    const label = armed ? (mail ? 'Move mails to Trash?' : 'Delete for good?')
-      : (this._deleteFailed ? (this._deleteFailed.unconfigured ? 'Delete not set up' : 'Retry delete') : 'Delete');
+    const label = armed ? 'Shred for good?'
+      : (this._deleteFailed ? (this._deleteFailed.unconfigured ? 'Shred not set up' : 'Retry shred') : 'Shred');
+    if (!c.binned_at) {
+      return `<div class="items" data-chat-acts>` +
+        (mail
+          ? `<button class="item" data-chat-act="spam" title="Moves the thread's mails to the Junk folder of ` +
+            `${esc(mailbox)}, then mutes and archives the chat">Spam</button>` : '') +
+        `</div>`;
+    }
     return `<div class="items" data-chat-acts>` +
-      (mail
-        ? `<button class="item" data-chat-act="spam" title="Moves the thread's mails to the Junk folder of ` +
-          `${esc(mailbox)}, then mutes and archives the chat">Spam</button>` : '') +
       `<button class="item danger${armed ? ' confirm' : ''}" data-chat-act="delete" title="${mail
         ? `Moves the thread's mails to the Trash of ${esc(mailbox)}, then erases the chat here`
         : 'Erase this chat and all its messages from the system'}">${label}</button>` +
@@ -3394,6 +3460,10 @@ class RetinueChatPage extends HTMLElement {
       });
       return;
     }
+    if (what === 'bin' || what === 'unbin') {
+      await this._moveTo(what === 'bin' ? 'bin' : 'desk');
+      return;
+    }
     if (what !== 'delete') return;
     if (!this._deleteArmed) {
       this._deleteArmed = true;
@@ -3431,6 +3501,71 @@ class RetinueChatPage extends HTMLElement {
       this._acting = false;
     }
     this._refreshActionsUi();
+  }
+
+  // A place button: Desk (out of the Bin, unarchived and unmuted), Shelf
+  // (archived, out of the Bin) or Bin. After Bin the page returns to the
+  // list, where the chat waits in the Bin view, one tap from Restore; after
+  // Desk or Shelf it stays, its buttons showing the new place.
+  async _moveTo(place) {
+    if (!this._chat || this._acting || place === this._place()) return;
+    const c0 = this._chat;
+    const body = place === 'bin' ? { binned: true }
+      : place === 'shelf' && c0.kept && !c0.archived && !c0.binned_at ? { kept: false }
+      : place === 'shelf' ? { archived: true, binned: false }
+      : place === 'desk' && this._chat.waiting && !this._chat.archived && !this._chat.binned_at
+        ? { binned: false, archived: false, muted: false, kept: true }
+      : place === 'desk' ? { binned: false, archived: false, muted: false } : null;
+    if (!body) return;
+    this._toggleMenu(false);
+    this._acting = true;
+    this._flagEpoch += 1;
+    try {
+      let res;
+      try {
+        res = await fetch(`/chats/${encodeURIComponent(this._id)}/flags`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        });
+      } catch (_e) {
+        this._showNote('Not moved: the dashboard could not be reached.');
+        return;
+      }
+      if (!res.ok) {
+        const what = { bin: 'Not moved to the Bin', shelf: 'Not shelved', desk: 'Not moved to the Desk' }[place];
+        this._showNote(`${what}: ${esc(await reasonOf(res, `The server answered ${res.status}.`))}`);
+        return;
+      }
+      const out = await res.json();
+      this._flagEpoch += 1;
+      if (this._chat) {
+        this._chat.archived = !!out.archived; this._chat.muted = !!out.muted;
+        this._chat.starred = !!out.starred; this._chat.binned_at = out.binned_at || null;
+        if ('shred_at' in out) this._chat.shred_at = out.shred_at;
+        // Whose turn: Desk keeps a waiting chat there; {kept: false} sends
+        // it back to waiting (until the answer-by, if one is set and ahead).
+        // A kept chat was due to wait, so it waits again unless its
+        // answer-by passed meanwhile; the next poll has the server's word.
+        const by = this._chat.expect_by ? Date.parse(this._chat.expect_by) : NaN;
+        if (place === 'desk' && this._chat.waiting) { this._chat.kept = true; this._chat.waiting = false; }
+        else if ('kept' in body) { this._chat.kept = false; this._chat.waiting = !(by <= Date.now()); }
+        else if (place !== 'desk') this._chat.kept = false;
+      }
+      if (place === 'bin') {
+        shelf.muted(this._shelfKey());
+        location.replace(CHATS_URL);
+        return;
+      }
+      if (place === 'shelf') {
+        const f = threadFacts(this._companionThread());
+        shelf.archived(this._shelfKey(), true, f.pending ? f.turn : '');
+      }
+      window.dispatchEvent(new CustomEvent('retinue-attention-change', { detail: { action: 'flags' } }));
+    } finally {
+      this._acting = false;
+    }
+    this._deleteArmed = false;
+    this._refreshActionsUi();
+    this._refreshFlagsUi();
   }
 
   async _setFlag(flag, on) {
@@ -3481,8 +3616,22 @@ class RetinueChatPage extends HTMLElement {
       const again = had && which && root.querySelector(`[data-flag="${which}"]`);
       if (again) again.focus();
     }
+    const group = root.querySelector('.chat-head [data-place-group]');
+    if (group) {
+      const active = deepActiveElement();
+      const which = active && group.contains(active) ? active.getAttribute('data-place-to') : '';
+      group.outerHTML = this._placeHtml();
+      this._bindPlaces();
+      const again = which && root.querySelector(`.chat-head [data-place-to="${which}"]:not([disabled])`);
+      if (again) again.focus();
+    }
     const btn = root.querySelector('[data-menu-btn]');
     if (btn) btn.classList.toggle('flagged', this._flagged());
+  }
+
+  _bindPlaces() {
+    const head = this.shadowRoot && this.shadowRoot.querySelector('.chat-head');
+    if (head) bindPlaceButtons(head, (p) => this._moveTo(p));
   }
 
   _bindSwitches() {
@@ -3496,6 +3645,7 @@ class RetinueChatPage extends HTMLElement {
     if (menuBtn) menuBtn.addEventListener('click', () => this._toggleMenu());
     this._bindSwitches();
     this._bindActions();
+    this._bindPlaces();
     // The attention sheet for this chat: its importance, urgency and delivery,
     // the corrections, Later and Mark handled.
     const att = root.querySelector('[data-attention]');
@@ -3524,6 +3674,7 @@ class RetinueChatPage extends HTMLElement {
       `<p class="comp-help" id="comp-help" data-comp-help${this._helpOpen ? '' : ' hidden'}>Ara reads this chat and writes ` +
       `replies into its draft &mdash; you read the draft in the chat&rsquo;s composer, change what ` +
       `you like, and your send press is what sends it.</p>` +
+      `<div class="comp-closed-wrap" data-comp-closed-wrap>${this._closedHtml()}</div>` +
       this._companionHtml() +
       `</section></div>`;
   }
@@ -3557,7 +3708,80 @@ class RetinueChatPage extends HTMLElement {
       `<span class="comp-who">Ara</span>` +
       `<button type="button" class="help-btn" data-comp-help-btn aria-controls="comp-help" ` +
       `aria-expanded="${!!this._helpOpen}" title="What is this pane?" aria-label="What is this pane?">?</button>` +
-      `</span></retinue-conversation>`;
+      `</span><button type="button" slot="bar-end" class="comp-close" data-comp-close ` +
+      `title="Close this conversation: it stays above, one tap away" aria-label="Close this conversation"` +
+      `${this._companionId ? '' : ' hidden'}>&#10005;</button></retinue-conversation>`;
+  }
+
+  // The companions the user closed (issue #505): one summary line each, the
+  // most recently closed first, at the top of the pane — a list of limited
+  // height that scrolls once it holds more. Nothing is shown until one has
+  // been closed. A click makes that one the open conversation.
+  _closedHtml() {
+    if (!this._closed.length) return '';
+    return `<ul class="comp-closed" aria-label="Closed conversations with Ara">` +
+      this._closed.map((c) => `<li><button type="button" class="comp-closed-row${c.unread ? ' unread' : ''}" ` +
+        `data-comp-open="${esc(c.id)}" title="Open this conversation again">` +
+        `<span class="comp-closed-sum">${esc(c.summary || 'Conversation with Ara')}</span>` +
+        (c.pending ? '<span class="comp-closed-mark" aria-label="Ara is working">&#8230;</span>'
+          : c.unread ? '<span class="comp-closed-mark dot" aria-label="Unread reply"></span>' : '') +
+        `</button></li>`).join('') +
+      `</ul>`;
+  }
+
+  _refreshClosed() {
+    const wrap = this.shadowRoot && this.shadowRoot.querySelector('[data-comp-closed-wrap]');
+    if (!wrap) return;
+    wrap.innerHTML = this._closedHtml();
+    this._bindClosed();
+  }
+
+  _bindClosed() {
+    const root = this.shadowRoot;
+    if (!root) return;
+    root.querySelectorAll('[data-comp-open]').forEach((b) =>
+      b.addEventListener('click', () => this._placeCompanion('open', b.getAttribute('data-comp-open'))));
+  }
+
+  // The cross (close) and a click on a closed one (open): the server swaps
+  // them (POST /chats/<id>/companion/close|open) and answers the panel; the
+  // element is pointed at the open one — none after a close, so the next
+  // question starts a fresh conversation, as the pane is before anything is
+  // said.
+  async _placeCompanion(action, id) {
+    if (this._placing) return;
+    this._placing = true;
+    try {
+      const res = await fetch(`/chats/${encodeURIComponent(this._id)}/companion/${action}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(action === 'open' ? { id } : {}),
+      });
+      const doc = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (Array.isArray(doc.companions_closed)) this._closed = doc.companions_closed;
+        this._refreshClosed();
+        return;
+      }
+      this._companionId = doc.companion || '';
+      if (this._chat) this._chat.companion = this._companionId || null;
+      this._closed = Array.isArray(doc.companions_closed) ? doc.companions_closed : [];
+      this._refreshClosed();
+      const el = this._companionEl();
+      if (el) {
+        if (this._companionId) el.setAttribute('conversation-id', this._companionId);
+        else el.removeAttribute('conversation-id');
+      }
+      this._refreshCloseBtn();
+    } catch (_err) {
+      // Offline: nothing moved; the next press tries again.
+    } finally {
+      this._placing = false;
+    }
+  }
+
+  _refreshCloseBtn() {
+    const btn = this.shadowRoot && this.shadowRoot.querySelector('[data-comp-close]');
+    if (btn) btn.hidden = !this._companionId;
   }
 
   // The element, while it is on screen.
@@ -4462,6 +4686,7 @@ class RetinueChatPage extends HTMLElement {
       `<div class="extras">` +
       `<div class="chips" role="toolbar" aria-label="Quick patterns">${chips}</div>` +
       this._instructedHtml() +
+      this._expectHtml() +
       `</div>` +
       `<div class="note" data-note role="status" hidden></div>` +
       draftTag +
@@ -4806,6 +5031,9 @@ class RetinueChatPage extends HTMLElement {
     this._bindMenu();
     const min = root.querySelector('[data-minimize]');
     if (min) min.addEventListener('click', () => this._minimize());
+    this._bindClosed();
+    const close = root.querySelector('[data-comp-close]');
+    if (close) close.addEventListener('click', () => this._placeCompanion('close'));
     const help = root.querySelector('[data-comp-help-btn]');
     if (help) {
       help.addEventListener('click', () => {
@@ -4971,6 +5199,7 @@ class RetinueChatPage extends HTMLElement {
     // and bring that pane forward — a chip is a companion turn, nothing more.
     root.querySelectorAll('[data-quick]').forEach((el) =>
       el.addEventListener('click', () => this._quickPattern(el.getAttribute('data-quick'))));
+    this._wireExpect();
     // Preview removes live outside the input row, so they stay tappable even
     // while a recording or dictation job holds the row.
     root.querySelectorAll('[data-rmimg]').forEach((el) =>
@@ -5009,6 +5238,68 @@ class RetinueChatPage extends HTMLElement {
     const since = ins.finished || ins.since;
     if (!since) return true;
     return !this._messages.some((m) => m && m.direction === 'out' && tsAfter(m.ts, since));
+  }
+
+  // Whose turn (issue #505): while the user's own message is the newest one,
+  // the chat waits on the other side, on the Shelf. "Expect an answer
+  // within" sets by when: past it with no answer, the chat is back on the
+  // Desk. Shown only while the user's message is the newest and nothing is
+  // unread; a reply ends the wait whatever was expected.
+  _expectHtml() {
+    const c = this._chat || {};
+    const msgs = this._messages || [];
+    const last = msgs.length ? msgs[msgs.length - 1] : null;
+    if (!last || last.direction !== 'out' || Number(c.unread) > 0) {
+      return '<div class="expect" data-expect hidden></div>';
+    }
+    const by = c.expect_by ? new Date(c.expect_by) : null;
+    if (by && !Number.isNaN(by.getTime())) {
+      const date = by.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+      const over = by.getTime() <= Date.now();
+      return `<div class="expect${over ? ' over' : ''}" data-expect role="status">` +
+        (over ? `No answer by ${esc(date)} &mdash; your turn again. ` : `Answer expected by ${esc(date)}. `) +
+        `<button type="button" class="linkbtn" data-expect-days="">${over ? 'Stop waiting' : 'Not expected'}</button></div>`;
+    }
+    return `<div class="expect" data-expect>Expect an answer within ` +
+      [1, 4, 7].map((d) => `<button type="button" class="linkbtn" data-expect-days="${d}">${d} day${d > 1 ? 's' : ''}</button>`)
+        .join(' &middot; ') + `</div>`;
+  }
+
+  _wireExpect() {
+    const root = this.shadowRoot;
+    if (!root) return;
+    root.querySelectorAll('[data-expect-days]').forEach((b) => b.addEventListener('click', () => {
+      const v = b.getAttribute('data-expect-days');
+      this._setExpect(v ? Number(v) : null);
+    }));
+  }
+
+  async _setExpect(days) {
+    try {
+      const res = await fetch(`/chats/${encodeURIComponent(this._id)}/expect`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ days }),
+      });
+      const doc = await res.json().catch(() => ({}));
+      if (!res.ok) { this._showNote(doc.error || 'Could not set the expected answer.', 'chat'); return; }
+      if (this._chat) {
+        this._chat.expect_by = doc.expect_by || null;
+        if (doc.list_group) this._chat.list_group = doc.list_group;
+      }
+      this._refreshExpect();
+    } catch (_err) {
+      this._showNote('Offline: the expected answer was not set.', 'chat');
+    }
+  }
+
+  _refreshExpect() {
+    const el = this.shadowRoot && this.shadowRoot.querySelector('[data-expect]');
+    if (!el) return;
+    const tpl = document.createElement('template');
+    tpl.innerHTML = this._expectHtml();
+    const next = tpl.content.firstElementChild;
+    if (next.outerHTML === el.outerHTML) return;
+    el.replaceWith(next);
+    this._wireExpect();
   }
 
   _refreshInstructed() {
@@ -6032,6 +6323,10 @@ class RetinueChatPage extends HTMLElement {
         this._showNote(`Sent &mdash; but the mail server refused ${esc(refused.join(', '))}.`, 'chat', LONG_NOTE_MS);
       }
     }
+    // Whose turn: the user's message is the newest now — offer by when an
+    // answer is expected (a new message of theirs sets no date by itself).
+    if (this._chat) this._chat.expect_by = null;
+    this._refreshExpect();
   }
 
   // A reply pressed here has read the chat — writing it was reading what it
@@ -6483,6 +6778,20 @@ const CSS = `
                  border: 1px solid var(--line, rgba(231, 235, 242, .08)); }
   }
 
+  /* Desk · Shelf · Bin (place-buttons.js) sit in the header, beside the pane
+     tabs. A phone's header cannot hold the name, the tabs, the three places,
+     Minimize and the ⋮ on one row: there the name keeps the first row with
+     Minimize and the ⋮, and the tabs and the places take a second row under
+     it (tabs left, places right) — never hidden in the menu. */
+  @media (max-width: 520px) {
+    .chat-head { flex-wrap: wrap; row-gap: 8px; }
+    .chat-head > .head-txt { flex: 1 1 calc(100% - 150px); }
+    .chat-head > [data-minimize] { order: 1; }
+    .chat-head > .menu-wrap { order: 2; }
+    .chat-head > .pane-tabs { order: 3; }
+    .chat-head > [data-place-group] { order: 4; margin-left: auto; }
+  }
+
   /* Typing mode (phone keyboard up, see _watchKeyboard): the header and the
      companion's bar give their rows to the thread and the field. */
   :host([typing]) .chat-head { display: none; }
@@ -6521,6 +6830,27 @@ const CSS = `
   .comp-help { flex: none; margin: 8px 2px 6px; color: var(--muted, #8b93a3); font-size: .78rem;
                line-height: 1.4; }
   .comp-help[hidden] { display: none; }
+  /* The closed companions (issue #505): summary lines above the open one, a
+     list of limited height that scrolls when there are more. */
+  .comp-closed-wrap { flex: none; }
+  .comp-closed { list-style: none; margin: 0 0 6px; padding: 0; max-height: 9.5rem; overflow-y: auto;
+                 border-bottom: 1px solid var(--line, rgba(231, 235, 242, .08)); }
+  .comp-closed-row { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
+                     background: transparent; border: 0; color: var(--muted, #8b93a3); font: inherit;
+                     font-size: .82rem; padding: 7px 4px; cursor: pointer; border-radius: 6px;
+                     -webkit-tap-highlight-color: transparent; }
+  .comp-closed-row:hover, .comp-closed-row:focus-visible { background: rgba(110, 168, 254, .08);
+                                                           color: var(--text, #e7ebf2); }
+  .comp-closed-row.unread { color: var(--text, #e7ebf2); font-weight: 600; }
+  .comp-closed-sum { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .comp-closed-mark { flex: none; }
+  .comp-closed-mark.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent, #6ea8fe); }
+  .comp-close { flex: none; width: 28px; height: 28px; border-radius: 50%; background: transparent;
+                border: 0; color: var(--muted, #8b93a3); cursor: pointer; font: inherit; font-size: .9rem;
+                padding: 0; display: inline-flex; align-items: center; justify-content: center;
+                -webkit-tap-highlight-color: transparent; }
+  .comp-close:hover, .comp-close:focus-visible { color: var(--text, #e7ebf2); }
+  .comp-close[hidden] { display: none; }
   @media ${WIDE_FRAME} {
     .panes { overflow-x: visible; scroll-snap-type: none; }
     .pane-chat { flex: 1 1 auto; }
@@ -6834,6 +7164,11 @@ const CSS = `
            -webkit-tap-highlight-color: transparent; }
   .qchip:hover { border-color: var(--accent, #6ea8fe); color: var(--accent, #6ea8fe); }
   .note { color: var(--muted, #8b93a3); font-size: .76rem; font-style: italic; margin-bottom: 8px; }
+  .expect { font-size: .76rem; color: var(--muted, #8b93a3); margin-top: 6px; padding: 2px 10px; }
+  .expect[hidden] { display: none; }
+  .expect.over { color: var(--outbound, #f0b45e); }
+  .expect .linkbtn { background: none; border: 0; padding: 2px 0; font: inherit; color: var(--accent, #6ea8fe);
+                     cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
   .instructed { font-size: .76rem; color: var(--muted, #8b93a3); margin-top: 8px; padding: 4px 10px;
                 border-left: 2px solid var(--accent, #6ea8fe); line-height: 1.4; }
   .instructed .ins-head { color: var(--fg, #e7ebf2); font-weight: 600; }
