@@ -34,6 +34,7 @@ import { requestMessageHealthSync } from './shell.js';
 import { transcribe, handOff, adopt } from './dictation.js';
 import { dictateButtonHtml, wireDictation, DICTATE_CSS } from './dictate-field.js';
 import { shelfReasonText, binProposalText } from './project-places.js';
+import { placeButtonsHtml, bindPlaceButtons, PLACE_CSS } from './place-buttons.js';
 
 const APPLY_POLL_MS = 3000;
 // The recorder hands over its audio in slices this long, so a page left with
@@ -647,7 +648,7 @@ class RetinueProjectPage extends HTMLElement {
     // reader back to the top of the page.
     const prev = this.shadowRoot.querySelector('.scroll');
     const scrollTop = prev ? prev.scrollTop : 0;
-    this.shadowRoot.innerHTML = `<style>${CSS}${VOICE_CSS}${MD_CSS}${DICTATE_CSS}</style>`
+    this.shadowRoot.innerHTML = `<style>${CSS}${PLACE_CSS}${VOICE_CSS}${MD_CSS}${DICTATE_CSS}</style>`
       + `<section class="card">${body}</section>`;
     const next = this.shadowRoot.querySelector('.scroll');
     if (next && scrollTop) next.scrollTop = scrollTop;
@@ -722,46 +723,54 @@ class RetinueProjectPage extends HTMLElement {
       + this._commandBarHtml();
   }
 
-  // Desk · Shelf · Bin (issue #505), under the title like a chat's: where
-  // the project is and why ("On the Shelf — waiting on Anna until 3 Jan"),
-  // and the moves that fit — Shelve or Back to the Desk, Bin; in the Bin,
-  // Restore or Shred (two taps: the file is deleted with a commit, so its
-  // content stays in the chamber's git history). An agent's proposal to bin
-  // the project stands above, with Bin it / Keep it. The place comes with
-  // the item (GET /projects/item `place`); without it (an older gateway)
-  // the frontmatter's binned_at decides, as before.
+  // Desk · Shelf · Bin (issue #505), under the title: where the project is
+  // and why ("On the Shelf — waiting on Anna until 3 Jan"), and the three
+  // place buttons every conversation carries (place-buttons.js), the current
+  // place marked and off. Desk is POST /projects/place `desk` (whatever holds
+  // it on the Shelf ends, the Bin too), Shelf `shelve` (out of the Bin as
+  // well), Bin `bin`. In the Bin, Shred beside them (two taps: the file is
+  // deleted with a commit, so its content stays in the chamber's git
+  // history). An agent's proposal to bin the project stands below, with Bin
+  // it / Keep it. The place comes with the item (GET /projects/item
+  // `place`); without it (an older gateway) the frontmatter's binned_at
+  // decides, and otherwise the Desk.
   _placeHtml(fields) {
     const pl = (this._item && this._item.place) || {};
     const binned = pl.place ? pl.place === 'bin' : !!fields.get('binned_at');
     const btn = (act, label, title, cls = '') =>
       `<button type="button" class="place${cls}" data-place="${act}" title="${title}">${label}</button>`;
+    const current = binned ? 'bin' : (pl.place === 'shelf' ? 'shelf' : 'desk');
     let where;
-    let acts;
+    let acts = '';
     if (binned) {
       const since = pl.binned_at || fields.get('binned_at');
       const armed = this._shredArmed;
       where = `In the Bin since ${esc(String(since || '').slice(0, 10))}`
         + (pl.shred_at ? ` · shredded ${esc(String(pl.shred_at).slice(0, 10))}` : '');
-      acts = btn('unbin', 'Restore', 'Take it out of the Bin')
-        + btn('shred', armed ? 'Shred? Stays in git history' : 'Shred',
-          "Deletes the file with a commit; its content stays in the chamber's git history",
-          ` danger${armed ? ' confirm' : ''}`);
+      acts = btn('shred', armed ? 'Shred? Stays in git history' : 'Shred',
+        "Deletes the file with a commit; its content stays in the chamber's git history",
+        ` danger${armed ? ' confirm' : ''}`);
     } else if (pl.place === 'shelf') {
       where = `On the Shelf — ${esc(shelfReasonText(pl).replace(/^\w/, (c) => c.toLowerCase()))}`;
-      acts = btn('desk', 'Back to the Desk', 'Back on the Desk, the next move yours')
-        + btn('bin', 'Bin', 'Into the Bin: hidden from every list, restorable, then shredded');
     } else {
       where = pl.place === 'desk' ? 'On the Desk' : '';
-      acts = btn('shelve', 'Shelve', 'Onto the Shelf until you take it back, or its date comes')
-        + btn('bin', 'Bin', 'Into the Bin: hidden from every list, restorable, then shredded');
     }
+    const places = placeButtonsHtml(current, {
+      label: 'Place of this project',
+      titles: {
+        desk: binned ? 'Out of the Bin, back on the Desk' : 'Back on the Desk, the next move yours',
+        shelf: binned ? 'Out of the Bin, onto the Shelf until you take it back'
+          : 'Onto the Shelf until you take it back, or its date comes',
+        bin: 'Into the Bin: hidden from every list, restorable, then shredded',
+      },
+    });
     const proposal = !binned && pl.bin_proposal
       ? `<div class="proposal" role="note"><span>${esc(binProposalText(pl.bin_proposal))}</span>`
         + btn('bin', 'Bin it', 'Into the Bin, as proposed', ' danger')
         + btn('keep', 'Keep it', 'Keep the project; the proposal goes') + '</div>'
       : '';
     const note = this._placeNote ? `<span class="place-note" role="alert">${esc(this._placeNote)}</span>` : '';
-    return `<div class="placebar${binned ? ' binned' : ''}"><span class="where">${where}</span>${acts}${note}</div>`
+    return `<div class="placebar${binned ? ' binned' : ''}"><span class="where">${where}</span>${places}${acts}${note}</div>`
       + proposal;
   }
 
@@ -926,6 +935,10 @@ class RetinueProjectPage extends HTMLElement {
     on('[data-mic]', () => this._startRecording());
     root.querySelectorAll('[data-place]').forEach((el) =>
       el.addEventListener('click', () => this._place(el.getAttribute('data-place'))));
+    const placebar = root.querySelector('.placebar');
+    if (placebar) {
+      bindPlaceButtons(placebar, (p) => this._place({ desk: 'desk', shelf: 'shelve', bin: 'bin' }[p]));
+    }
     root.querySelectorAll('details[data-list]').forEach((d) => {
       d.addEventListener('toggle', () => {
         if (d.open) this._openLists.add(d.dataset.list);

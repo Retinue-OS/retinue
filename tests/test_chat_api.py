@@ -2740,6 +2740,18 @@ def test_the_bin(base, wg):
     row = next(c for c in listing["chats"] if c["id"] == cid)
     assert row["list_group"] == "bin" and row["binned_at"] and row["shred_at"], row
     assert listing["counts"]["bin"] >= 1, listing["counts"]
+    # The chat page's place buttons (docs/dashboard.md, "Desk · Shelf · Bin on
+    # every conversation"), as they send them: Shelf from the Bin, Desk from
+    # the Bin (unmuted too), and Bin of a starred chat, which unstars it.
+    status, body = _http(base, "POST", flags, {"archived": True, "binned": False})
+    assert status == 200 and body["archived"] is True and not body["binned_at"], body
+    _http(base, "POST", flags, {"muted": True})
+    _http(base, "POST", flags, {"binned": True})
+    status, body = _http(base, "POST", flags, {"binned": False, "archived": False, "muted": False})
+    assert status == 200 and not body["archived"] and not body["muted"] and not body["binned_at"], body
+    _http(base, "POST", flags, {"starred": True})
+    status, body = _http(base, "POST", flags, {"binned": True})
+    assert status == 200 and body["binned_at"] and body["starred"] is False, body
     # A person's new message brings it back out of the Bin.
     _http(base, "POST", rail, dict(event, message_id="b2", text="one more"))
     doc = wg._CHAT_STATE.get(cid)

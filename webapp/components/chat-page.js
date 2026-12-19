@@ -144,11 +144,12 @@ import { canRecord, micErrorText, recordingRowHtml, statusRowHtml, Waveform, VOI
 import { pastedFiles, pastedText } from './clipboard.js';
 import {
   avatarHtml, avatarInitials, avatarKey, colorFor, CHANNELS, contactHref, isMail, participantsText,
-  handOffChatAction, commitChatAction, reasonOf,
+  handOffChatAction, commitChatAction, reasonOf, isWaiting,
 } from './chats.js';
 import { openAttentionSheet, instructedSummary } from './attention-sheet.js';
 import { shelf, goLive, takeRestore, threadFacts } from './shelf-store.js';
 import { UNDO_MS, offerUndo } from './swipe-rows.js';
+import { placeButtonsHtml, bindPlaceButtons, PLACE_CSS } from './place-buttons.js';
 // Registers <retinue-conversation>, the companion pane (see _companionHtml).
 // The chat mirror renders no Markdown of its own — what other people sent is
 // shown as sent (linkify below) — so the Markdown renderer and its styles
@@ -2364,8 +2365,17 @@ class RetinueChatPage extends HTMLElement {
       changed = changed || moved;
     }
     const flags = ['archived', 'muted', 'starred'];
-    if (flagsFresh && flags.some((f) => f in s && !!s[f] !== !!c[f])) {
+    // The place moved elsewhere: in or out of the Bin, or whose turn it is.
+    const binMoved = ('binned_at' in s && !!s.binned_at !== !!c.binned_at)
+      || ('waiting' in s && s.waiting !== c.waiting);
+    if ('waiting' in s && s.waiting !== c.waiting) c.waiting = s.waiting;
+    if (flagsFresh && (binMoved || flags.some((f) => f in s && !!s[f] !== !!c[f]))) {
       for (const f of flags) if (f in s) c[f] = !!s[f];
+      if (binMoved && 'binned_at' in s) {
+        c.binned_at = s.binned_at || null;
+        if ('shred_at' in s) c.shred_at = s.shred_at;
+        this._refreshActionsUi();
+      }
       this._refreshFlagsUi();
     }
     // The people on the thread: a mail that arrives can add some, and turn a
@@ -3171,7 +3181,7 @@ class RetinueChatPage extends HTMLElement {
     // A drag in flight loses its grip to the rebuild: end it here, saved.
     if (this._gripDrag) this._gripDrag.end();
     this._toggleMenu(false);
-    this.shadowRoot.innerHTML = `<style>${CSS}${VOICE_CSS}</style>` +
+    this.shadowRoot.innerHTML = `<style>${CSS}${PLACE_CSS}${VOICE_CSS}</style>` +
       `<section class="page">${body}</section>`;
     if (this._state === 'ok') {
       this._applySizes();
@@ -3246,6 +3256,7 @@ class RetinueChatPage extends HTMLElement {
       `<button role="tab" data-pane-tab="chat" aria-selected="true">Chat</button>` +
       `<button role="tab" data-pane-tab="companion" aria-selected="false">Ara</button>` +
       `</nav>` +
+      this._placeHtml() +
       `<button class="menu-btn" data-minimize title="Minimize to the shelf" aria-label="Minimize">` +
       `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" ` +
       `stroke-linecap="round" aria-hidden="true"><path d="M6 17h12"/></svg></button>` +
@@ -3262,12 +3273,46 @@ class RetinueChatPage extends HTMLElement {
       `${on ? '&#9733;' : '&#9734;'}</button>`;
   }
 
-  // The chat's menu, at the header's right end: the attention sheet, Archive
-  // and Mute, then Spam (mail threads only) and Delete (_actionsHtml). They
-  // used to take a ⓘ in the header and a row of switches under it — a whole
-  // row on a phone for controls that are rarely touched. The button carries a
-  // dot while the chat is archived or muted, so the state stays visible with
-  // the menu shut. A header with the room for them (the CSS's container
+  // Where the chat is, and the moves to the other two places: Desk · Shelf ·
+  // Bin as three icon buttons in the header itself, on a phone too
+  // (place-buttons.js, the same group a thread with Ara and a project carry).
+  // The current place's button is marked and does nothing. A chat waiting on
+  // the other side (whose turn, isWaiting) is on the Shelf without being
+  // archived: its Desk button is off — an answer, or the answer-by passing,
+  // brings it back — but Bin still works. A starred chat stays on the Desk
+  // while it waits, as the list has it. Binning a starred chat unstars it
+  // (the server's rule, chat_state.set_flags; a thread's is the same).
+  _place() {
+    const c = this._chat || {};
+    if (c.binned_at) return 'bin';
+    if (c.archived) return 'shelf';
+    return isWaiting(c) && !c.starred ? 'shelf' : 'desk';
+  }
+
+  _placeHtml() {
+    const c = this._chat || {};
+    const place = this._place();
+    const waiting = place === 'shelf' && !c.archived && !c.binned_at;
+    const shred = c.shred_at ? ` until ${String(c.shred_at).slice(0, 10)}` : '';
+    return placeButtonsHtml(place, {
+      label: 'Place of this chat',
+      disabled: waiting ? ['desk'] : [],
+      titles: {
+        desk: waiting ? 'Waiting on the other side: back on the Desk when they answer'
+          : (c.binned_at ? 'Out of the Bin, back on the Desk' : 'Back on the Desk (unmuted)'),
+        shelf: c.binned_at ? 'Out of the Bin, onto the Shelf'
+          : 'Onto the Shelf: comes back when a message arrives, unless muted',
+        bin: `Into the Bin: kept and restorable${shred}, then shredded${c.starred ? ' (unstars it)' : ''}`,
+      },
+    });
+  }
+
+  // The chat's menu, at the header's right end: the attention sheet, Mute,
+  // then Spam (mail threads only) and, in the Bin, Shred (_actionsHtml). The
+  // places are the header's own buttons (_placeHtml). The menu used to take a
+  // ⓘ in the header and a row of switches under it — a whole row on a phone
+  // for controls that are rarely touched. The button carries a dot while the
+  // chat is muted, so the state stays visible with the menu shut. A header with the room for them (the CSS's container
   // query) shows the same items as a row of buttons instead, and no ⋮: the
   // list is then always on show, whatever its `hidden` says.
   _menuHtml() {
@@ -3282,10 +3327,10 @@ class RetinueChatPage extends HTMLElement {
       this._switchesHtml() + this._actionsHtml() + `</div></div></div>`;
   }
 
-  // Archived or muted: what the ⋮ button's dot shows.
+  // Muted: what the ⋮ button's dot shows (the place is on the header).
   _flagged() {
     const c = this._chat || {};
-    return !!(c.archived || c.muted);
+    return !!c.muted;
   }
 
   _toggleMenu(open) {
@@ -3324,14 +3369,13 @@ class RetinueChatPage extends HTMLElement {
     }
   }
 
-  // The menu's switches, under Attention details: Archive and Mute (Star is
-  // the star before the name, _starHtml). Each shows the state it is in and
-  // offers the other: "Archive" / "Archived · Unarchive" — as a button in a
-  // wide header just the offer, "Unarchive". The flags mean what they mean on
-  // threads — a starred chat leads the chat list and nothing else; an
-  // archived chat comes back when a message arrives unless it is muted;
-  // muting archives too and silences its push — and POST /chats/<id>/flags
-  // settles or reopens the chat's attention item with the archive.
+  // The menu's switch, under Attention details: Mute (Star is the star
+  // before the name, _starHtml; the places are the header's buttons). It
+  // shows the state it is in and offers the other: "Mute" / "Muted ·
+  // Unmute" — as a button in a wide header just the offer. Muting archives
+  // too (the chat goes onto the Shelf) and silences its push, and a new
+  // message does not bring it back; POST /chats/<id>/flags settles or
+  // reopens the chat's attention item with the archive.
   _switchesHtml() {
     const c = this._chat || {};
     const sw = (flag, on, offLabel, onLabel, hint) =>
@@ -3340,20 +3384,19 @@ class RetinueChatPage extends HTMLElement {
       (on ? `<b>${esc(onLabel)}</b><span class="sep"> · </span>Un${esc(offLabel.toLowerCase())}` : esc(offLabel)) +
       `</button>`;
     return `<div class="items" data-flags>` +
-      sw('archived', !!c.archived, 'Archive', 'Archived',
-         'Leaves the chat list; comes back when a message arrives, unless muted') +
-      sw('muted', !!c.muted, 'Mute', 'Muted', 'Archived, no push, and a new message does not bring it back') +
+      sw('muted', !!c.muted, 'Mute', 'Muted', 'On the Shelf, no push, and a new message does not bring it back') +
       `</div>`;
   }
 
-  // Under the switches: Spam (a mail thread's alone — a messenger chat has no
-  // Junk folder) and Delete. Spam is the chat list's to carry out: the page
-  // hands it over (chats.js handOffChatAction) and leaves for the list, which
-  // hides the row and offers the same 15 s Undo there, sending nothing until
-  // it ends. Delete asks for a second tap, as in the list — the armed button
-  // says what it does ("Move mails to Trash?" on a mail thread) — and once
-  // the chat is erased the page leaves for the list; a refusal stays here,
-  // with the server's reason under the button.
+  // Under the switch: Spam (a mail thread's alone — a messenger chat has no
+  // Junk folder) and, in the Bin, Shred. Spam is the chat list's to carry
+  // out: the page hands it over (chats.js handOffChatAction) and leaves for
+  // the list, which hides the row and offers the same 15 s Undo there,
+  // sending nothing until it ends. Shred asks for a second tap, as in the
+  // list — the armed button says what it does ("Move mails to Trash?" on a
+  // mail thread) — and once the chat is erased the page leaves for the list;
+  // a refusal stays here, with the server's reason under the button. Into
+  // and out of the Bin is the header's place buttons (_placeHtml).
   _actionsHtml() {
     const c = this._chat || {};
     const mail = isMail(c);
@@ -3361,19 +3404,14 @@ class RetinueChatPage extends HTMLElement {
     const armed = !!this._deleteArmed;
     const label = armed ? 'Shred for good?'
       : (this._deleteFailed ? (this._deleteFailed.unconfigured ? 'Shred not set up' : 'Retry shred') : 'Shred');
-    // The Bin (issue #505): outside it the chat is binned, kept whole and
-    // restorable for the grace period; inside it, Restore or Shred for good.
     if (!c.binned_at) {
       return `<div class="items" data-chat-acts>` +
         (mail
           ? `<button class="item" data-chat-act="spam" title="Moves the thread's mails to the Junk folder of ` +
             `${esc(mailbox)}, then mutes and archives the chat">Spam</button>` : '') +
-        (c.starred ? '' : `<button class="item danger" data-chat-act="bin" title="Into the Bin: kept and ` +
-          `restorable${c.shred_at ? ` until ${esc(String(c.shred_at).slice(0, 10))}` : ''}, then shredded">Bin</button>`) +
         `</div>`;
     }
     return `<div class="items" data-chat-acts>` +
-      `<button class="item" data-chat-act="unbin" title="Take this chat out of the Bin">Restore from Bin</button>` +
       `<button class="item danger${armed ? ' confirm' : ''}" data-chat-act="delete" title="${mail
         ? `Moves the thread's mails to the Trash of ${esc(mailbox)}, then erases the chat here`
         : 'Erase this chat and all its messages from the system'}">${label}</button>` +
@@ -3420,33 +3458,7 @@ class RetinueChatPage extends HTMLElement {
       return;
     }
     if (what === 'bin' || what === 'unbin') {
-      this._toggleMenu(false);
-      const body = what === 'bin' ? { binned: true } : { binned: false, archived: false, muted: false };
-      this._acting = true;
-      try {
-        const res = await fetch(`/chats/${encodeURIComponent(this._id)}/flags`, {
-          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-        });
-        if (!res.ok) {
-          this._showNote(`${what === 'bin' ? 'Not moved to the Bin' : 'Not restored'}: ${esc(await reasonOf(res, `The server answered ${res.status}.`))}`);
-          return;
-        }
-        const out = await res.json();
-        if (this._chat) {
-          this._chat.archived = !!out.archived; this._chat.muted = !!out.muted;
-          this._chat.starred = !!out.starred; this._chat.binned_at = out.binned_at || null;
-        }
-        if (what === 'bin') {
-          // To the list; the chat waits in its Bin tab, one tap from Restore.
-          shelf.muted(this._shelfKey());
-          location.replace(CHATS_URL);
-          return;
-        }
-      } finally {
-        this._acting = false;
-      }
-      this._refreshActionsUi();
-      this._refreshFlagsUi();
+      await this._moveTo(what === 'bin' ? 'bin' : 'desk');
       return;
     }
     if (what !== 'delete') return;
@@ -3486,6 +3498,59 @@ class RetinueChatPage extends HTMLElement {
       this._acting = false;
     }
     this._refreshActionsUi();
+  }
+
+  // A place button: Desk (out of the Bin, unarchived and unmuted), Shelf
+  // (archived, out of the Bin) or Bin. After Bin the page returns to the
+  // list, where the chat waits in the Bin view, one tap from Restore; after
+  // Desk or Shelf it stays, its buttons showing the new place.
+  async _moveTo(place) {
+    if (!this._chat || this._acting || place === this._place()) return;
+    const body = place === 'bin' ? { binned: true }
+      : place === 'shelf' ? { archived: true, binned: false }
+      : place === 'desk' ? { binned: false, archived: false, muted: false } : null;
+    if (!body) return;
+    this._toggleMenu(false);
+    this._acting = true;
+    this._flagEpoch += 1;
+    try {
+      let res;
+      try {
+        res = await fetch(`/chats/${encodeURIComponent(this._id)}/flags`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        });
+      } catch (_e) {
+        this._showNote('Not moved: the dashboard could not be reached.');
+        return;
+      }
+      if (!res.ok) {
+        const what = { bin: 'Not moved to the Bin', shelf: 'Not shelved', desk: 'Not moved to the Desk' }[place];
+        this._showNote(`${what}: ${esc(await reasonOf(res, `The server answered ${res.status}.`))}`);
+        return;
+      }
+      const out = await res.json();
+      this._flagEpoch += 1;
+      if (this._chat) {
+        this._chat.archived = !!out.archived; this._chat.muted = !!out.muted;
+        this._chat.starred = !!out.starred; this._chat.binned_at = out.binned_at || null;
+        if ('shred_at' in out) this._chat.shred_at = out.shred_at;
+      }
+      if (place === 'bin') {
+        shelf.muted(this._shelfKey());
+        location.replace(CHATS_URL);
+        return;
+      }
+      if (place === 'shelf') {
+        const f = threadFacts(this._companionThread());
+        shelf.archived(this._shelfKey(), true, f.pending ? f.turn : '');
+      }
+      window.dispatchEvent(new CustomEvent('retinue-attention-change', { detail: { action: 'flags' } }));
+    } finally {
+      this._acting = false;
+    }
+    this._deleteArmed = false;
+    this._refreshActionsUi();
+    this._refreshFlagsUi();
   }
 
   async _setFlag(flag, on) {
@@ -3536,8 +3601,22 @@ class RetinueChatPage extends HTMLElement {
       const again = had && which && root.querySelector(`[data-flag="${which}"]`);
       if (again) again.focus();
     }
+    const group = root.querySelector('.chat-head [data-place-group]');
+    if (group) {
+      const active = deepActiveElement();
+      const which = active && group.contains(active) ? active.getAttribute('data-place-to') : '';
+      group.outerHTML = this._placeHtml();
+      this._bindPlaces();
+      const again = which && root.querySelector(`.chat-head [data-place-to="${which}"]:not([disabled])`);
+      if (again) again.focus();
+    }
     const btn = root.querySelector('[data-menu-btn]');
     if (btn) btn.classList.toggle('flagged', this._flagged());
+  }
+
+  _bindPlaces() {
+    const head = this.shadowRoot && this.shadowRoot.querySelector('.chat-head');
+    if (head) bindPlaceButtons(head, (p) => this._moveTo(p));
   }
 
   _bindSwitches() {
@@ -3551,6 +3630,7 @@ class RetinueChatPage extends HTMLElement {
     if (menuBtn) menuBtn.addEventListener('click', () => this._toggleMenu());
     this._bindSwitches();
     this._bindActions();
+    this._bindPlaces();
     // The attention sheet for this chat: its importance, urgency and delivery,
     // the corrections, Later and Mark handled.
     const att = root.querySelector('[data-attention]');
@@ -6681,6 +6761,20 @@ const CSS = `
                  width: max-content; padding: 8px 12px; border-radius: 10px;
                  background: var(--card-2, #1c2230);
                  border: 1px solid var(--line, rgba(231, 235, 242, .08)); }
+  }
+
+  /* Desk · Shelf · Bin (place-buttons.js) sit in the header, beside the pane
+     tabs. A phone's header cannot hold the name, the tabs, the three places,
+     Minimize and the ⋮ on one row: there the name keeps the first row with
+     Minimize and the ⋮, and the tabs and the places take a second row under
+     it (tabs left, places right) — never hidden in the menu. */
+  @media (max-width: 520px) {
+    .chat-head { flex-wrap: wrap; row-gap: 8px; }
+    .chat-head > .head-txt { flex: 1 1 calc(100% - 150px); }
+    .chat-head > [data-minimize] { order: 1; }
+    .chat-head > .menu-wrap { order: 2; }
+    .chat-head > .pane-tabs { order: 3; }
+    .chat-head > [data-place-group] { order: 4; margin-left: auto; }
   }
 
   /* Typing mode (phone keyboard up, see _watchKeyboard): the header and the

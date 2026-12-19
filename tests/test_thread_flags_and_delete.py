@@ -193,6 +193,20 @@ def test_bin(gw: Gateway):
     gw.call("POST", f"/conversations/{cid}/flags", {"binned": True})
     status, body = gw.call("POST", f"/conversations/{cid}/unarchive")
     check("unarchive also empties binned_at", status == 200 and not body.get("binned_at"), str(body))
+    # The thread bar's place buttons (docs/dashboard.md, "Desk · Shelf · Bin
+    # on every conversation"): Desk and Shelf from the Bin, as they send them.
+    gw.call("POST", f"/conversations/{cid}/flags", {"muted": True})
+    gw.call("POST", f"/conversations/{cid}/flags", {"binned": True})
+    status, body = gw.call("POST", f"/conversations/{cid}/flags",
+                           {"archived": False, "muted": False, "binned": False})
+    check("the Desk button: out of the Bin, unarchived, unmuted",
+          status == 200 and not body.get("binned_at") and body["archived"] is False
+          and body["muted"] is False, str(body))
+    gw.call("POST", f"/conversations/{cid}/flags", {"binned": True})
+    status, body = gw.call("POST", f"/conversations/{cid}/flags", {"archived": True, "binned": False})
+    check("the Shelf button from the Bin: archived, out of the Bin",
+          status == 200 and not body.get("binned_at") and body["archived"] is True, str(body))
+    check("…listed on the Shelf", gw.summary(cid, "archived=1") is not None)
 
     comp = gw.open_thread("A chat's companion")
     gw.wg._conv_set_flags(comp, kind="companion")

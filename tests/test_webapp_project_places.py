@@ -255,20 +255,48 @@ const pageWith = (place, extra = '') => {
 };
 const fields = (extra = '') => new Map([['binned_at', /binned_at: (.*)/.exec(extra)?.[1] || undefined]].filter(([, v]) => v));
 
-await ok('the page says where the project is and why, with the moves that fit', async () => {
+const placeBtns = (html) => Object.fromEntries([...html.matchAll(/<button type="button" class="place-btn ([a-z]+)[^"]*"[^>]*>/g)]
+  .map((m) => [m[1], { current: m[0].includes('aria-current="true"'), disabled: / disabled>$/.test(m[0]) }]));
+await ok('the page says where the project is and why, with Desk · Shelf · Bin, the current one marked', async () => {
   const shelf = pageWith({ place: 'shelf', shelf_reason: 'waiting', until: '2099-01-03', waitingOn: 'Anna Muster' })._placeHtml(fields());
   assert.ok(shelf.includes('On the Shelf — waiting on Anna Muster until 3 Jan 2099'), shelf);
-  assert.ok(shelf.includes('data-place="desk"') && shelf.includes('Back to the Desk') && shelf.includes('data-place="bin"'));
-  assert.ok(!shelf.includes('data-place="shelve"'));
+  assert.ok(shelf.includes('aria-label="Place of this project"'), shelf);
+  let b = placeBtns(shelf);
+  assert.deepEqual(Object.keys(b), ['desk', 'shelf', 'bin']);
+  assert.ok(b.shelf.current && b.shelf.disabled && !b.desk.disabled && !b.bin.disabled, JSON.stringify(b));
   const desk = pageWith({ place: 'desk', shelf_reason: null })._placeHtml(fields());
-  assert.ok(desk.includes('On the Desk') && desk.includes('data-place="shelve"') && desk.includes('data-place="bin"'), desk);
+  assert.ok(desk.includes('On the Desk'), desk);
+  b = placeBtns(desk);
+  assert.ok(b.desk.current && b.desk.disabled && !b.shelf.disabled && !b.bin.disabled);
   const done = pageWith({ place: 'shelf', shelf_reason: 'done' })._placeHtml(fields());
   assert.ok(done.includes('On the Shelf — done'), done);
   const bin = pageWith({ place: 'bin', binned_at: '2026-12-02T08:00:00Z', shred_at: '2027-01-01T08:00:00Z' })._placeHtml(fields());
-  assert.ok(bin.includes('In the Bin since 2026-12-02') && bin.includes('data-place="unbin"') && bin.includes('data-place="shred"'), bin);
+  assert.ok(bin.includes('In the Bin since 2026-12-02') && bin.includes('data-place="shred"'), bin);
+  b = placeBtns(bin);
+  assert.ok(b.bin.current && !b.desk.disabled && !b.shelf.disabled, 'out of the Bin by Desk or Shelf');
   // An older gateway sends no place: binned_at decides, as before.
   const old = pageWith(undefined, 'binned_at: 2026-12-02\n')._placeHtml(fields('binned_at: 2026-12-02\n'));
   assert.ok(old.includes('In the Bin since 2026-12-02'), old);
+  assert.ok(placeBtns(old).bin.current);
+});
+
+await ok('the place buttons send what /projects/place takes: desk, shelve, bin', async () => {
+  for (const [place, action] of [['desk', 'desk'], ['shelf', 'shelve'], ['bin', 'bin']]) {
+    const p = pageWith({ place: place === 'desk' ? 'shelf' : 'desk' });
+    p.render = () => {};
+    p.load = async () => {};
+    const handlers = [];
+    const btn = { disabled: false, getAttribute: (n) => (n === 'data-place-to' ? place : null),
+      addEventListener: (t, f) => handlers.push(f) };
+    const placebar = { querySelectorAll: (sel) => (sel === '[data-place-to]' ? [btn] : []) };
+    p.shadowRoot = { querySelector: (sel) => (sel === '.placebar' ? placebar : null), querySelectorAll: () => [] };
+    p._wire();
+    assert.equal(handlers.length, 1, 'the page binds its place buttons');
+    handlers[0]();
+    assert.deepEqual(JSON.parse(wire[0].opts.body), { id: 'urn:retinue:project:quote', action });
+    wire.shift().answer({ id: 'urn:retinue:project:quote', place });
+    await new Promise((r) => setTimeout(r, 0));
+  }
 });
 
 await ok('an agent\'s Bin proposal: Bin it / Keep it', async () => {
