@@ -3513,6 +3513,8 @@ class RetinueChatPage extends HTMLElement {
     const body = place === 'bin' ? { binned: true }
       : place === 'shelf' && c0.kept && !c0.archived && !c0.binned_at ? { kept: false }
       : place === 'shelf' ? { archived: true, binned: false }
+      : place === 'desk' && this._chat.waiting && !this._chat.archived && !this._chat.binned_at
+        ? { binned: false, archived: false, muted: false, kept: true }
       : place === 'desk' ? { binned: false, archived: false, muted: false } : null;
     if (!body) return;
     this._toggleMenu(false);

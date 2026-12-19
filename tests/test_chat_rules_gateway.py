@@ -72,16 +72,20 @@ def _create(base, body):
 
 
 def test_preview_and_apply(base, wg):
-    # Three mail threads from a shop, one with a person who is in the
-    # address book and whose subject happens to say "offer" too.
+    # Three mail threads from a shop, one with a person the user wrote to
+    # and whose subject happens to say "offer" too. (Being in the address
+    # book alone protects nothing.)
     shop1, shop2, friend = "shop-1@shop.example", "shop-2@shop.example", "f-1@friends.example"
     _arrive(base, shop1, "deals@shop.example", "Special offer this week", gate=gate.QUIETED)
     _arrive(base, shop2, "deals@news.shop.example", "Last chance: offer ends", gate=gate.QUIETED)
     gate._person(wg, "Anna Muster", "anna@friends.example")
     _arrive(base, friend, "anna@friends.example", "My offer for the bike", gate=gate.QUIETED)
+    mail._mail(friend, "f-reply@example.org", gate.NOW - 100, out=True, text="Sounds good")
+    wg._chats_cache_clear()
     c1, c2, cf = gate._chat_id(shop1), gate._chat_id(shop2), gate._chat_id(friend)
     chats = _chats(base)
     assert chats[cf]["protected"] and not chats[c1]["protected"], (chats[cf], chats[c1])
+    assert chats[c1]["protected"] is False
 
     rule = {"match": {"subject": "OFFER"}, "target": "bin"}
     status, prev = _http(base, "POST", RULES + "/preview", rule)
@@ -205,11 +209,14 @@ def test_arrival(base, wg):
     assert "rule" not in body and not _state(wg, schat)["archived"], body
     _http(base, "POST", f"{RULES}/{rid}/delete", {})
 
-    # A subject rule skips a person (an address-book contact) …
+    # A subject rule skips a person (one the user wrote to; an address-book
+    # entry alone protects nothing) …
     gate._person(wg, "Beat Beispiel", "beat@people.example")
     out = _create(base, {"match": {"subject": "newsletter"}, "target": "bin"})
     pkey = "p-1@people.example"
     pchat = gate._chat_id(pkey)
+    mail._mail(pkey, "p-reply@example.org", gate.NOW - 4000, out=True, text="Hi Beat")
+    wg._chats_cache_clear()
     status, body, _m, _t = _arrive(base, pkey, "beat@people.example", "Our club newsletter")
     assert "rule" not in body and not _state(wg, pchat)["binned_at"], body
     # … but takes a stranger.

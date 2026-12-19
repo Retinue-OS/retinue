@@ -1231,7 +1231,7 @@ await ok('the chat page\'s header: Desk · Shelf · Bin, the current one marked 
   const keeping = w._moveTo('desk');
   let kf = take((x) => x.method === 'POST', 'keep on the Desk');
   assert.equal(kf.url, `/chats/${ENC}/flags`);
-  assert.deepEqual(kf.body, { binned: false, archived: false, muted: false });
+  assert.deepEqual(kf.body, { binned: false, archived: false, muted: false, kept: true });
   kf.answer({ archived: false, muted: false, starred: false, binned_at: null, kept: true });
   await keeping;
   assert.ok(placeOf(w._placeHtml()).desk.current, w._placeHtml());

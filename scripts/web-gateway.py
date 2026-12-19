@@ -11316,7 +11316,10 @@ def _chat_waiting_fields(doc: dict, group: str, last: dict | None) -> dict:
     due = _chat_waiting(group, out_last, expect)
     # Kept on the Desk by the user (chat_state `kept`): not on the Shelf,
     # its answer-by untouched — shelved again, it waits until that date.
-    kept = bool(due and doc.get("kept"))
+    # A message of the user's newer than the keeping is a wait of its own.
+    kept_at = _bin_parse(doc.get("kept")) if isinstance(doc.get("kept"), str) else None
+    last_at = _bin_parse(last.get("ts"))
+    kept = bool(due and kept_at and (last_at is None or kept_at >= last_at))
     waiting = due and not kept
     return {
         "waiting": waiting,
@@ -11690,11 +11693,15 @@ def _chats_agent_wrote() -> frozenset:
 
 def _chat_protected(summary: dict) -> bool:
     """Whether triage must never propose this chat for deletion
-    (chat_triage.guard): a one-to-one messenger chat, a chat the user wrote
-    in (or an agent for them), or a chat with somebody in the address book.
-    ``summary`` is the chat's ChatSummary, with `participated` and
-    `in_contacts` already stated."""
-    if summary.get("participated") or summary.get("in_contacts"):
+    (chat_triage.guard): a one-to-one messenger chat, or a chat the user
+    wrote in (or an agent for them). ``summary`` is the chat's ChatSummary,
+    with `participated` already stated.
+
+    Being in the address book does not protect a chat: a contact is often
+    only the hook for an instruction ("put it on the notice board, then
+    propose the Bin"), and which people's mail is never to be binned is the
+    user's word — an instruction or a rule — not the framework's."""
+    if summary.get("participated"):
         return True
     return not _is_mail(summary.get("channel")) and not summary.get("group")
 
@@ -12023,8 +12030,8 @@ def _chats_payload() -> dict:
             "in_contacts": _chat_in_contacts(doc, channel, key, described, book, account),
             **people,
         }
-        # `protected`: a chat with a person — one-to-one on a messenger, one
-        # the user took part in, or one with somebody in the address book.
+        # `protected`: a chat with a person — one-to-one on a messenger, or
+        # one the user took part in (the address book alone does not count).
         # Triage never proposes such a chat for deletion (chat_triage.guard,
         # issue #505): deleting erases the whole conversation.
         summary["protected"] = _chat_protected(summary)
@@ -23105,7 +23112,7 @@ class Handler(BaseHTTPRequestHandler):
                               "muted": bool(doc.get("muted")),
                               "starred": bool(doc.get("starred")),
                               "binned_at": doc.get("binned_at") or None,
-                              "kept": bool(doc.get("kept"))})
+                              "kept": bool(doc.get("kept")) and not doc.get("archived")})
 
     def _handle_chat_rules_post(self, internal, preview, rule_id, action) -> None:
         """The user's rules (docs/chat-rules.md):
@@ -23311,7 +23318,8 @@ class Handler(BaseHTTPRequestHandler):
                               "archived": bool(doc.get("archived")),
                               "muted": bool(doc.get("muted")),
                               "starred": bool(doc.get("starred")),
-                              "binned_at": doc.get("binned_at") or None, **extra})
+                              "binned_at": doc.get("binned_at") or None,
+                              "kept": bool(doc.get("kept")) and not doc.get("archived"), **extra})
 
     def _handle_chat_reply_preview(self, raw_id: str) -> None:
         """GET /chats/<id>/reply-preview — to whom a reply in this mail

@@ -730,10 +730,13 @@ class ChatStateStore:
             "binned_at": None,
             # Whose turn (issue #505): the user put a chat that waits on the
             # other side back on the Desk (any unarchive). It stays there
-            # while it waits, its answer-by (`expect_by`) untouched; putting
-            # it away again (Shelf, mute, Bin), an answer or a new message of
-            # the user's ends this, and it waits on the Shelf until that same
-            # answer-by as before.
+            # while it waits, its answer-by (`expect_by`) untouched. Shelving
+            # it again only ends this — it waits on the Shelf and comes back
+            # at that same answer-by; the Shelf is where a waiting chat lives,
+            # so shelving never ends a wait. Mute, Bin, an answer or a new
+            # message of the user's end the keeping too.
+            # A stamp (when it was kept) or False: a message of the user's
+            # sent after it — from any device — is a new wait, not kept.
             "kept": False,
             # The user's mark: the chat sorts above the rest of its list.
             # Independent of the two above — muting, restoring and an arrival
@@ -2063,10 +2066,11 @@ class ChatStateStore:
         (:meth:`note_turn_done` ``epoch``).
 
         ``kept``: the chat stays on the Desk while it waits on the other
-        side (see the field). Any unarchive sets it, putting the chat away
-        (archived, muted, binned) clears it; ``kept=False`` alone sends a
-        waiting chat back to the Shelf without archiving it, so it returns
-        at its answer-by as before.
+        side (see the field); the Desk button on a waiting chat sends it with
+        the unarchive. Shelving a kept chat
+        (``archived=True``, or ``kept=False``) only clears it — the chat is
+        not archived, so it waits on the Shelf and comes back at its
+        answer-by; muting or binning clears it and puts the chat away.
 
         ``placed``: a rule made this move (chat_rules.placement), noted as
         ``placed_by_rule`` in the same write. Any other change of the place
@@ -2074,6 +2078,12 @@ class ChatStateStore:
         where the rule put it on the rule's account."""
         with self._lock:
             doc = self._read(chat_id)
+            if archived and not muted and not binned and doc.get("kept") \
+                    and not doc.get("archived") and not doc.get("binned_at"):
+                # Shelving a chat kept on the Desk while it waits (only the
+                # Desk button on a waiting chat keeps one): back to waiting
+                # — on the Shelf, back at its answer-by — not archived.
+                archived, kept = None, False
             if archived is not None or muted is not None or binned is not None:
                 doc["placed_by_rule"] = dict(placed) if placed else None
             if archived is not None:
@@ -2101,10 +2111,8 @@ class ChatStateStore:
                 doc["binned_at"] = None
             if archived or muted or binned:
                 doc["kept"] = False
-            elif archived is False:
-                doc["kept"] = True
             if kept is not None:
-                doc["kept"] = bool(kept)
+                doc["kept"] = _now_iso() if kept else False
             self._write(doc)
             return doc
 

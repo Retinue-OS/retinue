@@ -657,13 +657,14 @@ def test_chat_list_filter_facts(base, wg):
         # One-to-one messenger chats: protected from a delete proposal
         # (issue #505) even with nobody in the book and no reply.
         assert rows[cid]["protected"] is (not rows[cid]["group"]), rows[cid]
-    # Protected: a person — 1:1 messenger, participated, or in the book. A
-    # mail thread or group nobody took part in, with nobody known, is not.
+    # Protected: a person — 1:1 messenger, or participated. A mail thread or
+    # group nobody took part in is not, address book or not.
     assert wg._chat_protected({"channel": "signal", "group": False}) is True
     assert wg._chat_protected({"channel": "signal", "group": True}) is False
     assert wg._chat_protected({"channel": "email", "group": False}) is False
     assert wg._chat_protected({"channel": "email", "participated": True}) is True
-    assert wg._chat_protected({"channel": "email", "in_contacts": True}) is True
+    assert wg._chat_protected({"channel": "email", "in_contacts": True}) is False, \
+        "a contact entry alone protects nothing"
     assert {"id", "name", "label", "admits_all"} <= set(body["focus"]), body["focus"]
     assert body["focus"]["admits_all"] is False
 
@@ -2664,21 +2665,29 @@ def test_whose_turn(base, wg):
     # ({kept: false}) waits again until that same date.
     flags = "/chats/" + _quote(cid) + "/flags"
     by = wg._CHAT_STATE.get(cid)["expect_by"]
-    status, body = _http(base, "POST", flags, {"archived": False, "muted": False, "binned": False})
+    status, body = _http(base, "POST", flags, {"archived": False, "muted": False, "binned": False,
+                                               "kept": True})
     assert status == 200 and body["kept"] is True, body
     doc = wg._CHAT_STATE.get(cid)
-    assert doc["expect_by"] == by and doc["kept"] is True, doc
-    fields = wg._chat_waiting_fields(doc, "read", {"direction": "out", "ts": "2026-12-01T10:00:00Z"})
+    assert doc["expect_by"] == by and doc["kept"], doc
+    out_before = {"direction": "out", "ts": "2026-12-01T10:00:00Z"}
+    fields = wg._chat_waiting_fields(doc, "read", out_before)
     assert fields["waiting"] is False and fields["kept"] is True and fields["no_answer"] is False, fields
-    status, body = _http(base, "POST", flags, {"kept": False})
-    assert status == 200 and body["kept"] is False and body["archived"] is False, body
-    doc = wg._CHAT_STATE.get(cid)
-    assert doc["expect_by"] == by, "the answer-by stays"
-    assert wg._chat_waiting_fields(doc, "read", {"direction": "out", "ts": "2026-12-01T10:00:00Z"})["waiting"] is True
-    _http(base, "POST", flags, {"archived": False})
-    status, body = _http(base, "POST", flags, {"archived": True})
-    assert body["kept"] is False, "put away: no longer kept"
-    _http(base, "POST", flags, {"archived": False})
+    # A message of the user's sent after the keeping (any device): a new wait.
+    later = {"direction": "out", "ts": "2099-01-01T10:00:00Z"}
+    assert wg._chat_waiting_fields(doc, "read", later)["waiting"] is True
+    # Shelf on a kept chat — {kept: false} or the plain archive — is the
+    # Shelf a waiting chat lives on: not archived, waiting until the same date.
+    for shelve in ({"kept": False}, {"archived": True}):
+        status, body = _http(base, "POST", flags, shelve)
+        assert status == 200 and body["kept"] is False and body["archived"] is False, (shelve, body)
+        doc = wg._CHAT_STATE.get(cid)
+        assert doc["expect_by"] == by, "the answer-by stays"
+        assert wg._chat_waiting_fields(doc, "read", out_before)["waiting"] is True
+        _http(base, "POST", flags, {"archived": False, "kept": True})
+    status, body = _http(base, "POST", flags, {"muted": True})
+    assert body["kept"] is False and body["muted"] is True, "muted: no longer kept"
+    _http(base, "POST", flags, {"archived": False, "muted": False})
     status, body = _http(base, "POST", expect, {"days": None})
     assert status == 200 and body["expect_by"] is None, body
     _http(base, "POST", expect, {"days": 1})

@@ -38,8 +38,9 @@ for the Shelf* and *Proposed for the Bin*):
              where it is kept for a grace period — nothing is erased
 
 **Protected chats** (issue #505): a chat with a person — a one-to-one
-messenger chat, a chat the user has written in, a chat with somebody in the
-address book — is never proposed for deletion, whatever a model answered.
+messenger chat or a chat the user has written in — is never proposed for
+deletion (a contact entry alone protects nothing: which people are never to
+be binned is the user's instruction or rule), whatever a model answered.
 Deleting a chat erases its whole history, not the message that was judged;
 for such a chat the most a sorting may propose is *archive* (``guard``). The
 user's own press still deletes anything.

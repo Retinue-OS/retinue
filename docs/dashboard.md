@@ -1372,11 +1372,12 @@ What else to know:
   finger would be easier.
 - **A chat waiting on the other side** (whose turn, below) is on the Shelf
   without being archived. Its Desk button keeps it on the Desk while it
-  waits (`kept` on the chat), its answer-by untouched; Shelf on a kept chat
-  only ends the keeping (`{kept: false}`), so it waits on the Shelf again and
-  comes back at that same answer-by. Putting it away (Shelf on an unkept
-  chat, mute, Bin), an answer, or a new message of the user's ends the
-  keeping. A starred one stays on the Desk.
+  waits (`kept` on the chat, a stamp), its answer-by untouched. Shelf puts
+  it back where a waiting chat lives: the keeping ends (`{kept: false}`, and
+  the plain archive does the same on a kept chat), it is not archived, and it
+  comes back at that same answer-by. Only an answer ends the wait; a new
+  message of the user's (from any device) starts a new one; mute and Bin end
+  the keeping and put it away. A starred one stays on the Desk.
 - **A chat's companion thread** goes with its chat (its Bin answers 409):
   it carries no place buttons, in the chat page's pane as on its own.
 - The chat page's ⋮ keeps *Attention details*, **Mute**, **Spam** (mail
@@ -1397,8 +1398,9 @@ same origin). An answer ends the wait — it is unread, on the Desk — and
 clears the date, and so does a new message of the user's; a date that passes
 with no answer brings the chat back to the Desk, under *Needs you*, the row
 saying none came (`no_answer`). Brought to the Desk by hand while it waits
-(any unarchive), a chat is `kept` there: `waiting` is false, `expect_by` stays,
-and `POST /chats/<id>/flags {kept: false}` sends it back to waiting.
+(its Desk button: `{archived: false, kept: true}`), a chat is `kept` there: `waiting` is false, `expect_by` stays,
+and Shelf (`{kept: false}`, or `{archived: true}` on a kept chat) sends it back
+to waiting — shelving never ends a wait.
 `waiting` is a word beside `list_group`, which
 stays `read`; the payload's `waiting` counts them. Not yet: such chats on the
 home list's *Waiting on others*.
