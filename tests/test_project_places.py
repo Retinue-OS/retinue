@@ -197,7 +197,17 @@ def test_agent_self_review(tmp: Path):
     check("a binned one is not (whatever the converter mapped)",
           asr.keep_row(row("binned", "binned_at: 2026-12-10\n"), TODAY), False)
     check("an unreadable file is kept", asr.keep_row({"g": "file:ops/missing.md"}, TODAY), True)
-    check("the store filters shelvedAt too", "kb:shelvedAt" in asr.QUERY, True)
+    # The store does not filter shelved projects out: one whose date has come
+    # is reviewed before recurring-projects clears its shelved_at.
+    check("the store leaves shelved projects to the file", "kb:shelvedAt" in asr.QUERY, False)
+    check("the store filters binned ones", "kb:binnedAt" in asr.QUERY, True)
+    # The graph base is the configured one, not a hardcoded "file:".
+    asr.GRAPH_BASE = "https://example.org/graph/"
+    check("a configured graph base is read",
+          asr.keep_row({"g": "https://example.org/graph/ops/shelved.md"}, TODAY), False)
+    check("a graph outside it is kept (the store's filters apply)",
+          asr.keep_row({"g": "file:ops/shelved.md"}, TODAY), True)
+    asr.GRAPH_BASE = "file:"
 
 
 def test_recurring_projects(tmp: Path):

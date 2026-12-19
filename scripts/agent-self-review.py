@@ -39,6 +39,9 @@ import project_places  # noqa: E402
 KB = "https://w3id.org/retinue/kb#"
 ENDPOINT = os.environ.get("SPARQL_ENDPOINT_LIFE", "http://qlever-life:7001")
 CHAMBERS_ROOT = Path(os.environ.get("CHAMBERS_ROOT", "/workspace/chambers"))
+# The prefix of every chamber file's named graph in the life store, as the
+# web gateway reads it (QLEVER_GRAPH_BASE, default ``file:``).
+GRAPH_BASE = os.environ.get("QLEVER_GRAPH_BASE", "file:")
 # Self-review is supervision — an Ara senior job — so the frontier tier wins
 # when the deployment declares one (docs/model-routing.md).
 CLAUDE_MODEL = (
@@ -55,9 +58,13 @@ PERMISSION_MODE = os.environ.get("CLAUDE_PERMISSION_MODE", "acceptEdits")
 #
 # A project the user put on the Shelf (`shelved_at`, issue #505) is theirs to
 # take back, so it is not swept either — until its date brings it back to the
-# Desk (project_places.place_of). The store filter is the fast half; the
-# file, read for every row (keep_row), is the authority, since a chamber's own
-# converter need not map `shelved_at` or `binned_at`.
+# Desk (project_places.shelf_return), which may be before recurring-projects.py
+# has cleared `shelved_at`. That date (a cadence, or `expected_by` less
+# `remind_before`) is the file's to tell, so the store does not filter
+# shelved projects out: the file, read for every row (keep_row), decides,
+# and is the authority anyway, since a chamber's own converter need not map
+# `shelved_at` or `binned_at`. A binned project never comes back by itself:
+# the store filter on `binnedAt` is the fast half of the same answer.
 QUERY = f"""
 PREFIX kb: <{KB}>
 SELECT ?project ?g ?actor ?actorName ?title ?nextAction ?waitingSince WHERE {{
@@ -70,7 +77,6 @@ SELECT ?project ?g ?actor ?actorName ?title ?nextAction ?waitingSince WHERE {{
     FILTER NOT EXISTS {{ ?project kb:resolved true }}
     FILTER NOT EXISTS {{ ?project kb:paused true }}
     FILTER NOT EXISTS {{ ?project kb:binnedAt ?binned }}
-    FILTER NOT EXISTS {{ ?project kb:shelvedAt ?shelved }}
   }}
   ?actor a kb:AiAgent .
   OPTIONAL {{ ?actor kb:name ?actorName }}
@@ -103,10 +109,14 @@ def keep_row(row: dict, today: dt.date | None = None) -> bool:
     (project_places.place_of). A file that cannot be read is kept — the
     store's own filters already applied."""
     graph = row.get("g") or ""
-    if not graph.startswith("file:"):
+    if not GRAPH_BASE or not graph.startswith(GRAPH_BASE):
+        return True
+    base = CHAMBERS_ROOT.resolve()
+    path = (base / graph[len(GRAPH_BASE):].lstrip("/")).resolve()
+    if base not in path.parents:
         return True
     try:
-        text = (CHAMBERS_ROOT / graph[len("file:"):]).read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return True
     fm = project_places.read_frontmatter(text)
