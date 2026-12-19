@@ -1371,9 +1371,11 @@ What else to know:
   multi-select still offer no Bin for a starred row, where a slip of the
   finger would be easier.
 - **A chat waiting on the other side** (whose turn, below) is on the Shelf
-  without being archived; its Desk button is disabled — an answer, or its
-  answer-by passing, brings it back — while Shelf (archiving it) and Bin
-  work. A starred one stays on the Desk.
+  without being archived. Its Desk button ends the wait at once (`POST
+  /chats/<id>/expect {days: 0}`: the answer-by becomes now), so the chat is
+  back on the Desk as one whose answer did not come — under *Needs you*, the
+  user's turn again; Shelf (archiving it) and Bin work as everywhere. A
+  starred one stays on the Desk.
 - **A chat's companion thread** goes with its chat (its Bin answers 409):
   it carries no place buttons, in the chat page's pane as on its own.
 - The chat page's ⋮ keeps *Attention details*, **Mute**, **Spam** (mail
@@ -1389,7 +1391,8 @@ one whose newest message is the user's own waits on the other side
 (`waiting`, with `waiting_since`) and is on the Shelf, its row saying since
 when. Under the composer, while the user's message is the newest, the chat
 page offers **Expect an answer within 1 · 4 · 7 days** (`POST
-/chats/<id>/expect {days|null}` sets the chat's `expect_by`; the user's act,
+/chats/<id>/expect {days|null}` sets the chat's `expect_by`, `days: 0` ending
+the wait now — the header's Desk button; the user's act,
 same origin). An answer ends the wait — it is unread, on the Desk — and
 clears the date, and so does a new message of the user's; a date that passes
 with no answer brings the chat back to the Desk, under *Needs you*, the row

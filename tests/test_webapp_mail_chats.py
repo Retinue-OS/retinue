@@ -1223,10 +1223,18 @@ await ok('the chat page\'s header: Desk · Shelf · Bin, the current one marked 
   const st = await open({ starred: true });
   assert.ok(/data-place-to="bin"[^>]*\(unstars it\)/.test(st._placeHtml()), st._placeHtml());
   assert.ok(!placeOf(st._placeHtml()).bin.disabled);
-  // Waiting on the other side: on the Shelf, not archived — no Desk from here.
+  // Waiting on the other side: on the Shelf, not archived — Desk ends the
+  // wait (an answer-by of now), the user's turn again, on the Desk.
   const w = await open({ waiting: true });
   p = placeOf(w._placeHtml());
-  assert.ok(p.shelf.current && p.desk.disabled && !p.bin.disabled, JSON.stringify(p));
+  assert.ok(p.shelf.current && !p.desk.disabled && !p.bin.disabled, JSON.stringify(p));
+  const unwaiting = w._moveTo('desk');
+  const ex = take((x) => x.method === 'POST', 'stop waiting');
+  assert.equal(ex.url, `/chats/${ENC}/expect`);
+  assert.deepEqual(ex.body, { days: 0 });
+  ex.answer({ id: ID, expect_by: '2026-12-14T10:00:00Z', list_group: 'read' });
+  await unwaiting;
+  assert.ok(placeOf(w._placeHtml()).desk.current, w._placeHtml());
   // Bin: one tap, the flag, back to the list.
   replaced.length = 0;
   const binning = el._moveTo('bin');

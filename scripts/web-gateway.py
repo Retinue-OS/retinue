@@ -23980,7 +23980,9 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_chat_expect(self, raw_id: str) -> None:
         """Expect an answer within N days (issue #505): body {days} (1 to
         CHAT_EXPECT_MAX_DAYS) sets the chat's ``expect_by`` that many days
-        from now; {days: null} clears it. While the user's own message is the
+        from now; {days: 0} ends the wait at once (the chat page's Desk
+        button on a waiting chat: back on the Desk, the user's turn);
+        {days: null} clears it. While the user's own message is the
         newest, the chat waits on the Shelf; once ``expect_by`` passes with no
         answer, it is back on the Desk, the row saying none came. A reply
         ends the wait whatever was expected. The user's act, same origin.
@@ -23996,8 +23998,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         days = payload.get("days")
         if days is not None and (isinstance(days, bool) or not isinstance(days, (int, float))
-                                 or not 0 < days <= CHAT_EXPECT_MAX_DAYS):
-            self._send_json(400, {"error": f"days must be 1 to {CHAT_EXPECT_MAX_DAYS}, or null"})
+                                 or not 0 <= days <= CHAT_EXPECT_MAX_DAYS):
+            self._send_json(400, {"error": f"days must be 0 to {CHAT_EXPECT_MAX_DAYS}, or null"})
             return
         when = None if days is None else (datetime.now(timezone.utc) + timedelta(days=days)) \
             .isoformat(timespec="seconds").replace("+00:00", "Z")

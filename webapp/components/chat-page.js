@@ -3278,8 +3278,9 @@ class RetinueChatPage extends HTMLElement {
   // (place-buttons.js, the same group a thread with Ara and a project carry).
   // The current place's button is marked and does nothing. A chat waiting on
   // the other side (whose turn, isWaiting) is on the Shelf without being
-  // archived: its Desk button is off — an answer, or the answer-by passing,
-  // brings it back — but Bin still works. A starred chat stays on the Desk
+  // archived: its Desk button ends the wait at once (POST /chats/<id>/expect
+  // {days: 0}, an answer-by of now), so the chat is back on the Desk as one
+  // whose answer did not come — the user's turn again. A starred chat stays on the Desk
   // while it waits, as the list has it. Binning a starred chat unstars it
   // (the server's rule, chat_state.set_flags; a thread's is the same).
   _place() {
@@ -3289,16 +3290,21 @@ class RetinueChatPage extends HTMLElement {
     return isWaiting(c) && !c.starred ? 'shelf' : 'desk';
   }
 
+  // On the Shelf only because it waits on the other side (not archived).
+  _waitingOnly() {
+    const c = this._chat || {};
+    return this._place() === 'shelf' && !c.archived && !c.binned_at;
+  }
+
   _placeHtml() {
     const c = this._chat || {};
     const place = this._place();
-    const waiting = place === 'shelf' && !c.archived && !c.binned_at;
+    const waiting = this._waitingOnly();
     const shred = c.shred_at ? ` until ${String(c.shred_at).slice(0, 10)}` : '';
     return placeButtonsHtml(place, {
       label: 'Place of this chat',
-      disabled: waiting ? ['desk'] : [],
       titles: {
-        desk: waiting ? 'Waiting on the other side: back on the Desk when they answer'
+        desk: waiting ? 'Stop waiting for their answer: back on the Desk now'
           : (c.binned_at ? 'Out of the Bin, back on the Desk' : 'Back on the Desk (unmuted)'),
         shelf: c.binned_at ? 'Out of the Bin, onto the Shelf'
           : 'Onto the Shelf: comes back when a message arrives, unless muted',
@@ -3506,6 +3512,7 @@ class RetinueChatPage extends HTMLElement {
   // Desk or Shelf it stays, its buttons showing the new place.
   async _moveTo(place) {
     if (!this._chat || this._acting || place === this._place()) return;
+    if (place === 'desk' && this._waitingOnly()) { await this._stopWaiting(); return; }
     const body = place === 'bin' ? { binned: true }
       : place === 'shelf' ? { archived: true, binned: false }
       : place === 'desk' ? { binned: false, archived: false, muted: false } : null;
@@ -5274,6 +5281,41 @@ class RetinueChatPage extends HTMLElement {
     } catch (_err) {
       this._showNote('Offline: the expected answer was not set.', 'chat');
     }
+  }
+
+  // The Desk button on a chat that only waits on the other side: its
+  // answer-by becomes now, so the wait is over and the chat is the user's
+  // turn again, on the Desk (under Needs you on the list).
+  async _stopWaiting() {
+    this._toggleMenu(false);
+    this._acting = true;
+    try {
+      let res;
+      try {
+        res = await fetch(`/chats/${encodeURIComponent(this._id)}/expect`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ days: 0 }),
+        });
+      } catch (_e) {
+        this._showNote('Not moved: the dashboard could not be reached.');
+        return;
+      }
+      const doc = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        this._showNote(`Not moved to the Desk: ${esc(doc.error || `The server answered ${res.status}.`)}`);
+        return;
+      }
+      if (this._chat) {
+        this._chat.expect_by = doc.expect_by || null;
+        this._chat.waiting = false;
+        this._chat.no_answer = true;
+        if (doc.list_group) this._chat.list_group = doc.list_group;
+      }
+    } finally {
+      this._acting = false;
+    }
+    this._refreshExpect();
+    this._refreshActionsUi();
+    this._refreshFlagsUi();
   }
 
   _refreshExpect() {
