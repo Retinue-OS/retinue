@@ -728,6 +728,13 @@ class ChatStateStore:
             # and the lists follow the archive — and is kept whole until the
             # grace period ends, when the Shredder erases it.
             "binned_at": None,
+            # Whose turn (issue #505): the user put a chat that waits on the
+            # other side back on the Desk (any unarchive). It stays there
+            # while it waits, its answer-by (`expect_by`) untouched; putting
+            # it away again (Shelf, mute, Bin), an answer or a new message of
+            # the user's ends this, and it waits on the Shelf until that same
+            # answer-by as before.
+            "kept": False,
             # The user's mark: the chat sorts above the rest of its list.
             # Independent of the two above — muting, restoring and an arrival
             # all leave it as it is.
@@ -1454,11 +1461,16 @@ class ChatStateStore:
             self._write(doc)
             return doc
 
-    def set_expect_by(self, chat_id: str, when: str | None) -> dict:
-        """Set — or clear, with None — when an answer is expected by."""
+    def set_expect_by(self, chat_id: str, when: str | None, *,
+                      new_wait: bool = False) -> dict:
+        """Set — or clear, with None — when an answer is expected by.
+        ``new_wait``: the user wrote again, a wait of its own — the Desk the
+        last one was kept on (``kept``) does not carry over."""
         with self._lock:
             doc = self._read(chat_id)
             doc["expect_by"] = when or None
+            if new_wait:
+                doc["kept"] = False
             self._write(doc)
             return doc
 
@@ -1846,8 +1858,10 @@ class ChatStateStore:
             if (iso_z(now) < stamp <= iso_z(now + READ_SKEW_SECONDS)
                     and stamp > (doc.get("inbound_ahead") or "")):
                 doc["inbound_ahead"] = stamp
-            # An answer came: whatever was expected of it is met (issue #505).
+            # An answer came: whatever was expected of it is met (issue #505),
+            # and the wait the user kept on the Desk is over.
             doc["expect_by"] = None
+            doc["kept"] = False
             self._write(doc)
             return doc, had_unread, True
 
@@ -2017,7 +2031,7 @@ class ChatStateStore:
 
     def set_flags(self, chat_id: str, *, archived: bool | None = None,
                   muted: bool | None = None, starred: bool | None = None,
-                  binned: bool | None = None,
+                  binned: bool | None = None, kept: bool | None = None,
                   forget_asked: bool = False,
                   placed: dict | None = None) -> dict:
         """Set a chat's user-facing flags, which say where the user wants
@@ -2047,6 +2061,12 @@ class ChatStateStore:
         archives between the two. And ``asked_epoch`` moves on, so a turn
         that asked before it notes no ask when it completes
         (:meth:`note_turn_done` ``epoch``).
+
+        ``kept``: the chat stays on the Desk while it waits on the other
+        side (see the field). Any unarchive sets it, putting the chat away
+        (archived, muted, binned) clears it; ``kept=False`` alone sends a
+        waiting chat back to the Shelf without archiving it, so it returns
+        at its answer-by as before.
 
         ``placed``: a rule made this move (chat_rules.placement), noted as
         ``placed_by_rule`` in the same write. Any other change of the place
@@ -2079,6 +2099,12 @@ class ChatStateStore:
                     doc["binned_at"] = None
             elif archived is False:
                 doc["binned_at"] = None
+            if archived or muted or binned:
+                doc["kept"] = False
+            elif archived is False:
+                doc["kept"] = True
+            if kept is not None:
+                doc["kept"] = bool(kept)
             self._write(doc)
             return doc
 

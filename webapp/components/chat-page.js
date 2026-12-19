@@ -2364,7 +2364,7 @@ class RetinueChatPage extends HTMLElement {
       if (changed) shelf.observe(this._shelfKey(), { unread: this._unreadCount() });
       changed = changed || moved;
     }
-    const flags = ['archived', 'muted', 'starred'];
+    const flags = ['archived', 'muted', 'starred', 'kept'];
     // The place moved elsewhere: in or out of the Bin, or whose turn it is.
     const binMoved = ('binned_at' in s && !!s.binned_at !== !!c.binned_at)
       || ('waiting' in s && s.waiting !== c.waiting);
@@ -3278,8 +3278,10 @@ class RetinueChatPage extends HTMLElement {
   // (place-buttons.js, the same group a thread with Ara and a project carry).
   // The current place's button is marked and does nothing. A chat waiting on
   // the other side (whose turn, isWaiting) is on the Shelf without being
-  // archived: its Desk button is off — an answer, or the answer-by passing,
-  // brings it back — but Bin still works. A starred chat stays on the Desk
+  // archived. Its Desk button keeps it on the Desk (`kept`, the server's)
+  // while leaving its answer-by as it was; Shelf on such a kept chat only
+  // ends the keeping ({kept: false}), so it waits again — on the Shelf, back
+  // on the Desk at the same answer-by — rather than being archived. A starred chat stays on the Desk
   // while it waits, as the list has it. Binning a starred chat unstars it
   // (the server's rule, chat_state.set_flags; a thread's is the same).
   _place() {
@@ -3294,13 +3296,14 @@ class RetinueChatPage extends HTMLElement {
     const place = this._place();
     const waiting = place === 'shelf' && !c.archived && !c.binned_at;
     const shred = c.shred_at ? ` until ${String(c.shred_at).slice(0, 10)}` : '';
+    const by = c.expect_by ? ` (still expected by ${String(c.expect_by).slice(0, 10)})` : '';
     return placeButtonsHtml(place, {
       label: 'Place of this chat',
-      disabled: waiting ? ['desk'] : [],
       titles: {
-        desk: waiting ? 'Waiting on the other side: back on the Desk when they answer'
+        desk: waiting ? `Back on the Desk while you wait for their answer${by}`
           : (c.binned_at ? 'Out of the Bin, back on the Desk' : 'Back on the Desk (unmuted)'),
-        shelf: c.binned_at ? 'Out of the Bin, onto the Shelf'
+        shelf: c.kept ? `Back to waiting on the Shelf${by}`
+          : c.binned_at ? 'Out of the Bin, onto the Shelf'
           : 'Onto the Shelf: comes back when a message arrives, unless muted',
         bin: `Into the Bin: kept and restorable${shred}, then shredded${c.starred ? ' (unstars it)' : ''}`,
       },
@@ -3506,7 +3509,9 @@ class RetinueChatPage extends HTMLElement {
   // Desk or Shelf it stays, its buttons showing the new place.
   async _moveTo(place) {
     if (!this._chat || this._acting || place === this._place()) return;
+    const c0 = this._chat;
     const body = place === 'bin' ? { binned: true }
+      : place === 'shelf' && c0.kept && !c0.archived && !c0.binned_at ? { kept: false }
       : place === 'shelf' ? { archived: true, binned: false }
       : place === 'desk' ? { binned: false, archived: false, muted: false } : null;
     if (!body) return;
@@ -3534,6 +3539,14 @@ class RetinueChatPage extends HTMLElement {
         this._chat.archived = !!out.archived; this._chat.muted = !!out.muted;
         this._chat.starred = !!out.starred; this._chat.binned_at = out.binned_at || null;
         if ('shred_at' in out) this._chat.shred_at = out.shred_at;
+        // Whose turn: Desk keeps a waiting chat there; {kept: false} sends
+        // it back to waiting (until the answer-by, if one is set and ahead).
+        // A kept chat was due to wait, so it waits again unless its
+        // answer-by passed meanwhile; the next poll has the server's word.
+        const by = this._chat.expect_by ? Date.parse(this._chat.expect_by) : NaN;
+        if (place === 'desk' && this._chat.waiting) { this._chat.kept = true; this._chat.waiting = false; }
+        else if ('kept' in body) { this._chat.kept = false; this._chat.waiting = !(by <= Date.now()); }
+        else if (place !== 'desk') this._chat.kept = false;
       }
       if (place === 'bin') {
         shelf.muted(this._shelfKey());

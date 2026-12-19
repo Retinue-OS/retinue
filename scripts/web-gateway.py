@@ -11313,12 +11313,17 @@ def _chat_waiting_fields(doc: dict, group: str, last: dict | None) -> dict:
     last = last or {}
     out_last = last.get("direction") == "out"
     expect = doc.get("expect_by") or None
-    waiting = _chat_waiting(group, out_last, expect)
+    due = _chat_waiting(group, out_last, expect)
+    # Kept on the Desk by the user (chat_state `kept`): not on the Shelf,
+    # its answer-by untouched — shelved again, it waits until that date.
+    kept = bool(due and doc.get("kept"))
+    waiting = due and not kept
     return {
         "waiting": waiting,
         "waiting_since": (last.get("ts") or None) if waiting else None,
         "expect_by": expect if out_last else None,
-        "no_answer": bool(out_last and expect and group == "read" and not waiting),
+        "kept": kept,
+        "no_answer": bool(out_last and expect and group == "read" and not due),
     }
 
 
@@ -16234,14 +16239,14 @@ def _read_chat_flags(payload: dict) -> dict[str, bool]:
     """The flags a request body names: ``{archived?, muted?, starred?}``,
     each a boolean, at least one. Raises ValueError with what is wrong."""
     flags: dict[str, bool] = {}
-    for name in ("archived", "muted", "starred", "binned"):
+    for name in ("archived", "muted", "starred", "binned", "kept"):
         if name not in payload:
             continue
         if not isinstance(payload[name], bool):
             raise ValueError(f"{name} must be a boolean")
         flags[name] = payload[name]
     if not flags:
-        raise ValueError("archived, muted, starred and/or binned (boolean) is required")
+        raise ValueError("archived, muted, starred, binned and/or kept (boolean) is required")
     return flags
 
 
@@ -23099,7 +23104,8 @@ class Handler(BaseHTTPRequestHandler):
                               "archived": bool(doc.get("archived")),
                               "muted": bool(doc.get("muted")),
                               "starred": bool(doc.get("starred")),
-                              "binned_at": doc.get("binned_at") or None})
+                              "binned_at": doc.get("binned_at") or None,
+                              "kept": bool(doc.get("kept"))})
 
     def _handle_chat_rules_post(self, internal, preview, rule_id, action) -> None:
         """The user's rules (docs/chat-rules.md):
@@ -24380,7 +24386,7 @@ class Handler(BaseHTTPRequestHandler):
         _CHAT_STATE.advance_last_read(chat_id, ts, everything=True, seen=seen)
         # Whose turn (issue #505): a new message of the user's is a new wait;
         # by when an answer is expected is asked of it afresh.
-        _CHAT_STATE.set_expect_by(chat_id, None)
+        _CHAT_STATE.set_expect_by(chat_id, None, new_wait=True)
         # The reply is what the chat waited for: its attention item is handled.
         _attention_mark(f"chat:{chat_id}", "done", "replied")
         # And the mailbox follows the chat: a reply reads the thread there

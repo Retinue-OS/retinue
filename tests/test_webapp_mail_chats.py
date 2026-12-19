@@ -1223,10 +1223,25 @@ await ok('the chat page\'s header: Desk · Shelf · Bin, the current one marked 
   const st = await open({ starred: true });
   assert.ok(/data-place-to="bin"[^>]*\(unstars it\)/.test(st._placeHtml()), st._placeHtml());
   assert.ok(!placeOf(st._placeHtml()).bin.disabled);
-  // Waiting on the other side: on the Shelf, not archived — no Desk from here.
-  const w = await open({ waiting: true });
+  // Waiting on the other side: on the Shelf, not archived. Desk keeps it
+  // there (its answer-by untouched); Shelf then only ends the keeping.
+  const w = await open({ waiting: true, expect_by: '2099-01-10T10:00:00Z' });
   p = placeOf(w._placeHtml());
-  assert.ok(p.shelf.current && p.desk.disabled && !p.bin.disabled, JSON.stringify(p));
+  assert.ok(p.shelf.current && !p.desk.disabled && !p.bin.disabled, JSON.stringify(p));
+  const keeping = w._moveTo('desk');
+  let kf = take((x) => x.method === 'POST', 'keep on the Desk');
+  assert.equal(kf.url, `/chats/${ENC}/flags`);
+  assert.deepEqual(kf.body, { binned: false, archived: false, muted: false });
+  kf.answer({ archived: false, muted: false, starred: false, binned_at: null, kept: true });
+  await keeping;
+  assert.ok(placeOf(w._placeHtml()).desk.current, w._placeHtml());
+  assert.equal(w._chat.expect_by, '2099-01-10T10:00:00Z', 'the answer-by stays');
+  const rewait = w._moveTo('shelf');
+  kf = take((x) => x.method === 'POST', 'back to waiting');
+  assert.deepEqual(kf.body, { kept: false }, 'not archived: it waits again');
+  kf.answer({ archived: false, muted: false, starred: false, binned_at: null, kept: false });
+  await rewait;
+  assert.ok(placeOf(w._placeHtml()).shelf.current, w._placeHtml());
   // Bin: one tap, the flag, back to the list.
   replaced.length = 0;
   const binning = el._moveTo('bin');

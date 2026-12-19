@@ -2638,11 +2638,11 @@ def test_whose_turn(base, wg):
     f = wg._chat_waiting_fields
     last = {"direction": "out", "ts": "2026-12-01T10:00:00Z"}
     assert f({"expect_by": soon}, "read", last) == \
-        {"waiting": True, "waiting_since": "2026-12-01T10:00:00Z", "expect_by": soon, "no_answer": False}
+        {"waiting": True, "waiting_since": "2026-12-01T10:00:00Z", "expect_by": soon, "kept": False, "no_answer": False}
     late = f({"expect_by": past}, "read", last)
     assert late["waiting"] is False and late["no_answer"] is True, late
     assert f({"expect_by": past}, "read", {"direction": "in"}) == \
-        {"waiting": False, "waiting_since": None, "expect_by": None, "no_answer": False}
+        {"waiting": False, "waiting_since": None, "expect_by": None, "kept": False, "no_answer": False}
 
     rail = "/internal/chats/inbound"
     key = "+41790007777"
@@ -2660,6 +2660,25 @@ def test_whose_turn(base, wg):
     due = datetime.fromisoformat(body["expect_by"].replace("Z", "+00:00"))
     assert timedelta(days=3, hours=23) < due - now < timedelta(days=4, hours=1), due
     assert wg._CHAT_STATE.get(cid)["expect_by"] == body["expect_by"]
+    # Desk while it waits: kept there, the answer-by untouched; Shelf
+    # ({kept: false}) waits again until that same date.
+    flags = "/chats/" + _quote(cid) + "/flags"
+    by = wg._CHAT_STATE.get(cid)["expect_by"]
+    status, body = _http(base, "POST", flags, {"archived": False, "muted": False, "binned": False})
+    assert status == 200 and body["kept"] is True, body
+    doc = wg._CHAT_STATE.get(cid)
+    assert doc["expect_by"] == by and doc["kept"] is True, doc
+    fields = wg._chat_waiting_fields(doc, "read", {"direction": "out", "ts": "2026-12-01T10:00:00Z"})
+    assert fields["waiting"] is False and fields["kept"] is True and fields["no_answer"] is False, fields
+    status, body = _http(base, "POST", flags, {"kept": False})
+    assert status == 200 and body["kept"] is False and body["archived"] is False, body
+    doc = wg._CHAT_STATE.get(cid)
+    assert doc["expect_by"] == by, "the answer-by stays"
+    assert wg._chat_waiting_fields(doc, "read", {"direction": "out", "ts": "2026-12-01T10:00:00Z"})["waiting"] is True
+    _http(base, "POST", flags, {"archived": False})
+    status, body = _http(base, "POST", flags, {"archived": True})
+    assert body["kept"] is False, "put away: no longer kept"
+    _http(base, "POST", flags, {"archived": False})
     status, body = _http(base, "POST", expect, {"days": None})
     assert status == 200 and body["expect_by"] is None, body
     _http(base, "POST", expect, {"days": 1})
@@ -2667,6 +2686,7 @@ def test_whose_turn(base, wg):
     assert status == 403, "the user's act, same origin"
     _http(base, "POST", rail, dict(event, message_id="t2", text="answer"))
     assert wg._CHAT_STATE.get(cid)["expect_by"] is None, "an answer meets what was expected"
+    assert wg._CHAT_STATE.get(cid)["kept"] is False, "an answer ends the keeping"
     wg._chats_cache_clear()
     _status, listing = _http(base, "GET", "/chats")
     assert isinstance(listing.get("waiting"), int), "the Shelf's share of the read chats"
