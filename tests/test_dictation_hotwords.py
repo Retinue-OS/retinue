@@ -151,6 +151,27 @@ def test_every_rank_gets_a_share_of_the_budget():
     assert hotwords[0] == "Aaaa", hotwords
 
 
+def test_software_names_reach_the_decoder():
+    """A coined software name ('Quillbase') is the word Whisper renders as
+    something else entirely; it sits at rank 4, behind people, organisations
+    and medications, and must still get a share of a full window."""
+    dv = _load_vocabulary()
+    for cls in ("<http://schema.org/SoftwareApplication> 4",
+                "<http://schema.org/SoftwareSourceCode> 4",
+                "<http://usefulinc.com/ns/doap#Project> 4"):
+        assert cls in dv.NAME_QUERY, cls
+    assert "<http://usefulinc.com/ns/doap#name>" in dv.NAME_QUERY
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    rows = ([(1, f"Person{a}{b}x") for a in letters for b in letters]
+            + [(2, f"Org{a}{b}x") for a in letters for b in letters]
+            + [(3, f"Drug{a}{b}x") for a in letters for b in letters]
+            + [(4, "Quillbase")])
+    dv._bindings = lambda q: _bindings(*rows)
+    names, hotwords = dv.vocabulary()
+    assert "Quillbase" in hotwords.split(), hotwords[-80:]
+    assert "Quillbase" in names, names[-5:]
+
+
 def test_name_limit_caps_the_query_result():
     dv = _load_vocabulary({"DICTATION_NAME_LIMIT": "3"})
     dv._bindings = lambda q: _bindings(*[f"Name{i}" for i in range(50)])
@@ -432,6 +453,7 @@ def main():
     test_name_limit_caps_the_query_result()
     test_a_large_store_does_not_starve_the_lower_ranks()
     test_name_limit_hands_unused_rank_shares_to_the_rest()
+    test_software_names_reach_the_decoder()
     test_name_query_covers_foaf_contacts()
     test_endpoint_comes_from_the_environment()
     test_decode_uses_the_stores_hotwords_vad_and_no_conditioning()

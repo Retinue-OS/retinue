@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The deployment's dictation vocabulary, read from the life store.
 
-The proper nouns a dictation contains — people, organisations, medications —
-are exactly the words an ASR model mangles, and they are all in the life store
+The proper nouns a dictation contains — people, organisations, medications,
+the software and projects the user works on — are exactly the words an ASR model mangles, and they are all in the life store
 already: every chamber's RDF is indexed there, so asking the store reaches a
 doctor in a care-provider list as readily as a contact entry (a regex over one
 chamber's `contacts/*.ttl` saw neither).
@@ -53,7 +53,7 @@ CACHE_TTL_EMPTY = 30.0   # a store that was unreachable deserves a retry soon
 # Share of the hotword budget per rank. Ranks are spent in order, and an unused
 # share carries forward — but no rank may eat the whole window, or in a store
 # full of people a medication name would never reach the decoder at all.
-HOTWORD_SHARES = {1: 0.55, 2: 0.2, 3: 0.25}
+HOTWORD_SHARES = {1: 0.5, 2: 0.2, 3: 0.2, 4: 0.1}
 
 # The most names read per rank. The query orders by rank and then alphabet, so
 # the hotword budget (which has its own per-rank shares) must see every rank;
@@ -74,6 +74,13 @@ SELECT DISTINCT ?rank ?name WHERE {
     (<http://schema.org/MedicalClinicOrHospital> 2)
     (<http://schema.org/Drug> 3)
     (<http://schema.org/MedicalTherapy> 3)
+    (<http://schema.org/SoftwareApplication> 4)
+    (<https://schema.org/SoftwareApplication> 4)
+    (<http://schema.org/WebApplication> 4)
+    (<http://schema.org/MobileApplication> 4)
+    (<http://schema.org/SoftwareSourceCode> 4)
+    (<https://schema.org/SoftwareSourceCode> 4)
+    (<http://usefulinc.com/ns/doap#Project> 4)
   }
   VALUES ?np {
     <http://www.w3.org/2006/vcard/ns#fn>
@@ -85,6 +92,7 @@ SELECT DISTINCT ?rank ?name WHERE {
     <http://schema.org/legalName>
     <https://w3id.org/retinue/kb#name>
     <https://w3id.org/retinue/kb#fullName>
+    <http://usefulinc.com/ns/doap#name>
   }
   ?s rdf:type ?cls ; ?np ?name .
   FILTER(isLiteral(?name))
