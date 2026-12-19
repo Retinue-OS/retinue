@@ -6,6 +6,7 @@
       "Read(**)",
       "Read(//tmp/**)",
       "Read(//root/.claude/uploads/**)",
+      "Read(//root/src/**)",
       "Edit(**)",
       "Edit(//tmp/**)",
       "Edit(//root/src/**)",
@@ -14,7 +15,8 @@
     ],
     "deny": [],
     "additionalDirectories": [
-      "/root/.claude/uploads"
+      "/root/.claude/uploads",
+      "/root/src"
     ]
   }
 }
