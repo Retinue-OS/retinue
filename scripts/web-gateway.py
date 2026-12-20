@@ -12157,10 +12157,41 @@ def _ara_thread_of(chat_id: str) -> str | None:
     return cid if _CONV_ID_RE.fullmatch(cid) else None
 
 
+def _ara_thread_in_focus(conv: dict, mode: dict | None, profile: dict | None,
+                         projects: dict | None) -> bool | None:
+    """Does the mode in force admit this thread? — the rule the home folds
+    by (attention_policy.admitted), asked of the thread as its item: its
+    declared spheres, else its project's (attention_store.thread_item), else
+    the default; the user's own thread while Ara's reply lies unread as the
+    home shows it (attention_policy.shown_anyway). None where that cannot be
+    said, as _chat_in_focus answers for a chat."""
+    if mode is None or profile is None:
+        return None
+    try:
+        item = attention_store.thread_item(conv, profile, projects)
+        return bool(attention_policy.admitted(item, mode, profile)
+                    or (item.get("own") and item.get("unread")))
+    except Exception as exc:  # noqa: BLE001 - one thread's item must not cost the list
+        print(f"[web-gateway] chat list: no focus verdict for thread {conv.get('id')} ({exc})",
+              flush=True)
+        return None
+
+
 def _ara_chat_rows() -> list[dict]:
     """Every visible thread (kind `chat`) as a ChatSummary-shaped row."""
     rows = []
-    for t in _list_convs("all", kind="chat"):
+    # The mode in force and what its admission reads, once for the list —
+    # the Chats page's mode filter is answered per row (`in_focus`), by the
+    # same rule as for a messenger chat, never assumed.
+    focus_mode, focus_profile = _chats_focus()
+    projects = _project_spheres() if focus_mode is not None else None
+    for path in sorted(CONVERSATIONS_DIR.glob("*.json")):
+        if not _CONV_ID_RE.match(path.stem):
+            continue
+        conv = _load_conv(path.stem)
+        if conv is None or (conv.get("kind") or "chat") != "chat":
+            continue
+        t = _conv_summary(conv)
         conv_unread = bool(t.get("unread"))
         binned = bool(t.get("binned_at"))
         group = _chat_list_group(bool(t.get("archived")), 1 if conv_unread else 0, binned)
@@ -12206,8 +12237,9 @@ def _ara_chat_rows() -> list[dict]:
             "waiting_since": ts if waiting else None,
             "expect_by": None,
             "no_answer": False,
-            "in_focus": True,
+            "in_focus": _ara_thread_in_focus(conv, focus_mode, focus_profile, projects),
         })
+    rows.sort(key=lambda r: r["active"] or "", reverse=True)
     return rows
 
 
@@ -20084,8 +20116,29 @@ def _attention_now() -> datetime:
     return _ATTENTION.now()
 
 
+def _project_spheres() -> dict[str, dict]:
+    """Every running project's spheres as its frontmatter states them,
+    ``{uri: {"sphere", "tags"}}`` in the words the rules use — what a thread
+    started on a project inherits (attention_store.thread_item). Read from
+    the attention list's cached project rows; empty when the store is down,
+    so a thread then keeps what its own block says rather than failing the
+    list."""
+    try:
+        rows = _attention_project_rows()
+    except Exception as exc:  # noqa: BLE001 - the store down: no inheritance this time
+        print(f"[web-gateway] attention: project spheres unavailable ({exc})", flush=True)
+        return {}
+    out: dict[str, dict] = {}
+    for row in rows:
+        said = attention_store.frontmatter_spheres(row)
+        if said.get("sphere"):
+            out[row["id"]] = said
+    return out
+
+
 def _attention_thread_items(profile: dict) -> list[dict]:
     items = []
+    projects = _project_spheres()
     for path in CONVERSATIONS_DIR.glob("*.json"):
         if not _CONV_ID_RE.match(path.stem):
             continue
@@ -20093,11 +20146,12 @@ def _attention_thread_items(profile: dict) -> list[dict]:
         if conv is None:
             continue
         if attention_store.thread_wants_attention(conv):
-            items.append(attention_store.thread_item(conv, profile))
+            items.append(attention_store.thread_item(conv, profile, projects))
         elif attention_store.own_project_thread(conv):
             # Listed beside its project on the home only: never pushed,
             # digested or emitted (attention_store.fold_projects).
-            items.append(dict(attention_store.thread_item(conv, profile), listed_for_project=True))
+            items.append(dict(attention_store.thread_item(conv, profile, projects),
+                              listed_for_project=True))
     return items
 
 
@@ -20152,8 +20206,9 @@ def _attention_items(profile: dict, now: datetime,
     could not be read (the store down): the list is served with what there
     is and says so, rather than failing whole. ``listing`` False is what
     pushes, digests and the life-store emit act on: without the user's read
-    project threads the home keeps listed, and with every thread in its own
-    spheres (attention_store.fold_projects)."""
+    project threads the home keeps listed (attention_store.fold_projects).
+    A thread started on a project is in the project's spheres either way
+    (attention_store.thread_item, with _project_spheres)."""
     items = _attention_thread_items(profile) + _reminders_open_items(profile)
     degraded = []
     for name, fetch in (("chats", lambda: _attention_chat_items(profile)),
@@ -20193,7 +20248,7 @@ def _attention_item(item_id: str, profile: dict, now: datetime) -> dict | None:
         conv = _load_conv(item_id[len("thread:"):])
         if conv is None or (conv.get("kind") or "chat") != "chat":
             return None
-        return attention_store.thread_item(conv, profile)
+        return attention_store.thread_item(conv, profile, _project_spheres())
     if item_id.startswith("reminder:"):
         rid = item_id[len("reminder:"):]
         rec = _REMINDERS.get(rid)
@@ -20319,12 +20374,17 @@ def _attention_arrive_thread(conv: dict, spec, reopen: bool = False) -> tuple[di
         profile = _ATTENTION.profile()
         block = _attention_spec_to_block(spec, dict(conv.get("attention") or {}), now)
         block["state"] = "open"
+        # A thread about a project is judged in the project's spheres unless
+        # the agent declared a sphere for it (attention_store.thread_item):
+        # a wake-up about a customer's project is admitted by Focused on
+        # that customer, as the project itself is.
+        projects = _project_spheres() if conv.get("project") else None
         if conv.get("initiator") != "agent":
             # The user's own thread is never gated: they asked, and what
             # lands in it — Ara's answer, a file an agent adds — is pushed the
             # way it always was. The block still records what was declared.
             block["released"] = True
-            item = attention_store.thread_item(dict(conv, attention=block), profile)
+            item = attention_store.thread_item(dict(conv, attention=block), profile, projects)
             _attention_persist(item)
             return ({"deliver": "push", "level": attention_policy.level(item, now),
                      "reason": "your own thread is never held"}, item)
@@ -20332,7 +20392,7 @@ def _attention_arrive_thread(conv: dict, spec, reopen: bool = False) -> tuple[di
             block["released"] = False
             block["snoozed_until"] = None
         conv = dict(conv, attention=block)
-        item = attention_store.thread_item(conv, profile)
+        item = attention_store.thread_item(conv, profile, projects)
         decision = attention_policy.on_arrival(item, focus, profile, now)
         _attention_persist(item)
         return decision, item

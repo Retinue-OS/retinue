@@ -357,7 +357,9 @@ and the gateway decides from those and the user's focus mode whether it rings
 now, waits for the next digest, or is merely listed. Declare `--importance`,
 `--due`/`--lead`, `--sphere`/`--tag`, `--kind` (and `--critical` only for
 what must ring in every mode, `--actor` when it waits on someone else); a
-thread that declares nothing is passive — listed, never pushed. The reply
+thread that declares nothing is passive — listed, never pushed. A thread
+opened with `--project` is in that project's sphere unless `--sphere` says
+otherwise. The reply
 says what was decided (`attention.delivery`); relay a hold honestly. Revise
 any item with `scripts/attention-set.py`. **Before composing any dashboard text, apply the
 `dashboard-composing` skill** (chips for every option, no bare URLs, details

@@ -1086,6 +1086,72 @@ def test_project_from_store(base, wg):
     print("ok test_project_from_store")
 
 
+def test_project_thread_inherits_spheres(base, wg):
+    """A thread started on a project is in the project's spheres unless a
+    sphere was declared for it: judged so on arrival, listed so on the home,
+    and answered so to the Conversations page's mode filter (`in_focus` on
+    its `ara:` row) — by the home's own admission rule, never assumed."""
+    was = dict(PROJECT_ROW)
+    PROJECT_ROW["sphere"] = "customers"
+    wg._attention_projects_cache_invalidate()
+    status, _ = _http(base, "POST", "/attention/mode", {"mode": "focused", "subject": "customers"})
+    assert status == 200
+    opened = []
+    try:
+        # No sphere declared: the project's, so Focused on customers admits it.
+        body = _open(base, "Due: VAT return Q3", "The figures are ready.",
+                     {"importance": 4}, project=PROJECT, project_title="VAT return Q3")
+        opened.append(body["id"])
+        where, row = _find(_sections(base), "thread:" + body["id"])
+        assert row is not None, where
+        assert row["sphere"] == "customers" and row["tags"] == ["finance"], row
+        assert (row.get("admission") or {}).get("by") == "scope", row.get("admission")
+        # Stored so on arrival: the block says where the spheres came from.
+        stored = wg._load_conv(body["id"])["attention"]
+        assert stored["sphere"] == "customers" and stored["sphere_from"] == "project", stored
+        # A sphere declared for the thread wins over the project's.
+        other = _open(base, "Receipts filed", "Filed under admin.",
+                      {"importance": 4, "sphere": "admin"}, project=PROJECT)
+        opened.append(other["id"])
+        _where, row2 = _find(_sections(base), "thread:" + other["id"])
+        assert row2["sphere"] == "admin", row2
+        assert not row2.get("admission"), row2.get("admission")
+        assert wg._load_conv(other["id"])["attention"]["sphere_from"] == "message"
+        # The Conversations page asks the same rule per `ara:` row.
+        status, listing = _http(base, "GET", "/chats")
+        assert status == 200, listing
+        rows = {c["id"]: c for c in listing["chats"]}
+        assert rows["ara:" + body["id"]]["in_focus"] is True, rows["ara:" + body["id"]]
+        assert rows["ara:" + other["id"]]["in_focus"] is False, rows["ara:" + other["id"]]
+        # The user's own read thread about the project: the project's spheres
+        # too, on the list beside it and in the page's filter.
+        mine = wg._new_conv("user", "web", "About the VAT return", "user", "What is left?", project=PROJECT)
+        opened.append(mine["id"])
+        _where, row3 = _find(_sections(base), "thread:" + mine["id"])
+        assert row3 is not None and row3["sphere"] == "customers", row3
+        status, listing = _http(base, "GET", "/chats")
+        rows = {c["id"]: c for c in listing["chats"]}
+        assert rows["ara:" + mine["id"]]["in_focus"] is True, rows["ara:" + mine["id"]]
+        # The store down: no inheritance this time, and the list still comes.
+        STATE["projects"] = False
+        wg._attention_projects_cache_invalidate()
+        try:
+            status, listing = _http(base, "GET", "/chats")
+            assert status == 200 and isinstance(rows["ara:" + body["id"]]["in_focus"], bool), listing.get("focus")
+        finally:
+            STATE["projects"] = True
+            wg._attention_projects_cache_invalidate()
+    finally:
+        PROJECT_ROW.clear()
+        PROJECT_ROW.update(was)
+        wg._attention_projects_cache_invalidate()
+        for cid in opened:
+            _http(base, "POST", "/attention/items/done", {"id": "thread:" + cid})
+            _http(base, "POST", f"/internal/conversations/{cid}/flags", {"archived": True}, AGENT)
+        _mode(base, None)
+    print("ok test_project_thread_inherits_spheres")
+
+
 # ── the tick ───────────────────────────────────────────────────────────────
 
 def test_tick_digest_and_sweep(base, wg):
@@ -1410,8 +1476,9 @@ def test_declared_spheres_are_words(base, wg):
 def test_own_project_thread_not_emitted(base, wg):
     """The home keeps the user's read thread about a running project listed,
     but nothing that acts on its own sees it: the life-store emit and the
-    tick's sweep get the items as thread_wants_attention has them, each
-    thread in its own sphere."""
+    tick's sweep get the items as thread_wants_attention has them. A thread
+    started on a project is in the project's sphere everywhere — listed,
+    emitted and swept alike — since it inherits it (thread_item)."""
     emitted = Path(os.environ["CHAMBERS_DIR"]) / "_generated" / "attention" / "items.nt"
     sphere = "<https://w3id.org/retinue/kb#sphere>"
 
@@ -1423,25 +1490,28 @@ def test_own_project_thread_not_emitted(base, wg):
     assert status == 201
     iri = f"<urn:retinue:thread:{conv['id']}>"
     wg._conv_add_message(conv["id"], "assistant", "Two of them.", unread=True, pending=False)
-    own = wg.attention_store.thread_item(wg._load_conv(conv["id"]), wg._ATTENTION.profile())["sphere"]
-    # The project in a sphere the thread does not have of its own.
+    # Without the projects at hand the thread would be in the default sphere;
+    # the project is in another, which the thread inherits.
+    assert wg.attention_store.thread_item(wg._load_conv(conv["id"]), wg._ATTENTION.profile())["sphere"] == "admin"
     PROJECT_ROW["sphere"] = "customers"
+    wg._attention_projects_cache_invalidate()
     try:
-        _check_own_project_thread(base, wg, conv, iri, own, emitted, sphere, tick)
+        _check_own_project_thread(base, wg, conv, iri, emitted, sphere, tick)
     finally:
         PROJECT_ROW["sphere"] = "admin"
+        wg._attention_projects_cache_invalidate()
         _http(base, "POST", f"/conversations/{conv['id']}/archive")
         _mode(base, "focused")
     print("ok test_own_project_thread_not_emitted")
 
 
-def _check_own_project_thread(base, wg, conv, iri, own, emitted, sphere, tick):
-    # Unread: listed in the project's sphere, emitted in its own, as before.
+def _check_own_project_thread(base, wg, conv, iri, emitted, sphere, tick):
+    # Unread: listed and emitted in the project's sphere, which is its own now.
     _mode(base, "chores")
     assert _find(_sections(base), "thread:" + conv["id"])[1]["sphere"] == "customers"
     tick(5)
     lines = [ln for ln in emitted.read_text().splitlines() if ln.startswith(iri + " " + sphere)]
-    assert lines == [f"{iri} {sphere} <urn:retinue:sphere:{own}> ."], lines
+    assert lines == [f"{iri} {sphere} <urn:retinue:sphere:customers> ."], lines
     # Read: still listed, but neither emitted nor seen by the sweep.
     _http(base, "POST", f"/conversations/{conv['id']}/read")
     assert _find(_sections(base), "thread:" + conv["id"])[0] is not None
@@ -1789,6 +1859,7 @@ def main():
         test_focused_takes_a_scope(base, wg)
         test_focused_admits_health_by_word(base, wg)
         test_project_from_store(base, wg)
+        test_project_thread_inherits_spheres(base, wg)
         test_tick_digest_and_sweep(base, wg)
         test_internal_set(base, wg)
         test_hand_set_focus_and_breaks(base, wg)

@@ -497,10 +497,17 @@ the decision is *push* (`Urgency: high`); a held item badges the dashboard but
 stays quiet. The user's own threads with Ara are never gated — they asked.
 Such a thread is listed while Ara's reply lies unread; one the user opened
 about a project (from its page, or linked to it) stays listed for as long as
-that project is, read or not, until it is archived or marked done. Once read
-it takes the project's spheres (unless it declared its own), so a Focused
-scope shows or folds it exactly as it does the project
-(`attention_store.own_project_thread`, `fold_projects`).
+that project is, read or not, until it is archived or marked done.
+**A thread started on a project is in the project's spheres** — the user's
+from its page, an agent's with `--project` — unless a sphere was declared
+for the thread (`--sphere`, `sphere_from` `message`) or the user corrected
+it (`you`): `attention_store.thread_item` reads them off the running
+projects' frontmatter (`_project_spheres`, the attention list's cached
+rows) and says `sphere_from` `project`. So a wake-up about a customer's
+project is judged on arrival, listed, and answered to the Conversations
+page's filter as that customer's, and a Focused scope shows or folds the
+thread exactly as it does the project. With the store down the thread keeps
+what its block last said (`own_project_thread`, `fold_projects`).
 Breakpoints — the day plan's digest times (08:00, 12:00, 17:00, 21:00 on a
 shipped workday, 09:00 and 18:00 on a day off) and the scheduled mode changes
 (leaving *Rest* excepted: the morning digest opens the day) —
@@ -1415,7 +1422,13 @@ while Ara's turn runs), Bin — with the same swipes and tray. Nothing moves: th
 delete. Edit, cowork and companion threads are hidden (edit and cowork threads are
 listed on `conversations.html?list=edits|cowork`). They are added in the GET handler only
 (`_chats_page_payload`): triage and the attention list, which has threads as
-items of its own, read the messengers' chats alone.
+items of its own, read the messengers' chats alone. The page's mode filter
+is answered per row as for a chat (`in_focus`, "The Chats filter" below):
+the thread as its attention item — its declared spheres, else its
+project's, else the default — against the home's admission rule
+(`_ara_thread_in_focus`), the user's own thread passing while Ara's reply
+lies unread as the home shows it; null where the mode or the item cannot be
+read, so the page then shows the row rather than hides it.
 
 **Conversations about a conversation** (step 4b, second part). A thread has
 companions too, as a chat has: side conversations with Ara about it — "why
