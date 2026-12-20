@@ -51,7 +51,7 @@ def test_process_returns_the_rewritten_draft(wg):
                                  {"text": "answer mara: yes thursday works"})
     finally:
         server.shutdown()
-    assert status == 200 and body == {"text": "Yes, Thursday works for me."}, (status, body)
+    assert status == 200 and body == {"text": "Yes, Thursday works for me.", "mode": "insert"}, (status, body)
     assert len(spawns) == 1
     cmd, kwargs = spawns[0]
     assert cmd[:2] == ["claude", "-p"]
@@ -65,6 +65,47 @@ def test_process_returns_the_rewritten_draft(wg):
     base._assert_allowlisted(kwargs["env"])
     assert _thread_count(wg) == before, "Process left a thread behind"
     print("ok: the draft is rewritten by one tool-less call, no thread")
+
+
+def test_field_lets_the_draft_edit_it(wg):
+    """With the app's field sent along, the draft may be an instruction about
+    it: the model's first line says replace or insert, and that line never
+    reaches the keyboard. Without the line, nothing is overwritten."""
+    spawns = base._capture_spawns(wg, json.dumps({"result": "[replace]\nThe meeting is on Thursday."}))
+    server, url = _serve(wg)
+    try:
+        status, body = _http(url, "POST", "/keyboard/process",
+                             {"text": "delete the last two words",
+                              "field": "The meeting is on Thursday. asdf qwer"})
+        assert status == 200 and body == {"text": "The meeting is on Thursday.", "mode": "replace"}, body
+        cmd = spawns[-1][0]
+        assert "The field (all of its text):\nThe meeting is on Thursday. asdf qwer" in cmd[-1]
+        assert "[replace]" in cmd[cmd.index("--system-prompt") + 1]
+
+        base._capture_spawns(wg, json.dumps({"result": "[insert]\nSee you then!"}))
+        status, body = _http(url, "POST", "/keyboard/process",
+                             {"text": "add: see you then", "field": "x", "field_scope": "selection"})
+        assert body == {"text": "See you then!", "mode": "insert"}, body
+
+        # No marker line: inserted, never a replacement.
+        base._capture_spawns(wg, json.dumps({"result": "Plain text"}))
+        status, body = _http(url, "POST", "/keyboard/process", {"text": "hi", "field": "x"})
+        assert body == {"text": "Plain text", "mode": "insert"}, body
+
+        # Without a field the field prompt is not used and a marker-like line stays text.
+        spawns = base._capture_spawns(wg, json.dumps({"result": "[replace]\nz"}))
+        status, body = _http(url, "POST", "/keyboard/process", {"text": "hi", "field": "  "})
+        assert body["mode"] == "insert" and body["text"].startswith("[replace]"), body
+        assert "[replace]" not in spawns[-1][0][spawns[-1][0].index("--system-prompt") + 1]
+
+        assert _http(url, "POST", "/keyboard/process", {"text": "hi", "field": 3})[0] == 400
+        assert _http(url, "POST", "/keyboard/process",
+                     {"text": "hi", "field": "x", "field_scope": "line"})[0] == 400
+        assert _http(url, "POST", "/keyboard/process",
+                     {"text": "hi", "field": "a" * (wg.KEYBOARD_PROCESS_MAX_CHARS + 1)})[0] == 413
+    finally:
+        server.shutdown()
+    print("ok: with the field sent, the draft can edit it and the reply says replace")
 
 
 def test_refusals_and_failure(wg):
@@ -174,6 +215,7 @@ def main():
         wg = base._load_gateway(Path(td) / "a",
                                 {"KEYBOARD_SETTINGS_FILE": str(Path(td) / "keyboard-settings.json")})
         test_process_returns_the_rewritten_draft(wg)
+        test_field_lets_the_draft_edit_it(wg)
         test_refusals_and_failure(wg)
         test_busy_is_a_429_and_frees_nothing(wg)
         test_model_setting(wg)
