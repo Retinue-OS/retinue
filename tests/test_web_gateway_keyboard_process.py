@@ -87,6 +87,10 @@ def test_field_lets_the_draft_edit_it(wg):
                              {"text": "add: see you then", "field": "x", "field_scope": "selection"})
         assert body == {"text": "See you then!", "mode": "insert"}, body
 
+        # The marker on the text's own line, after a blank line: still read.
+        assert wg._keyboard_split_mode("\n[Replace] Hi there") == ("Hi there", "replace")
+        assert wg._keyboard_split_mode("[insert]") == ("", "insert")
+
         # No marker line: inserted, never a replacement.
         base._capture_spawns(wg, json.dumps({"result": "Plain text"}))
         status, body = _http(url, "POST", "/keyboard/process", {"text": "hi", "field": "x"})

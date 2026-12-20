@@ -8448,13 +8448,12 @@ def _keyboard_split_mode(raw: str) -> tuple[str, str]:
     """(text, mode) from a reply to a request that carried the field: the
     first line names the mode. A reply without that line is taken as text to
     insert — the keyboard then overwrites nothing."""
-    first, _, rest = raw.partition("\n")
-    marker = first.strip().lower()
-    if marker == KEYBOARD_MODE_REPLACE:
-        return rest.strip(), "replace"
-    if marker == KEYBOARD_MODE_INSERT:
-        return rest.strip(), "insert"
-    return raw.strip(), "insert"
+    text = raw.strip()
+    # Tolerant of a marker sharing its line with the text ("[replace] Hi").
+    for marker, mode in ((KEYBOARD_MODE_REPLACE, "replace"), (KEYBOARD_MODE_INSERT, "insert")):
+        if text[:len(marker)].lower() == marker:
+            return text[len(marker):].strip(), mode
+    return text, "insert"
 
 
 class KeyboardBusy(Exception):
