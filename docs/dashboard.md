@@ -3211,6 +3211,18 @@ no session kept (`--no-session-persistence`), no tools or MCP servers, the
 allowlisted session environment, run away from `/workspace`; the dictation
 vocabulary rides along so names come out spelled right.
 
+**The field's text rides along.** The keyboard also sends what is already in
+the app's field — the selection there if there is one (`"field_scope":
+"selection"`), else the whole field (`"all"`), as `"field"` (at most 20 000
+characters; a field it cannot read in full is not sent). The draft can then be
+an instruction about that text: "delete the last two words", "fix the typos",
+"more formal". The model starts its reply with a line `[replace]` or
+`[insert]`, which the gateway strips and returns as `"mode"`: on `replace`
+the keyboard selects the text it sent (the whole field, or the selection kept
+as it was) so *Type it in* overwrites it; on `insert` — and whenever no field
+was sent or the line is missing — it types at the cursor as before. The field's
+text reaches the model only on Process, like the draft.
+
 **Its model** is chosen on Settings › Instance › *Ara keyboard*
 (`GET`/`POST /keyboard/settings`, `{"process_model"}`, stored in
 `KEYBOARD_SETTINGS_FILE`, default `/root/.retinue/keyboard-settings.json`;
