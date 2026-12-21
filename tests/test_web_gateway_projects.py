@@ -287,6 +287,33 @@ def test_project_bin(wg, chambers: Path):
     status, body = wg._project_place("urn:retinue:project:shed", "unbin")
     assert status == 200 and body["binned_at"] is None, body
     assert "binned_at" not in proj.read_text()
+    # Only a project in the Bin is shredded — by the file's own word.
+    status, body = wg._project_place("urn:retinue:project:shed", "shred")
+    assert status == 409 and "not in the Bin" in body["error"], (status, body)
+    assert proj.exists()
+    # The Shredder over a store that still reads the old Bin (it lags the
+    # file by seconds): a project restored since stays, and one binned anew
+    # waits out its own grace period, counted from the file's stamp.
+    from datetime import datetime, timedelta, timezone
+    long_ago = "2020-01-01T00:00:00Z"
+    real_binned, wg._binned_projects = wg._binned_projects, lambda: [
+        {"id": "urn:retinue:project:shed", "binned_at": long_ago,
+         "shred_at": wg._bin_shred_at(long_ago)}]
+    real_convs = wg.CONVERSATIONS_DIR
+    wg.CONVERSATIONS_DIR = chambers / "no-convs"
+    try:
+        assert "urn:retinue:project:shed" not in wg._bin_shred_due(), "restored: not shredded"
+        assert proj.exists()
+        status, body = wg._project_place("urn:retinue:project:shed", "bin")
+        assert status == 200
+        assert "urn:retinue:project:shed" not in wg._bin_shred_due(), "binned anew: not due yet"
+        assert proj.exists()
+        later = datetime.now(timezone.utc) + timedelta(days=wg.CHAT_BIN_DAYS + 1)
+        assert "urn:retinue:project:shed" in wg._bin_shred_due(later), "its own days over"
+        assert not proj.exists()
+    finally:
+        wg._binned_projects, wg.CONVERSATIONS_DIR = real_binned, real_convs
+    proj.write_text("---\nid: shed\ntitle: Paint the shed\nbinned_at: 2026-12-01T00:00:00Z\n---\nNotes\n")
     status, body = wg._project_place("urn:retinue:project:shed", "shred")
     assert status == 200 and body == {"id": "urn:retinue:project:shed",
                                       "shredded": True, "history": True}, body
@@ -454,6 +481,25 @@ def test_project_places(wg, chambers: Path):
     assert "bin_proposed" not in (root / "proposed.md").read_text()
     status, body = wg._project_place(pid("proposed"), "undo", body["previous"])
     assert status == 200 and body["place"] == "desk" and body["bin_proposal"]["reason"] == "obsolete", body
+    # A value that was quoted in the file goes back quoted: `previous` is
+    # read with its quotes stripped, and a note with ": " in it written bare
+    # would be a mapping, not a note.
+    text = (root / "proposed.md").read_text()
+    (root / "proposed.md").write_text(text.replace(
+        "---\nNotes", 'bin_proposed_note: "Replaced: see mine"\n---\nNotes'))
+    status, body = wg._project_place(pid("proposed"), "bin")
+    assert status == 200 and body["previous"]["bin_proposed_note"] == "Replaced: see mine", body
+    status, body = wg._project_place(pid("proposed"), "undo", body["previous"])
+    assert status == 200, body
+    text = (root / "proposed.md").read_text()
+    assert 'bin_proposed_note: "Replaced: see mine"' in text, text
+    try:
+        import yaml  # noqa: PLC0415 — only to read it as a YAML parser would
+    except ImportError:
+        yaml = None
+    if yaml is not None:
+        fm = yaml.safe_load(text.split("---\n")[1])
+        assert fm["bin_proposed_note"] == "Replaced: see mine", fm
 
     # The item payload carries the place for the project page.
     item = wg._project_item_payload(pid("waiting"))

@@ -5691,6 +5691,7 @@ def _conv_worker(cid: str, session_key: str, *, arrival: str | None = None,
     reply_atts: list[dict] = []
     reply_actions: list[dict] = []
     reply_to: str | None = None
+    summary: str | None = None
     with _conv_pending_lock:
         _conv_pending_turns[cid] = _conv_pending_turns.get(cid, 0) + 1
     try:
@@ -5853,6 +5854,11 @@ def _conv_worker(cid: str, session_key: str, *, arrival: str | None = None,
             # gateway-authored and already plain. A reply that is only files
             # stays text-less rather than saying "(no reply)" above them.
             text = result.get("response") or ""
+            if conv.get("kind") == "companion":
+                # A companion's summary line comes off before the lint: the
+                # lint may append a chip line after it, or reword it, and the
+                # take only finds it as the reply's last line.
+                text, summary = _companion_summary_take(text)
             reply = (_lint_presentation(text or "(no reply)",
                                         kind=conv.get("kind") or "chat")
                      if text or not (reply_atts or reply_actions) else "")
@@ -5887,11 +5893,8 @@ def _conv_worker(cid: str, session_key: str, *, arrival: str | None = None,
             with _state_lock:
                 _reset_session_keys.discard(session_key)
         return False
-    summary = None
-    if (_load_conv(cid) or {}).get("kind") == "companion":
-        reply, summary = _companion_summary_take(reply)
-        if summary:
-            _conv_set_flags(cid, summary=summary)
+    if summary:
+        _conv_set_flags(cid, summary=summary)
     conv = _conv_add_message(cid, "assistant", reply, unread=True,
                              pending=bool(still_running),
                              stored_attachments=reply_atts,
@@ -9514,14 +9517,21 @@ def _frontmatter_set(markdown: str, key: str, value: str | None) -> str | None:
     return "---\n" + "\n".join(lines) + "\n---" + m.group(2) + markdown[m.end():]
 
 
-def _project_place(pid: str, action: str, fields: dict | None = None) -> tuple[int, dict]:
+def _project_place(pid: str, action: str, fields: dict | None = None, *,
+                   shred_due_by: datetime | None = None) -> tuple[int, dict]:
     """Bin, restore or shred one project (issue #505); ``(status, body)``.
 
     ``bin`` writes ``binned_at`` into its frontmatter (indexed as
     ``kb:binnedAt``: off every list and sweep), ``unbin`` removes it, both
     through the editor's own write and commit. ``shred`` deletes the file
     with a commit — its content stays in the chamber's git history, which
-    the answer says (``history``)."""
+    the answer says (``history``).
+
+    Only a project in the Bin is shredded, by the file's own ``binned_at``:
+    the store lags a write by seconds, so a project restored (or binned
+    anew) a moment ago still reads as the old Bin there. ``shred_due_by``
+    (the Shredder's clock) also asks that its grace period, counted from
+    that same stamp, is over by then; 409 otherwise, and nothing goes."""
     src = _resolve_project_source(pid)
     if src is None:
         return 404, {"error": "unknown project"}
@@ -9533,6 +9543,13 @@ def _project_place(pid: str, action: str, fields: dict | None = None) -> tuple[i
     if action in _PROJECT_PLACE_MORE:
         return _project_place_more(pid, action, current, fields)
     if action == "shred":
+        binned_at = project_places.read_frontmatter(current).get("binned_at")
+        if not isinstance(binned_at, str) or not binned_at.strip():
+            return 409, {"error": "the project is not in the Bin"}
+        if shred_due_by is not None:
+            due = _bin_parse(_bin_shred_at(binned_at))
+            if due is None or due > shred_due_by:
+                return 409, {"error": "the project's time in the Bin is not over"}
         chamber = CHAMBERS_DIR / rel.split("/", 1)[0]
         inner = str(full.relative_to(chamber))
         # The projects that link to it get a note on their log, so their
@@ -9836,7 +9853,11 @@ def _project_place_more(pid: str, action: str, current: str,
                 return 400, {"error": f"{key} is not a place field"}
             if value is not None and not _project_undo_value_ok(value):
                 return 400, {"error": f"{key} must be one line of plain text, or null"}
-        changes = dict(fields)
+        # `previous` was read with its quotes stripped (read_frontmatter):
+        # written back quoted where a plain scalar would not read as the same
+        # text — a note with ": " in it, a value that starts with a quote.
+        changes = {key: (None if value is None else project_places.yaml_scalar(value))
+                   for key, value in fields.items()}
     previous = {}
     for key in changes:
         old = fm.get(key)
@@ -14580,7 +14601,10 @@ def _bin_shred_due(now: datetime | None = None) -> list[str]:
         due = _bin_parse(item.get("shred_at"))
         if due is None or due > now:
             continue
-        status, _body = _project_place(item["id"], "shred")
+        # The store's word is only a candidate: the file decides
+        # (_project_place re-reads its binned_at), so a project the user
+        # restored since the store last looked is not shredded.
+        status, _body = _project_place(item["id"], "shred", shred_due_by=now)
         if status == 200:
             erased.append(item["id"])
     if erased:
@@ -22070,6 +22094,14 @@ class Handler(BaseHTTPRequestHandler):
         # are the thread's own.
         rewritten, ara_thread = _ara_chat_rewrite(self.path.split("?", 1)[0])
         if ara_thread is not None:
+            # A /chats/<id>/… write is the user's act on every chat; the
+            # thread's own endpoint adds its gates (the Bin's, the delete's).
+            if not self._user_act_same_origin():
+                return
+            if rewritten.endswith("/flags"):
+                _chats_cache_invalidate()
+                self._handle_conversation_flags(ara_thread, chat_row=True)
+                return
             if rewritten.endswith("/read"):
                 conv = _conv_set_flags(ara_thread, unread=False,
                                        read_at=datetime.now(timezone.utc).isoformat())
@@ -25173,7 +25205,11 @@ class Handler(BaseHTTPRequestHandler):
             # attention; absent gate info an arrival is treated as
             # notify-worthy (fail open, like the gate itself).
             held = gate is not None and not gate.get("forward", True)
-            quiet = bool(doc.get("muted")) or held
+            # Still in the Bin (an arrival from anyone but a person leaves it
+            # there: _chat_bin_returns): as quiet as a muted chat — no
+            # attention arrival, no push, a VIP's neither.
+            binned = bool(doc.get("binned_at"))
+            quiet = bool(doc.get("muted")) or held or binned
             vip = gate is not None and gate.get("vip") is True
             offered = payload.get("handover") is True
             handover = offered and CHAT_ARRIVAL_TURNS
@@ -25232,7 +25268,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     print(f"[web-gateway] attention: {chat_id} {decision['deliver']} — "
                           f"{decision.get('reason', '')}", flush=True)
-            elif mail and held:
+            elif mail and held and not binned:
                 # A mail nothing judges: one of a group the gate holds
                 # (`quieted`, `ignored`). It is no arrival for the model, and
                 # it is new mail in the chat all the same: an item the user
@@ -26587,7 +26623,7 @@ class Handler(BaseHTTPRequestHandler):
         status, body = _thread_companion_place(pid, target)
         self._send_json(status, body)
 
-    def _handle_conversation_flags(self, cid: str) -> None:
+    def _handle_conversation_flags(self, cid: str, *, chat_row: bool = False) -> None:
         """The user sets a thread's `archived` / `muted` / `starred` flags —
         the Threads page's swipe and its tray (body {archived?, muted?,
         starred?}, booleans; at least one).
@@ -26598,11 +26634,32 @@ class Handler(BaseHTTPRequestHandler):
         sends both. `starred` sorts the thread to the top of its list and
         touches nothing else — not its attention, not its push. Archiving
         settles the attention item and restoring reopens what archiving
-        settled, exactly as the thread bar's button does."""
+        settled, exactly as the thread bar's button does.
+
+        `binned` is the user's own act, like a delete — the Shredder erases
+        a binned thread, the cowork audit threads included — so it takes the
+        delete's gates: same origin, and only through the reverse proxy.
+        (An agent archives or mutes on the internal door; it bins nothing.)
+
+        ``chat_row``: the write came as the thread's row on the Chats page
+        (/chats/ara:<id>/flags), which speaks the chats' flags — there
+        muting archives too, so a Mute sent alone takes the row off the
+        Desk as it does a messenger chat's."""
+        if not self._user_act_same_origin():
+            return
         payload = self._read_json_body()
         if payload is None:
             self._send_json(400, {"error": "invalid JSON"})
             return
+        if "binned" in payload:
+            ok, reason = self._request_from_edge(f"thread Bin of {cid}")
+            if not ok:
+                self._send_json(403, {
+                    "error": "the Bin is the user's own action and is accepted only from "
+                             "the dashboard through the reverse proxy",
+                    "detail": reason,
+                })
+                return
         flags: dict[str, bool] = {}
         for name in ("archived", "muted", "starred", "binned"):
             if name not in payload:
@@ -26614,6 +26671,8 @@ class Handler(BaseHTTPRequestHandler):
         if not flags:
             self._send_json(400, {"error": "archived, muted, starred and/or binned (boolean) is required"})
             return
+        if chat_row and flags.get("muted") is True and "archived" not in flags:
+            flags["archived"] = True
         binned = flags.pop("binned", None)
         if binned is not None:
             # The Bin (issue #505): binning archives and unstars, keeps the

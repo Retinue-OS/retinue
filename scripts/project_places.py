@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import calendar
 import datetime as dt
+import json
 import re
 
 _LEAD_RE = re.compile(r"^(\d+)\s*([dwm])?$", re.IGNORECASE)
@@ -216,6 +217,32 @@ def read_frontmatter(text: str) -> dict:
             out[key] = _unquote(value)
     end()
     return out
+
+
+# What may not start a plain YAML scalar (an indicator character), and what
+# may not stand inside one (": " starts a mapping, " #" a comment).
+_PLAIN_FIRST_BAD = set("-?:,[]{}#&*!|>'\"%@`")
+
+
+def yaml_scalar(value: str) -> str:
+    """``value`` as one YAML scalar that reads back as the same text: as is
+    where it is a safe plain scalar (a stamp, ``true``, a slug, most
+    prose), otherwise quoted — double quotes where nothing in it needs an
+    escape, single quotes where it holds a double quote or a backslash but
+    no single quote, JSON's escaped double quotes else. Read back by
+    read_frontmatter and the converters' readers, which strip the quotes,
+    and by any YAML parser alike. One line only (the caller checks)."""
+    text = str(value)
+    plain = (text != "" and text == text.strip() and text[0] not in _PLAIN_FIRST_BAD
+             and ": " not in text and " #" not in text and not text.endswith(":")
+             and "\t" not in text)
+    if plain:
+        return text
+    if '"' not in text and "\\" not in text:
+        return f'"{text}"'
+    if "'" not in text:
+        return f"'{text}'"
+    return json.dumps(text, ensure_ascii=False)
 
 
 def frontmatter_update(text: str, changes: dict) -> str | None:

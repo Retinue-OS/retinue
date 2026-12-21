@@ -130,6 +130,18 @@ def test_frontmatter():
     flush = "---\nid: a\nlinks:\n- one\n- two\ntitle: A\n---\n"
     check("a flush block list goes whole",
           pp.frontmatter_update(flush, {"links": None}), "---\nid: a\ntitle: A\n---\n")
+    # yaml_scalar: plain where that reads back as the same text, else quoted.
+    for plain in ("2026-12-18T10:00:00Z", "true", "anna-muster", "Folded into mine.", "obsolete"):
+        check(f"yaml_scalar plain: {plain}", pp.yaml_scalar(plain), plain)
+    check("yaml_scalar ': '", pp.yaml_scalar("Replaced: see mine"), '"Replaced: see mine"')
+    check("yaml_scalar ' #'", pp.yaml_scalar("see #3"), '"see #3"')
+    check("yaml_scalar leading quote", pp.yaml_scalar('"x" it said'), "'\"x\" it said'")
+    check("yaml_scalar both quotes", pp.yaml_scalar("it's \"x\": y"), '"it\'s \\"x\\": y"')
+    check("yaml_scalar leading indicator", pp.yaml_scalar("[draft]"), '"[draft]"')
+    check("yaml_scalar empty", pp.yaml_scalar(""), '""')
+    for value in ("Replaced: see mine", "[draft]", '"x" it said', "a: b #c"):
+        written = pp.frontmatter_update("---\nid: a\n---\n", {"note": pp.yaml_scalar(value)})
+        check(f"yaml_scalar reads back: {value}", pp.read_frontmatter(written)["note"], value)
     check("actor_iri: slug", pp.actor_iri("anna-muster"), OTHER)
     check("actor_iri: IRI kept", pp.actor_iri(AGENT), AGENT)
     check("actor_iri: empty", pp.actor_iri(""), None)

@@ -28,6 +28,7 @@ import sys
 import tempfile
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import redirect_stderr
 from http.server import ThreadingHTTPServer
@@ -142,6 +143,7 @@ def test_flags(gw: Gateway):
 def test_bin(gw: Gateway):
     print("The Bin (issue #505): binned threads, kept until the Shredder")
     from datetime import datetime, timedelta, timezone
+    gw.edge(True)   # the Bin is the user's act: through the reverse proxy
     cid = gw.open_thread("An offer nobody wants")
     status, body = gw.call("POST", f"/conversations/{cid}/flags", {"starred": True})
     status, body = gw.call("POST", f"/conversations/{cid}/flags", {"binned": True})
@@ -225,6 +227,45 @@ def test_bin(gw: Gateway):
     status, _ = gw.call("GET", f"/conversations/{old}")
     check("…for good: it answers 410", status == 410, str(status))
     check("…and the fresh one stays", gw.wg._load_conv(fresh) is not None)
+
+
+def test_bin_gates(gw: Gateway):
+    print("POST /conversations/<id>/flags {binned} — who may")
+    cid = gw.open_thread("An audit record nobody may bin but the user")
+    ara_row = "/chats/" + urllib.parse.quote(f"ara:{cid}", safe="") + "/flags"
+    gw.edge(False)
+    status, body = gw.call("POST", f"/conversations/{cid}/flags", {"binned": True})
+    check("binning is refused from inside the container", status == 403, str(status))
+    check("…naming the reverse proxy", "reverse proxy" in body.get("error", ""), str(body))
+    status, _ = gw.call("POST", f"/conversations/{cid}/flags", {"binned": True}, agent=True)
+    check("…the agent token is no way around it", status == 403, str(status))
+    status, _ = gw.call("POST", ara_row, {"binned": True})
+    check("…nor the thread's row on the Chats page", status == 403, str(status))
+    check("…and the thread is not in the Bin", not (gw.wg._load_conv(cid) or {}).get("binned_at"))
+    status, body = gw.call("POST", f"/conversations/{cid}/flags", {"archived": True})
+    check("archiving stays open to any caller", status == 200 and body["archived"] is True, str(body))
+
+    gw.edge(True)
+    cross = {"Sec-Fetch-Site": "cross-site"}
+    status, _ = gw.call("POST", f"/conversations/{cid}/flags", {"binned": True}, headers=cross)
+    check("a cross-site Bin is refused", status == 403, str(status))
+    status, _ = gw.call("POST", f"/conversations/{cid}/flags", {"archived": False}, headers=cross)
+    check("…and so is any cross-site flag", status == 403, str(status))
+    status, _ = gw.call("POST", ara_row, {"binned": True}, headers=cross)
+    check("…on the thread's chat row too", status == 403, str(status))
+    check("…and the thread is not in the Bin", not (gw.wg._load_conv(cid) or {}).get("binned_at"))
+    status, body = gw.call("POST", ara_row, {"binned": True})
+    check("the user's own Bin, from the chat row", status == 200 and bool(body.get("binned_at")), str(body))
+
+    # The chat row speaks the chats' flags: its Mute archives too.
+    gw.call("POST", ara_row, {"binned": False, "archived": False, "muted": False})
+    status, body = gw.call("POST", ara_row, {"muted": True})
+    check("a Mute on the thread's chat row takes it off the Desk",
+          status == 200 and body["muted"] is True and body["archived"] is True, str(body))
+    gw.call("POST", f"/conversations/{cid}/flags", {"archived": False, "muted": False})
+    status, body = gw.call("POST", f"/conversations/{cid}/flags", {"muted": True})
+    check("…while the thread's own Mute leaves archived alone",
+          status == 200 and body["muted"] is True and body["archived"] is False, str(body))
 
 
 def test_delete_gates(gw: Gateway):
@@ -388,6 +429,7 @@ def main() -> int:
     try:
         test_flags(gw)
         test_bin(gw)
+        test_bin_gates(gw)
         test_delete_gates(gw)
         test_delete_erases(gw)
     finally:

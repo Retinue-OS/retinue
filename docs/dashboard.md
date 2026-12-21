@@ -2741,7 +2741,13 @@ chats' words:
   After `CHAT_BIN_DAYS` (default 30; `0` keeps it for good) the Shredder
   (`_bin_shred_due`, on the attention tick) erases it as **Delete** does.
   There is no agent path: the agent flags endpoint takes no `binned`, and
-  refuses to un-archive a binned thread (409 `closed`).
+  refuses to un-archive a binned thread (409 `closed`). Since the Bin ends in
+  an erase, `binned` (either way) takes the delete's gates: same origin, and
+  only through the reverse proxy (403 otherwise) — on `…/flags` and on the
+  thread's row on the Chats page (`/chats/ara:<id>/flags`) alike. Every write
+  to `/conversations/<id>/flags` is same-origin only. The Chats-page row speaks
+  the chats' flags: there a **Mute** sent alone archives too, as a messenger
+  chat's does.
 - **Delete** — the Bin's **Shred**, two taps, no Undo
   (`POST /conversations/<id>/delete`): the thread's messages, attachments,
   attention state and every Claude session it used are erased; a turn still
@@ -2851,8 +2857,11 @@ projects card and the attention list and out of both project sweeps
 (`agent-self-review`, `recurring-projects`); its page says since when and
 offers **Restore** and **Shred** (two taps). Shred deletes the file with a
 commit — its content stays in the chamber's git history — and the Shredder
-does the same after `CHAT_BIN_DAYS`. Ara may propose binning a project;
-the press is the user's.
+does the same after `CHAT_BIN_DAYS`. Only a project in the Bin is shredded,
+by the file's own `binned_at` (409 otherwise): the store lags a write by
+seconds, so the Shredder takes its binned projects from the store only as
+candidates, and one restored — or binned anew — since it last looked is
+left alone. Ara may propose binning a project; the press is the user's.
 
 ### Desk, Shelf and Bin
 
@@ -2899,8 +2908,10 @@ shelve or bin a project themselves.
   `RETINUE_OWNER_ACTOR` is not set). **`keep`** answers an agent's Bin
   proposal by dropping it; binning settles it too. Every answer carries
   the new place and `previous` — the values the change replaced — which
-  **`undo`** `{fields}` writes back (only place fields, one line each). The
-  user's act like the rest: same origin, through the reverse proxy only.
+  **`undo`** `{fields}` writes back (only place fields, one line each;
+  quoted where a plain YAML scalar would not read back as the same text,
+  `project_places.yaml_scalar`). The user's act like the rest: same origin,
+  through the reverse proxy only.
 
 **The Projects page** (`projects.html`, `projects.js` with `full`) is one
 list: the Desk always — the owner's move first, then an agent's — and a

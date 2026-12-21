@@ -79,7 +79,8 @@ it at once with the existing erase (`POST /chats/<id>/delete`).
   the chat in the Bin for the next tick.
 - **An arrival** brings a binned chat back only when it is a person's (a
   *protected* chat, below); anyone else's — the advertiser writing again —
-  stays in the Bin. A muted chat stays where it is either way.
+  stays in the Bin, and as quiet as a muted chat: no attention arrival, no
+  push, a VIP's neither. A muted chat stays where it is either way.
 - **A starred chat** is never binned: the tray and the bar offer no Bin for
   one, and binning unstars.
 - Binning is the user's act: `binned: true` on the agent door

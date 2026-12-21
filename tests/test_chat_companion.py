@@ -442,6 +442,23 @@ def test_summary_is_taken_off_the_reply(wg):
     assert conv["summary"] == "Zusage an Mara entworfen"
     note = wg._conv_chat_note(conv)
     assert "[[summary:" in note, "every companion turn is asked for the line"
+
+    # The presentation lint may append a chip line after the summary: the
+    # line comes off before the lint, so it is still taken, and the lint
+    # never sees it.
+    linted = []
+    lint = wg._lint_presentation
+    wg._lint_presentation = lambda text, **kw: linted.append(text) or text + "\n\n[[chip: Send]]"
+    try:
+        wg.send_message = lambda *a, **k: {"response": "Entwurf steht.\n[[summary: Entwurf für Mara]]"}
+        wg._conv_add_message(cid, "user", "Und jetzt?")
+        wg._conv_worker(cid, f"conv:{cid}")
+    finally:
+        wg._lint_presentation = lint
+    conv = wg._load_conv(cid)
+    assert conv["messages"][-1]["text"] == "Entwurf steht.\n\n[[chip: Send]]", conv["messages"][-1]
+    assert conv["summary"] == "Entwurf für Mara", conv.get("summary")
+    assert linted and "[[summary:" not in linted[-1], linted
     print("PASS test_summary_is_taken_off_the_reply")
 
 

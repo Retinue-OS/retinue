@@ -2793,8 +2793,18 @@ def test_the_bin(base, wg):
     _http(base, "POST", rail, gevent)
     _http(base, "POST", "/chats/" + _quote(gid) + "/flags", {"binned": True})
     wg._chats_cache_clear()
-    _http(base, "POST", rail, dict(gevent, message_id="g2", text="Sale again!"))
-    assert wg._CHAT_STATE.get(gid).get("binned_at"), "an advertiser writing again stays binned"
+    PUSHES.clear()
+    attention_before = wg._CHAT_STATE.get(gid).get("attention")
+    status, body = _http(base, "POST", rail, dict(gevent, message_id="g2", text="Sale again!"))
+    doc = wg._CHAT_STATE.get(gid)
+    assert doc.get("binned_at"), "an advertiser writing again stays binned"
+    # … and is as quiet as a muted chat: no push, no attention arrival.
+    assert status == 200 and body["pushed"] is False and not PUSHES, (body, PUSHES)
+    assert doc.get("attention") == attention_before, (attention_before, doc.get("attention"))
+    # A VIP's message in it rings nothing either.
+    _http(base, "POST", rail, dict(gevent, message_id="g3", text="From the boss",
+                                   gate={"forward": True, "reason": "vip", "vip": True}))
+    assert wg._CHAT_STATE.get(gid).get("binned_at") and not PUSHES, PUSHES
     # The Shredder: nothing before the grace period ends, the erase after.
     wg.CHAT_ERASE_TOKEN = "erase-cap"
     STATE["deleted"] = []
