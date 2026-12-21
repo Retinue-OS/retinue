@@ -526,6 +526,12 @@ await ok('the hint names each channel\'s handle as one would say it, and escapes
   assert.ok(!editor(evil).includes('<img'), 'the handle is escaped');
 });
 
+await ok('the open editor takes the whole row of the list grid', async () => {
+  assert.ok(html(await mountAt('?contact=acme')).includes('<li class="open"><div class="editor">'));
+  assert.ok(html(await mountAt('?channel=email&handle=new%40example.org')).includes('<li class="open"><div class="editor">'));
+  assert.ok(html(await mount()).includes('li.open { grid-column: 1 / -1; }'), 'the rule that spans it');
+});
+
 await ok('an id the book no longer has says so, and opens nothing', async () => {
   const el = await mountAt('?contact=gone');
   assert.equal(el._open, null);

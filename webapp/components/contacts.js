@@ -75,6 +75,9 @@ const CSS = `
   ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px;
        grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); align-content: start; }
   li { min-width: 0; }
+  /* The open editor takes the list's whole row: in a cell of the multi-column
+     grid it was one narrow column beside two empty ones. */
+  li.open { grid-column: 1 / -1; }
   li > button.row { all: unset; display: block; width: 100%; box-sizing: border-box; cursor: pointer;
        padding: 10px 12px; border-radius: 12px; background: var(--card-2, #1c2230);
        -webkit-tap-highlight-color: transparent; }
@@ -97,6 +100,15 @@ const CSS = `
      and the name field — must clear the pinned navigation row above it. */
   .editor { scroll-margin-top: calc(env(safe-area-inset-top, 0px) + 72px); }
   .editor .title { font-weight: 600; font-size: 1rem; margin: 0; }
+  /* With the row's width, the settings sit in two columns; the head, the
+     name, the instruction and the buttons keep the full width. */
+  @media (min-width: 760px) {
+    .editor { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 24px; }
+    .editor > .wide, .editor > .err { grid-column: 1 / -1; }
+  }
+  /* The wide frame scrolls the list inside the component, below the navigation
+     row (styles.css): nothing to clear there. */
+  @media (min-width: 1000px) and (min-height: 480px) { .editor { scroll-margin-top: 8px; } }
   .editor .lead { font-size: .86rem; color: var(--muted, #8b93a3); margin-top: 3px; }
   .editor .k { font-size: .7rem; font-weight: 600; letter-spacing: .05em; text-transform: uppercase;
                color: var(--muted, #8b93a3); margin-bottom: 5px; }
@@ -693,7 +705,7 @@ class RetinueContacts extends HTMLElement {
       f.handles.some((h) => h.channel === this._fromLink.channel && h.handle === this._fromLink.handle)
       ? this._fromLink : null;
     const head = isNew
-      ? `<div><h3 class="title">New contact</h3>` +
+      ? `<div class="wide"><h3 class="title">New contact</h3>` +
         (link
           ? `<div class="lead">Nobody in the address book has the ${esc(HANDLE_NOUN[link.channel] || link.channel)} ` +
             `<b>${esc(link.handle)}</b> yet. Name them below to add them — or, if they are already here, cancel ` +
@@ -701,7 +713,7 @@ class RetinueContacts extends HTMLElement {
           : '') + `</div>`
       : '';
     return `<div class="editor">` + head +
-      `<div class="dict-field line"><input type="text" data-set="name" data-dictate-field="contact-name:${esc(this._open)}" ` +
+      `<div class="dict-field line wide"><input type="text" data-set="name" data-dictate-field="contact-name:${esc(this._open)}" ` +
       `value="${esc(f.name)}" placeholder="Their name" autocomplete="off">` +
       `${dictateButtonHtml(`contact-name:${this._open}`, 'Dictate the name')}</div>` +
       where +
@@ -729,7 +741,7 @@ class RetinueContacts extends HTMLElement {
       `e-mail and its domains included. Mail from anyone who is neither a VIP nor instructed buys no model turn; ` +
       `by default it is only listed, and it waits for the digest or rings only as their importance and the modes they may interrupt in say.</div></div>` +
       this._instructionField(f, busy) +
-      `<div class="actions"><button class="btn primary" data-act="save"${busy}>${isNew ? 'Add the contact' : 'Save'}</button>` +
+      `<div class="actions wide"><button class="btn primary" data-act="save"${busy}>${isNew ? 'Add the contact' : 'Save'}</button>` +
       `<button class="btn" data-act="cancel"${busy}>Cancel</button></div>` +
       (this._error ? `<div class="err">${esc(this._error)}</div>` : '') +
       `</div>`;
@@ -746,7 +758,7 @@ class RetinueContacts extends HTMLElement {
       ? `<select data-set="instruction-from"${busy}><option value="">Copy instruction from…</option>` +
         others.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('') + `</select>`
       : '';
-    return `<div><div class="k">Instruction</div>` +
+    return `<div class="wide"><div class="k">Instruction</div>` +
       `<div class="dict-field"><textarea data-set="instruction" data-dictate-field="contact-instruction:${esc(this._open)}" ` +
       `rows="3" maxlength="2000"${busy} ` +
       `placeholder="e.g. Draft a reply to every message. When a visit moves, add it to the calendar — you have my approval for that. Ring me only if it is about today or tomorrow.">` +
@@ -771,8 +783,8 @@ class RetinueContacts extends HTMLElement {
     let body;
     if (!d) body = `<p class="muted">${this._error ? '' : 'Loading…'}</p>`;
     else {
-      const rows = list.map((c) => (this._open === c.id ? `<li>${this._editor()}</li>` : this._row(c))).join('');
-      body = (this._open === 'new' ? `<ul style="margin-bottom:10px"><li>${this._editor()}</li></ul>` : '') +
+      const rows = list.map((c) => (this._open === c.id ? `<li class="open">${this._editor()}</li>` : this._row(c))).join('');
+      body = (this._open === 'new' ? `<ul style="margin-bottom:10px"><li class="open">${this._editor()}</li></ul>` : '') +
         (rows ? `<ul>${rows}</ul>` : `<p class="muted">${this._q ? 'Nobody matches.' : 'Nobody in the address book yet.'}</p>`);
     }
     root.innerHTML = `<style>${CSS}${DICTATE_CSS}</style>` +
