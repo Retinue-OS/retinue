@@ -20,8 +20,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # The pin carries the whatsmeow build, and with it the WhatsApp Web client
 # version the bridge announces. WhatsApp retires old versions server-side: once
 # it does, every connect fails with "Client outdated (405)" and no restart helps
-# — only a newer neonize does (0.4.3.post0 was cut off on 2026-11-02).
-RUN pip install --no-cache-dir neonize==0.10.0 requests langdetect
+# — only a newer neonize does (0.4.3.post0 was cut off on 2026-11-02, 0.10.0 on 2026-12-21).
+# .github/workflows/check-neonize.yml opens a bump PR when PyPI has a newer one.
+RUN pip install --no-cache-dir neonize==0.13.0 requests langdetect
 
 # Session store persists on the whatsapp-data volume (see docker-compose.yml).
 RUN mkdir -p /root/.local/share/whatsapp

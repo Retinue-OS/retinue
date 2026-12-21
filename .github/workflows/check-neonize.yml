@@ -1,0 +1,90 @@
+name: Check neonize version
+
+# neonize carries the whatsmeow build and with it the WhatsApp Web client
+# version the gateway announces. WhatsApp retires old client versions
+# server-side ("Client outdated (405)"), so a stale pin takes the WhatsApp
+# gateway down without warning. This opens a bump PR as soon as PyPI has a
+# newer release, like check-signal-cli.yml does for signal-cli.
+
+on:
+  schedule:
+    # Daily at 07:00 UTC: a retired client version breaks the gateway at once.
+    - cron: "0 7 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Get pinned version
+        id: pinned
+        run: |
+          VERSION=$(grep -oP 'neonize==\K[0-9]+(\.[0-9]+)*(\.post[0-9]+)?' whatsapp-gateway/Dockerfile)
+          if [ -z "$VERSION" ]; then
+            echo "No neonize==<version> pin found in whatsapp-gateway/Dockerfile" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Pinned version: $VERSION"
+
+      - name: Get latest release
+        id: latest
+        run: |
+          # info.version is PyPI's latest non-prerelease version.
+          LATEST=$(curl -fsSL https://pypi.org/pypi/neonize/json | jq -r '.info.version')
+          if ! echo "$LATEST" | grep -qE '^[0-9]+(\.[0-9]+)*(\.post[0-9]+)?$'; then
+            echo "Unexpected version format from PyPI: $LATEST" >&2
+            exit 1
+          fi
+          echo "version=$LATEST" >> "$GITHUB_OUTPUT"
+          echo "Latest version: $LATEST"
+
+      - name: Compare versions
+        id: compare
+        run: |
+          PINNED="${{ steps.pinned.outputs.version }}"
+          LATEST="${{ steps.latest.outputs.version }}"
+          if [ "$(printf '%s\n' "$PINNED" "$LATEST" | sort -V | tail -1)" = "$LATEST" ] && [ "$PINNED" != "$LATEST" ]; then
+            echo "needs_update=true" >> "$GITHUB_OUTPUT"
+            echo "New version available: $LATEST (pinned: $PINNED)"
+          else
+            echo "needs_update=false" >> "$GITHUB_OUTPUT"
+            echo "Already up to date ($PINNED)"
+          fi
+
+      - name: Create bump PR
+        if: steps.compare.outputs.needs_update == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PINNED: ${{ steps.pinned.outputs.version }}
+          LATEST: ${{ steps.latest.outputs.version }}
+        run: |
+          BRANCH="bump/neonize-${LATEST}"
+
+          # Skip if a PR for this version already exists
+          if [ "$(gh pr list --head "$BRANCH" --state all --json number --jq 'length')" -gt 0 ]; then
+            echo "PR already exists for $BRANCH, skipping"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git checkout -b "$BRANCH"
+          sed -i -E "s/neonize==[0-9]+(\.[0-9]+)*(\.post[0-9]+)?/neonize==${LATEST}/" whatsapp-gateway/Dockerfile
+          git add whatsapp-gateway/Dockerfile
+          git commit -m "chore: bump neonize from ${PINNED} to ${LATEST}"
+          git push origin "$BRANCH"
+
+          gh pr create \
+            --title "chore: bump neonize from ${PINNED} to ${LATEST}" \
+            --body "$(printf 'Automated version bump detected by the daily neonize release check.\n\nneonize carries the whatsmeow build and the WhatsApp Web client version the gateway announces; WhatsApp retires old versions with \"Client outdated (405)\".\n\n- **Previous version:** %s\n- **New version:** %s\n- **Release:** https://pypi.org/project/neonize/%s/\n\nCheck the release for API changes the gateway uses (`scripts/whatsapp-gateway.py`). After merging and moving the deployment pin, run:\n```\ndocker compose up -d --build whatsapp-gateway\n```' "$PINNED" "$LATEST" "$LATEST")" \
+            --base main \
+            --head "$BRANCH"
