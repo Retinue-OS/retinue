@@ -43,6 +43,9 @@ import { dictateButtonHtml, wireDictation, DICTATE_CSS } from './dictate-field.j
 
 const CHANNELS = ['email', 'sms', 'signal', 'whatsapp', 'telegram'];
 const CHANNEL_LABEL = { email: 'E-mail', sms: 'Phone', signal: 'Signal', whatsapp: 'WhatsApp', telegram: 'Telegram' };
+// What the new-contact hint calls a handle of each channel, mid-sentence.
+const HANDLE_NOUN = { email: 'e-mail address', sms: 'phone number', signal: 'Signal account',
+  whatsapp: 'WhatsApp account', telegram: 'Telegram account' };
 const IMPORTANCE = [
   [null, 'no prior'], [0, '0 · ignore'], [1, '1 · low'], [2, '2'], [3, '3'], [4, '4 · high'], [5, '5 · top'],
 ];
@@ -93,7 +96,7 @@ const CSS = `
   /* Scrolled into view from a link (_openWanted), the card's top — its title
      and the name field — must clear the pinned navigation row above it. */
   .editor { scroll-margin-top: calc(env(safe-area-inset-top, 0px) + 72px); }
-  .editor .title { font-weight: 600; font-size: 1rem; }
+  .editor .title { font-weight: 600; font-size: 1rem; margin: 0; }
   .editor .lead { font-size: .86rem; color: var(--muted, #8b93a3); margin-top: 3px; }
   .editor .k { font-size: .7rem; font-weight: 600; letter-spacing: .05em; text-transform: uppercase;
                color: var(--muted, #8b93a3); margin-bottom: 5px; }
@@ -684,13 +687,17 @@ class RetinueContacts extends HTMLElement {
       `<div class="handle domain"><span class="ch">Domain</span><span>${esc(d)}</span>` +
       `<span class="covers">${esc(domainCovers(d))}</span>` +
       `<button class="x" data-act="drop-domain" data-v="${i}" aria-label="Remove the domain ${esc(d)}">✕</button></div>`).join('');
-    const link = isNew && this._fromLink;
+    // The hint speaks of the handle the link brought, so only while the form
+    // still carries it: removed, it is no longer what is being filed.
+    const link = isNew && this._fromLink &&
+      f.handles.some((h) => h.channel === this._fromLink.channel && h.handle === this._fromLink.handle)
+      ? this._fromLink : null;
     const head = isNew
-      ? `<div><div class="title">New contact</div>` +
+      ? `<div><h3 class="title">New contact</h3>` +
         (link
-          ? `<div class="lead">Nobody in the address book holds this ${esc(CHANNEL_LABEL[link.channel] || link.channel)} ` +
-            `handle yet. Name them below to add them — or, if they are already here, cancel and add the handle ` +
-            `to that person instead.</div>`
+          ? `<div class="lead">Nobody in the address book has the ${esc(HANDLE_NOUN[link.channel] || link.channel)} ` +
+            `<b>${esc(link.handle)}</b> yet. Name them below to add them — or, if they are already here, cancel ` +
+            `and add it to that person instead.</div>`
           : '') + `</div>`
       : '';
     return `<div class="editor">` + head +
