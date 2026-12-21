@@ -15,6 +15,7 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  actions: write  # start tests.yml on the bump branch
 
 jobs:
   check:
@@ -59,6 +60,18 @@ jobs:
             echo "Already up to date ($PINNED)"
           fi
 
+      # Check the candidate against the API the gateway uses before proposing
+      # it; a failure fails this run, so a breaking release shows up as a red
+      # scheduled run instead of a PR that looks mergeable.
+      - name: Test the new version against the gateway
+        if: steps.compare.outputs.needs_update == 'true'
+        env:
+          LATEST: ${{ steps.latest.outputs.version }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libmagic1
+          python3 -m pip install "neonize==${LATEST}"
+          python3 tests/test_neonize_api.py
+
       - name: Create bump PR
         if: steps.compare.outputs.needs_update == 'true'
         env:
@@ -88,3 +101,9 @@ jobs:
             --body "$(printf 'Automated version bump detected by the daily neonize release check.\n\nneonize carries the whatsmeow build and the WhatsApp Web client version the gateway announces; WhatsApp retires old versions with \"Client outdated (405)\".\n\n- **Previous version:** %s\n- **New version:** %s\n- **Release:** https://pypi.org/project/neonize/%s/\n\nCheck the release for API changes the gateway uses (`scripts/whatsapp-gateway.py`). After merging and moving the deployment pin, run:\n```\ndocker compose up -d --build whatsapp-gateway\n```' "$PINNED" "$LATEST" "$LATEST")" \
             --base main \
             --head "$BRANCH"
+
+          # A push and PR made with GITHUB_TOKEN trigger no pull_request run,
+          # so the PR would carry no checks. A workflow_dispatch is exempt
+          # from that rule: start the test suite on the branch explicitly; its
+          # result shows on the PR's head commit.
+          gh workflow run tests.yml --ref "$BRANCH"
