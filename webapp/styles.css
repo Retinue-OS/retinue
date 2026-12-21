@@ -324,4 +324,7 @@ retinue-project-page { flex: 1; min-height: 0; }
   main:has(> retinue-conversations[full]) > retinue-conversations { flex: 1; min-height: 0; }
   main:has(> retinue-projects[full]) > retinue-projects { flex: 1; min-height: 0; overflow-y: auto; }
   main:has(> retinue-news[full]) > retinue-news { flex: 1; min-height: 0; overflow-y: auto; }
+  /* The address book likewise: in the fixed frame its list would run past
+     the frame's foot, and the pinned navigation row scroll away with it. */
+  main:has(> retinue-contacts) > retinue-contacts { flex: 1; min-height: 0; overflow-y: auto; }
 }
