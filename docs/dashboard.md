@@ -3181,7 +3181,14 @@ fan, an engine), not a voice — a gain control can squeeze speech above the
 threshold with no dip, but a voice still swings: the floor jumps to it, and
 if it was all the take had heard, the take goes back to waiting. Only a take
 that ends on a pause after speech is transcribed and sent, on the same path
-as ➤; the loop waits for the answer, and repeats. Every other end goes to the
+as ➤ — without that pause: the recorder's slices that arrived more than
+`TAIL_KEEP_MS` (600 ms) after the last voiced frame are left out of the upload
+(`keepThrough`), since trailing silence is where Whisper makes text up (a
+subtitle-style line, or an echo of the last words). The cut is skipped (the take
+uploads whole) when the recorder delivered its slices irregularly — a gap
+over two timeslices before the cut — since a late slice holds older audio
+than its arrival time says, and cutting by it could clip the last word. Takes ended any other way
+upload whole; the loop waits for the answer, and repeats. Every other end goes to the
 draft for review, never out — and the two are told apart by ear: a soft
 low gong once a take's send went through (one whose send turns back, its
 transcript left in the box, gets the whistle instead), a
@@ -3511,6 +3518,18 @@ It is **one tool-less model call**, like the transcript cleanup: no thread,
 no session kept (`--no-session-persistence`), no tools or MCP servers, the
 allowlisted session environment, run away from `/workspace`; the dictation
 vocabulary rides along so names come out spelled right.
+
+**The field's text rides along.** The keyboard also sends what is already in
+the app's field — the selection there if there is one (`"field_scope":
+"selection"`), else the whole field (`"all"`), as `"field"` (at most 20 000
+characters; a field it cannot read in full is not sent). The draft can then be
+an instruction about that text: "delete the last two words", "fix the typos",
+"more formal". The model starts its reply with a line `[replace]` or
+`[insert]`, which the gateway strips and returns as `"mode"`: on `replace`
+the keyboard selects the text it sent (the whole field, or the selection kept
+as it was) so *Type it in* overwrites it; on `insert` — and whenever no field
+was sent or the line is missing — it types at the cursor as before. The field's
+text reaches the model only on Process, like the draft.
 
 **Its model** is chosen on Settings › Instance › *Ara keyboard*
 (`GET`/`POST /keyboard/settings`, `{"process_model"}`, stored in
