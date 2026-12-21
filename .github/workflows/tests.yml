@@ -20,6 +20,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Bump PRs opened by a workflow with GITHUB_TOKEN get no pull_request run
+  # (GitHub suppresses events caused by that token); their workflow starts
+  # this one on the PR branch instead (check-neonize.yml).
+  workflow_dispatch: {}
 
 jobs:
   test:
@@ -36,6 +40,14 @@ jobs:
       # what tests/test_edge_forge.py reads the compose and route files with.
       - name: Install test dependencies
         run: pip install markdown-it-py requests pywebpush rdflib pyyaml
+
+      # tests/test_neonize_api.py checks the WhatsApp gateway's neonize calls
+      # against the version whatsapp-gateway/Dockerfile pins; neonize needs
+      # libmagic at import time.
+      - name: Install the pinned neonize
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libmagic1
+          pip install "neonize==$(grep -oP 'neonize==\K[0-9]+(\.[0-9]+)*(\.post[0-9]+)?' whatsapp-gateway/Dockerfile)"
 
       - name: Run test suite
         run: |
