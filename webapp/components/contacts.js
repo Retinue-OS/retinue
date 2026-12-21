@@ -90,6 +90,11 @@ const CSS = `
                inside it instead of widening the page past the screen. */
             grid-template-columns: minmax(0, 1fr); }
   .editor > * { min-width: 0; }
+  /* Scrolled into view from a link (_openWanted), the card's top — its title
+     and the name field — must clear the pinned navigation row above it. */
+  .editor { scroll-margin-top: calc(env(safe-area-inset-top, 0px) + 72px); }
+  .editor .title { font-weight: 600; font-size: 1rem; }
+  .editor .lead { font-size: .86rem; color: var(--muted, #8b93a3); margin-top: 3px; }
   .editor .k { font-size: .7rem; font-weight: 600; letter-spacing: .05em; text-transform: uppercase;
                color: var(--muted, #8b93a3); margin-bottom: 5px; }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
@@ -303,6 +308,9 @@ class RetinueContacts extends HTMLElement {
     this._focus = null;     // spheres + modes, for the choices
     this._q = '';
     this._open = null;      // id of the contact being edited, or 'new'
+    // The handle a link asked for that nobody holds: the new contact's form
+    // says it was started for it, so the empty form is not a riddle.
+    this._fromLink = null;
     this._form = null;
     this._busy = false;
     this._error = '';
@@ -342,6 +350,7 @@ class RetinueContacts extends HTMLElement {
       this._startEdit(hit.id);
     } else if (want.handle) {
       this._startEdit('new');
+      this._fromLink = { channel: want.channel, handle: canonicalHandle(want.channel, want.handle) };
       // Filed as the address book spells it: a chat key's JID as its number.
       this._form.handles.push({ channel: want.channel, handle: canonicalHandle(want.channel, want.handle) });
       this.render();
@@ -378,6 +387,7 @@ class RetinueContacts extends HTMLElement {
   _startEdit(id) {
     const c = id === 'new' ? null : this._contact(id);
     this._open = id;
+    this._fromLink = null;
     this._error = '';
     this._form = c
       ? { name: c.name, sphere: c.sphere || '', tags: [...(c.tags || [])], importance: c.importance,
@@ -674,7 +684,16 @@ class RetinueContacts extends HTMLElement {
       `<div class="handle domain"><span class="ch">Domain</span><span>${esc(d)}</span>` +
       `<span class="covers">${esc(domainCovers(d))}</span>` +
       `<button class="x" data-act="drop-domain" data-v="${i}" aria-label="Remove the domain ${esc(d)}">✕</button></div>`).join('');
-    return `<div class="editor">` +
+    const link = isNew && this._fromLink;
+    const head = isNew
+      ? `<div><div class="title">New contact</div>` +
+        (link
+          ? `<div class="lead">Nobody in the address book holds this ${esc(CHANNEL_LABEL[link.channel] || link.channel)} ` +
+            `handle yet. Name them below to add them — or, if they are already here, cancel and add the handle ` +
+            `to that person instead.</div>`
+          : '') + `</div>`
+      : '';
+    return `<div class="editor">` + head +
       `<div class="dict-field line"><input type="text" data-set="name" data-dictate-field="contact-name:${esc(this._open)}" ` +
       `value="${esc(f.name)}" placeholder="Their name" autocomplete="off">` +
       `${dictateButtonHtml(`contact-name:${this._open}`, 'Dictate the name')}</div>` +

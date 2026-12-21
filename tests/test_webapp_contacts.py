@@ -487,6 +487,24 @@ await ok('?channel=&handle= opens its holder, else a new contact with it filled 
   assert.equal(held2._open, 'wa');
 });
 
+await ok('a new contact started from a link says so; one opened by hand only carries the title', async () => {
+  const fresh = await mountAt('?channel=whatsapp&handle=221839523619054%40lid');
+  const h = editor(fresh);
+  assert.ok(h.includes('<div class="title">New contact</div>'), h);
+  assert.ok(h.includes('Nobody in the address book holds this WhatsApp handle yet.'), h);
+  assert.ok(h.indexOf('class="title"') < h.indexOf('data-set="name"'), 'the title comes before the name field');
+  // The same page, "+ New contact" pressed: the title, but no word about a link.
+  click(fresh, 'new');
+  assert.ok(editor(fresh).includes('<div class="title">New contact</div>'));
+  assert.ok(!editor(fresh).includes('Nobody in the address book holds'), editor(fresh));
+  const byHand = await mount();
+  click(byHand, 'new');
+  assert.ok(!editor(byHand).includes('Nobody in the address book holds'));
+  // A person who exists gets neither.
+  const held = await mountAt('?contact=acme');
+  assert.ok(!editor(held).includes('class="title"'), editor(held));
+});
+
 await ok('an id the book no longer has says so, and opens nothing', async () => {
   const el = await mountAt('?contact=gone');
   assert.equal(el._open, null);
