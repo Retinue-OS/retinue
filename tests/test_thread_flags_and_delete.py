@@ -28,6 +28,7 @@ import sys
 import tempfile
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import redirect_stderr
 from http.server import ThreadingHTTPServer
@@ -139,6 +140,134 @@ def test_flags(gw: Gateway):
     check("the bar's Archive leaves muted alone", status == 200 and body["muted"] is False)
 
 
+def test_bin(gw: Gateway):
+    print("The Bin (issue #505): binned threads, kept until the Shredder")
+    from datetime import datetime, timedelta, timezone
+    gw.edge(True)   # the Bin is the user's act: through the reverse proxy
+    cid = gw.open_thread("An offer nobody wants")
+    status, body = gw.call("POST", f"/conversations/{cid}/flags", {"starred": True})
+    status, body = gw.call("POST", f"/conversations/{cid}/flags", {"binned": True})
+    check("binning answers the summary", status == 200 and body.get("archived") is True
+          and bool(body.get("binned_at")), str(body))
+    check("…unstarred: a star is never in the Bin", body.get("starred") is False, str(body))
+    check("…with when it will be shredded", bool(body.get("shred_at")), str(body))
+    check("it is listed in the Bin", gw.summary(cid, "bin=1") is not None)
+    check("…and not on the Shelf", gw.summary(cid, "archived=1") is None)
+    check("…nor in the active list", gw.summary(cid, "") is None)
+
+    status, _ = gw.call("POST", f"/internal/conversations/{cid}/messages", {"message": "Cancelled, mail sent"}, agent=True)
+    conv = gw.wg._load_conv(cid)
+    check("right after binning, an agent's reply still lands", status == 201, str(status))
+    check("…and leaves it in the Bin", conv["archived"] is True and bool(conv.get("binned_at")))
+    status, _ = gw.call("POST", f"/internal/conversations/{cid}/flags", {"binned": False}, agent=True)
+    check("the agent endpoint cannot unbin", status == 400, str(status))
+    status, body = gw.call("POST", f"/internal/conversations/{cid}/flags", {"archived": False}, agent=True)
+    check("…nor un-archive a binned thread", status == 409 and body.get("closed") is True, f"{status} {body}")
+
+    from datetime import timedelta as _td
+    long_ago = (datetime.now(timezone.utc) - _td(hours=gw.wg.THREAD_BIN_OPEN_HOURS, minutes=1)).isoformat()
+    gw.wg._conv_set_flags(cid, binned_at=long_ago)
+    before = len((gw.wg._load_conv(cid) or {}).get("messages") or [])
+    status, body = gw.call("POST", f"/internal/conversations/{cid}/messages",
+                           {"message": "The cancellation was refused"}, agent=True)
+    check(f"after {gw.wg.THREAD_BIN_OPEN_HOURS:g} h an agent's message is refused",
+          status == 409 and body.get("closed") is True, f"{status} {body}")
+    check("…and nothing was written", len(gw.wg._load_conv(cid)["messages"]) == before)
+    key = "test:closed-bin-key"
+    kid = gw.open_thread("Keyed and binned", key=key)
+    gw.call("POST", f"/conversations/{kid}/flags", {"binned": True})
+    gw.wg._conv_set_flags(kid, binned_at=long_ago)
+    status, body = gw.call("POST", "/internal/conversations", {"message": "Something new", "key": key}, agent=True)
+    check("a keyed open folding into it is refused too", status == 409 and body.get("closed") is True, f"{status} {body}")
+    notify = _load("conversation_notify_bin_test", "conversation_notify.py")
+    notifier = notify.ConversationNotifier(base_url=gw.base + "/internal/conversations",
+                                           token=TOKEN, log_prefix="[test]")
+    check("the monitors' notifier hears a closed thread as gone", notifier.append(cid, "x") == notify.DELETED)
+    gw.call("POST", f"/conversations/{cid}/messages", {"message": "Actually, tell me more"})
+    conv = gw.wg._load_conv(cid)
+    check("the user writing takes it out, onto the Shelf", conv["archived"] is True and not conv.get("binned_at"), str(conv))
+    status, _ = gw.call("POST", f"/internal/conversations/{cid}/messages", {"message": "Here is more"}, agent=True)
+    check("…and open to agents again", status == 201, str(status))
+
+    gw.call("POST", f"/conversations/{cid}/flags", {"binned": True})
+    status, body = gw.call("POST", f"/conversations/{cid}/flags", {"binned": False, "archived": False})
+    check("Restore from the Bin", status == 200 and not body.get("binned_at") and body["archived"] is False, str(body))
+    gw.call("POST", f"/conversations/{cid}/flags", {"binned": True})
+    status, body = gw.call("POST", f"/conversations/{cid}/unarchive")
+    check("unarchive also empties binned_at", status == 200 and not body.get("binned_at"), str(body))
+    # The thread bar's place buttons (docs/dashboard.md, "Desk · Shelf · Bin
+    # on every conversation"): Desk and Shelf from the Bin, as they send them.
+    gw.call("POST", f"/conversations/{cid}/flags", {"muted": True})
+    gw.call("POST", f"/conversations/{cid}/flags", {"binned": True})
+    status, body = gw.call("POST", f"/conversations/{cid}/flags",
+                           {"archived": False, "muted": False, "binned": False})
+    check("the Desk button: out of the Bin, unarchived, unmuted",
+          status == 200 and not body.get("binned_at") and body["archived"] is False
+          and body["muted"] is False, str(body))
+    gw.call("POST", f"/conversations/{cid}/flags", {"binned": True})
+    status, body = gw.call("POST", f"/conversations/{cid}/flags", {"archived": True, "binned": False})
+    check("the Shelf button from the Bin: archived, out of the Bin",
+          status == 200 and not body.get("binned_at") and body["archived"] is True, str(body))
+    check("…listed on the Shelf", gw.summary(cid, "archived=1") is not None)
+
+    comp = gw.open_thread("A chat's companion")
+    gw.wg._conv_set_flags(comp, kind="companion")
+    status, _ = gw.call("POST", f"/conversations/{comp}/flags", {"binned": True})
+    check("a companion is not binned on its own", status == 409, str(status))
+
+    old = gw.open_thread("Long forgotten")
+    gw.call("POST", f"/conversations/{old}/flags", {"binned": True})
+    fresh = gw.open_thread("Binned just now")
+    gw.call("POST", f"/conversations/{fresh}/flags", {"binned": True})
+    now = datetime.now(timezone.utc)
+    gw.wg._conv_set_flags(old, binned_at=(now - timedelta(days=gw.wg.CHAT_BIN_DAYS + 1)).isoformat())
+    with patch.object(gw.wg, "_binned_projects", lambda: []):
+        erased = gw.wg._bin_shred_due(now=now)
+    check("the Shredder erases a thread past its days", old in erased and fresh not in erased, str(erased))
+    status, _ = gw.call("GET", f"/conversations/{old}")
+    check("…for good: it answers 410", status == 410, str(status))
+    check("…and the fresh one stays", gw.wg._load_conv(fresh) is not None)
+
+
+def test_bin_gates(gw: Gateway):
+    print("POST /conversations/<id>/flags {binned} — who may")
+    cid = gw.open_thread("An audit record nobody may bin but the user")
+    ara_row = "/chats/" + urllib.parse.quote(f"ara:{cid}", safe="") + "/flags"
+    gw.edge(False)
+    status, body = gw.call("POST", f"/conversations/{cid}/flags", {"binned": True})
+    check("binning is refused from inside the container", status == 403, str(status))
+    check("…naming the reverse proxy", "reverse proxy" in body.get("error", ""), str(body))
+    status, _ = gw.call("POST", f"/conversations/{cid}/flags", {"binned": True}, agent=True)
+    check("…the agent token is no way around it", status == 403, str(status))
+    status, _ = gw.call("POST", ara_row, {"binned": True})
+    check("…nor the thread's row on the Chats page", status == 403, str(status))
+    check("…and the thread is not in the Bin", not (gw.wg._load_conv(cid) or {}).get("binned_at"))
+    status, body = gw.call("POST", f"/conversations/{cid}/flags", {"archived": True})
+    check("archiving stays open to any caller", status == 200 and body["archived"] is True, str(body))
+
+    gw.edge(True)
+    cross = {"Sec-Fetch-Site": "cross-site"}
+    status, _ = gw.call("POST", f"/conversations/{cid}/flags", {"binned": True}, headers=cross)
+    check("a cross-site Bin is refused", status == 403, str(status))
+    status, _ = gw.call("POST", f"/conversations/{cid}/flags", {"archived": False}, headers=cross)
+    check("…and so is any cross-site flag", status == 403, str(status))
+    status, _ = gw.call("POST", ara_row, {"binned": True}, headers=cross)
+    check("…on the thread's chat row too", status == 403, str(status))
+    check("…and the thread is not in the Bin", not (gw.wg._load_conv(cid) or {}).get("binned_at"))
+    status, body = gw.call("POST", ara_row, {"binned": True})
+    check("the user's own Bin, from the chat row", status == 200 and bool(body.get("binned_at")), str(body))
+
+    # The chat row speaks the chats' flags: its Mute archives too.
+    gw.call("POST", ara_row, {"binned": False, "archived": False, "muted": False})
+    status, body = gw.call("POST", ara_row, {"muted": True})
+    check("a Mute on the thread's chat row takes it off the Desk",
+          status == 200 and body["muted"] is True and body["archived"] is True, str(body))
+    gw.call("POST", f"/conversations/{cid}/flags", {"archived": False, "muted": False})
+    status, body = gw.call("POST", f"/conversations/{cid}/flags", {"muted": True})
+    check("…while the thread's own Mute leaves archived alone",
+          status == 200 and body["muted"] is True and body["archived"] is False, str(body))
+
+
 def test_delete_gates(gw: Gateway):
     print("POST /conversations/<id>/delete — who may")
     cid = gw.open_thread("Keep me unless the user says so")
@@ -224,7 +353,7 @@ def test_delete_erases(gw: Gateway):
     check("…and a live one as delivered", notifier.append(live, "Still down.") is True)
 
 
-def _run_push(mod, argv, error=None, response=None):
+def _run_push(mod, argv, error=None, response=None, body=None):
     captured = {}
 
     def fake_urlopen(req, timeout=None):
@@ -232,7 +361,7 @@ def _run_push(mod, argv, error=None, response=None):
         captured["payload"] = json.loads(req.data.decode("utf-8"))
         if error is not None:
             raise urllib.error.HTTPError(req.full_url, error, "Gone", {},
-                                         BytesIO(b'{"error": "the user deleted this conversation"}'))
+                                         BytesIO(body or b'{"error": "the user deleted this conversation"}'))
 
         class R:
             def __enter__(self):
@@ -273,6 +402,10 @@ def test_conversation_push():
     code, _, err = _run_push(mod, ["--thread", thread, "News for you"], error=410)
     check("a deleted thread is not a failure", code == 0, str(code))
     check("…and says so", "deleted this thread" in err and "do not reopen" in err, err)
+    code, _, err = _run_push(mod, ["--thread", thread, "News"], error=409,
+                             body=b'{"error": "binned", "closed": true}')
+    check("a thread binned long ago: exit 4", code == 4, str(code))
+    check("…saying to open a new thread", "binned this thread" in err and "new thread" in err, err)
     code, _, err = _run_push(mod, ["--thread", thread, "News"], error=500)
     check("a real error still fails", code == 1, str(code))
 
@@ -295,6 +428,8 @@ def main() -> int:
     gw = Gateway(wg, srv.server_address[1])
     try:
         test_flags(gw)
+        test_bin(gw)
+        test_bin_gates(gw)
         test_delete_gates(gw)
         test_delete_erases(gw)
     finally:

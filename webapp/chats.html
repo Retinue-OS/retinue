@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#0b0d12">
-  <title>Retinue — Chats</title>
+  <title>Retinue — Conversations</title>
 
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icons/icon-192.png">
@@ -20,10 +20,13 @@
     }
   </style>
 
-  <!-- The chats component (components/chats.js) in `full` mode: every chat
-       of every channel from the gateway's GET /chats, no cap, in three tabs:
-       Unread, Read, Archived. Each row opens that chat's own page
-       (chat.html) with the mirror and the companion pane. -->
+  <!-- The Conversations page (issue #505): the chats component
+       (components/chats.js) in `full` mode — every chat of every channel,
+       mail threads and conversations with Ara from the gateway's GET /chats,
+       as one list: the Desk, always sorted, with the Shelf behind a
+       checkbox and the Bin as a view of its own. A chat's row opens its page
+       (chat.html, the mirror beside its companion pane); a conversation
+       with Ara's opens conversations.html#conversation-<id>. -->
   <script type="module" src="/components/chats.js"></script>
   <script type="module" src="/components/nav.js"></script>
   <!-- The minimized pages: threads, chats and projects parked one tap away
@@ -32,8 +35,8 @@
 </head>
 <body>
   <main>
-    <retinue-nav current="chats"></retinue-nav>
-    <retinue-chats full heading="Chats"></retinue-chats>
+    <retinue-nav current="conversations"></retinue-nav>
+    <retinue-chats full heading="Conversations"></retinue-chats>
     <retinue-shelf></retinue-shelf>
   </main>
 

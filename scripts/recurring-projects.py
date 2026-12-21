@@ -76,6 +76,16 @@ project that has an ``expected_by`` at all — a handful, in practice — and th
 per-file check decides. The alternative, a fixed look-ahead horizon in the
 query, would silently wake anything with a longer lead too late.
 
+**Shelved by the user.** A project the user put on the Shelf from the
+dashboard (``shelved_at``, issue #505) rests the same way without being
+paused: it is not the agents' to sweep, and it comes back to the Desk on its
+date — ``next_due`` for a cadence, else ``expected_by`` less
+``remind_before`` (``project_places.shelf_return``). On that date this job
+clears ``shelved_at``; nothing else changes and no reminder thread opens,
+since a shelved project never left the attention list, where its date is
+its deadline already. The dashboard reads the place by the same rule, so the
+two agree whichever is first.
+
 De-duplication needs no state file: the gate requires ``paused: true``, and the
 first reactivation flips that to false, so the project no longer matches. The
 file (not the lagging store) is re-read as the authority right before acting,
@@ -103,6 +113,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import attention_cli  # noqa: E402
+import project_places  # noqa: E402
 
 KB = "https://w3id.org/retinue/kb#"
 ENDPOINT = os.environ.get("SPARQL_ENDPOINT_LIFE", "http://qlever-life:7001")
@@ -128,18 +139,20 @@ PREFIX kb: <__KB__>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 SELECT ?project ?g ?recurring ?nextDue ?expectedBy ?title WHERE {
   GRAPH ?g {
-    ?project a kb:Project ;
-             kb:paused true .
+    ?project a kb:Project .
+    { ?project kb:paused true } UNION { ?project kb:shelvedAt ?shelved }
     OPTIONAL { ?project kb:recurring ?recurring }
     OPTIONAL { ?project kb:nextDue ?nextDue }
     OPTIONAL { ?project kb:expectedBy ?expectedBy }
     OPTIONAL { ?project kb:title ?title }
     FILTER NOT EXISTS { ?project kb:status "done" }
     FILTER NOT EXISTS { ?project kb:resolved true }
+    FILTER NOT EXISTS { ?project kb:binnedAt ?binned }
     FILTER (
       (BOUND(?recurring) && LCASE(STR(?recurring)) IN ("monthly", "quarterly")
        && BOUND(?nextDue) && ?nextDue <= "__TODAY__"^^xsd:date)
       || BOUND(?expectedBy)
+      || (BOUND(?shelved) && BOUND(?nextDue))
     )
   }
 }
@@ -455,12 +468,25 @@ def main() -> int:
                   file=sys.stderr)
             continue
 
+        if is_finished(fm) or fm.get("binned_at", "").strip():
+            continue
+        # Shelved by the user (issue #505): on its date, back to the Desk —
+        # shelved_at cleared, nothing else. A paused one wakes as below.
+        if fm.get("shelved_at", "").strip() and not as_bool(fm.get("paused", "false")):
+            back = project_places.shelf_return(fm)
+            if back is None or today < back:
+                continue
+            print(f"[recurring-projects] {proj}: shelved, back on the Desk on "
+                  f"{back.isoformat()} (today {today})")
+            if not args.dry_run:
+                path.write_text(project_places.frontmatter_update(text, {"shelved_at": None}))
+            acted += 1
+            continue
+
         # File is the authority: the store lags behind the filesystem, so a
         # project reactivated on a prior run may still show paused=true in the
         # store. Trust the file.
         if not as_bool(fm.get("paused", "false")):
-            continue
-        if is_finished(fm):
             continue
 
         plan = wake_plan(fm, r)
@@ -492,6 +518,8 @@ def main() -> int:
             block = m.group(1)
             block = set_field(block, "paused", "false")
             block = set_field(block, "waiting_since", today.isoformat())
+            # Awake is on the Desk: a shelving the user made meanwhile ends.
+            block = "\n".join(ln for ln in block.split("\n") if not ln.startswith("shelved_at:"))
             path.write_text(f"---\n{block}\n---\n" + text[m.end():])
 
         # The thread is about this project: the home screen shows it in the

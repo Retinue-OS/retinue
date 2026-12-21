@@ -27,7 +27,9 @@
 //                     (a messenger chat's companion belongs to its chat).
 //                     A child with slot="bar-start" is shown at the bar's
 //                     left end (the host's pane name, a help button), and
-//                     keeps the bar up before the thread exists. The bar is
+//                     keeps the bar up before the thread exists; one with
+//                     slot="bar-end" at its right end (the chat page's
+//                     cross that closes a companion). The bar is
 //                     exposed as part="bar" so a host can hide it (the chat
 //                     page does, while the phone keyboard is up).
 //   stamp="clock"     stamp messages with the clock time instead of an age,
@@ -51,6 +53,10 @@
 //   shelf-leave       leaving this thread while Ara's turn is running puts it
 //                     on the shelf by itself (thread keys only — a chat page
 //                     does that for its own chat).
+//   about             a button in the bar that asks the host (event
+//                     `retinue-about`) to show or hide a side panel of
+//                     conversations about this one (issue #505);
+//                     `about-open` marks it pressed while that shows.
 //   minimize          a minimize button in the bar: the thread goes on the
 //                     shelf where it is, and the host gets `retinue-back`.
 //   continuous        open in continuous conversation (components/continuous.js):
@@ -84,7 +90,7 @@
 //                     The element goes on as that thread; the host adjusts its
 //                     own state (an address bar entry, say).
 //   retinue-sent      a message went out: {id, conversation}.
-//   retinue-archived  the thread was archived or restored: {id, archived}.
+//   retinue-archived  the thread moved between Desk, Shelf and Bin: {id, archived, binned}.
 //   retinue-starred   the thread was starred or unstarred: {id, starred}.
 //   retinue-thread    the thread was (re)read: {id, conversation}.
 //   retinue-open      the read-aloud bar asks for another thread: {id} — it
@@ -128,6 +134,7 @@ import { pastedFiles, pastedText } from './clipboard.js';
 import { Reader, speechAvailable } from './speech.js';
 import { openAttentionSheet } from './attention-sheet.js';
 import { shelf, goLive, takeRestore, threadFacts } from './shelf-store.js';
+import { placeButtonsHtml, bindPlaceButtons, placeOfFlags, PLACE_CSS } from './place-buttons.js';
 import {
   isContinuous, setContinuous, touchContinuous, forgetContinuous, voiceTimeouts, Vad, VAD_DEFAULTS, LevelMeter,
   modeEntries, endedByAra, noteAraOff,
@@ -1818,7 +1825,7 @@ class RetinueConversation extends HTMLElement {
     const toggleFocus = !!(prevToggle && root.activeElement === prevToggle);
     const mode = this._id ? 'thread' : 'new';
     const here = esc(this._id);
-    root.innerHTML = `<style>${CSS}${VOICE_CSS}${MD_CSS}</style>` +
+    root.innerHTML = `<style>${CSS}${PLACE_CSS}${VOICE_CSS}${MD_CSS}</style>` +
       `<div class="conv" data-mode="${mode}">` +
       this._barHtml() +
       (mode === 'thread' ? this._threadHtml() : this._newHtml()) +
@@ -1858,7 +1865,11 @@ class RetinueConversation extends HTMLElement {
     // start, so the bar is too, holding only the slot until a thread exists.
     const lead = bar === 'actions' && this.querySelector(':scope > [slot="bar-start"]')
       ? '<slot name="bar-start"></slot>' : '';
-    const leadOnly = lead ? `<div class="thread-bar bar-slim" part="bar">${lead}</div>` : '';
+    // And its end (slot "bar-end": the chat page's cross that closes the
+    // companion, issue #505), last in the bar, at the top right.
+    const end = bar === 'actions' && this.querySelector(':scope > [slot="bar-end"]')
+      ? '<slot name="bar-end"></slot>' : '';
+    const leadOnly = lead ? `<div class="thread-bar bar-slim" part="bar">${lead}${end}</div>` : '';
     if (bar === 'actions' && !this._id) return leadOnly;
     const back = this.hasAttribute('back')
       ? '<button class="back" data-back aria-label="Back">&#8249;</button>' : '';
@@ -1873,9 +1884,20 @@ class RetinueConversation extends HTMLElement {
         ? (this._deleted ? 'Conversation deleted' : 'Conversation not found') : '&#8230;';
       return `<div class="thread-bar">${back}<span class="bar-title muted" data-title>${title}</span></div>`;
     }
-    const archiveBtn = t.archived
-      ? '<button class="pill" data-unarchive>Unarchive</button>'
-      : '<button class="pill" data-archive>Archive</button>';
+    // Desk · Shelf · Bin (place-buttons.js, as on a chat's page): where the
+    // thread is, the current place marked, and the moves to the other two.
+    // A chat's companion goes with its chat and is never placed on its own
+    // (the server answers 409 to its Bin): no buttons for one.
+    const placeBtns = t.kind === 'companion' ? '' : placeButtonsHtml(placeOfFlags(t), {
+      label: 'Place of this conversation',
+      titles: {
+        desk: t.binned_at ? 'Out of the Bin, back on the Desk' : 'Back on the Desk (unmuted)',
+        shelf: t.binned_at ? 'Out of the Bin, onto the Shelf'
+          : 'Onto the Shelf: comes back when something new arrives, unless muted',
+        bin: `Into the Bin: kept and restorable${t.shred_at ? ` until ${String(t.shred_at).slice(0, 10)}` : ''}, ` +
+          `then shredded${t.starred ? ' (unstars it)' : ''}`,
+      },
+    });
     // The user's mark: the thread leads the Threads list while it is on. It
     // sits before the title, hollow or full, as on the chat page's header.
     const starBtn = `<button class="star-btn${t.starred ? ' on' : ''}" data-star ` +
@@ -1892,7 +1914,7 @@ class RetinueConversation extends HTMLElement {
     if (bar === 'actions') {
       return `<div class="thread-bar bar-slim" part="bar">${lead}` +
         `<span class="bar-actions"><span data-picker>${this._modelPickerHtml()}</span>` +
-        `${this._contBtnHtml()}${autoBtn}</span></div>`;
+        `${this._contBtnHtml()}${autoBtn}</span>${end}</div>`;
     }
     // The attention sheet — importance, urgency, delivery and their
     // corrections — for the threads the model lists: those an agent opened.
@@ -1905,14 +1927,25 @@ class RetinueConversation extends HTMLElement {
         `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" ` +
         `stroke-linecap="round" aria-hidden="true"><path d="M6 17h12"/></svg></button>`
       : '';
-    // Archive and Minimize act on the thread as a whole, so they are kept
+    // The host's side panel of conversations about this one (attribute
+    // `about`, issue #505): the button asks the host (`retinue-about`) to
+    // show or hide it; `about-open` says it is showing.
+    const aboutBtn = this.hasAttribute('about')
+      ? `<button class="iconbtn${this.hasAttribute('about-open') ? ' on' : ''}" data-about ` +
+        `aria-pressed="${this.hasAttribute('about-open')}" ` +
+        `title="Ask Ara about this conversation, beside it" aria-label="About this conversation">` +
+        `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" ` +
+        `stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h11v8H8l-4 3z"/>` +
+        `<path d="M15 9h5v8l-3-2h-6v-2"/></svg></button>`
+      : '';
+    // The places and Minimize act on the thread as a whole, so they are kept
     // apart from its settings: on a phone they stay on the title row, where
     // they cannot be pushed off the edge by a long model name (see the CSS).
     // The DOM follows that phone order, so a screen reader and the tab key
     // meet them right after the title they belong to.
     return `<div class="thread-bar">${back}` +
       `${starBtn}<span class="bar-title" data-title>${esc(t.title || 'Conversation')}</span>` +
-      `<span class="bar-thread" role="group" aria-label="Conversation">${archiveBtn}${minBtn}</span>` +
+      `<span class="bar-thread" role="group" aria-label="Conversation">${placeBtns}${aboutBtn}${minBtn}</span>` +
       `<span class="bar-actions" role="group" aria-label="Conversation settings">` +
       `<span data-picker>${this._modelPickerHtml()}</span>` +
       `${attentionBtn}${this._contBtnHtml()}${autoBtn}</span></div>`;
@@ -3648,35 +3681,64 @@ class RetinueConversation extends HTMLElement {
     } catch (_err) { /* the button keeps the last known state; a later read reconciles */ }
   }
 
-  async _archive(archived) {
+  // A place button (Desk · Shelf · Bin, issue #505). Shelf is the bar's old
+  // Archive (POST …/archive: `muted` untouched, so the thread comes back when
+  // something new is filed into it; from the Bin POST …/flags {archived:
+  // true, binned: false}, which takes it out of the Bin as well); Desk is the list's Restore (POST …/flags
+  // {archived: false, muted: false, binned: false}: out of the Bin too); Bin
+  // is POST …/flags {binned: true} — archived and unstarred, kept whole until
+  // the Shredder (a chat's companion never: no buttons for one). The host
+  // hears `retinue-archived` {id, archived, binned} and returns to its list.
+  async _moveTo(place) {
     if (this._busy || !this._id) return;
+    const t0 = this._thread;
+    if (!t0 || t0.kind === 'companion' || placeOfFlags(t0) === place) return;
     const key = this._key();
+    const id = encodeURIComponent(key);
+    // Shelf from the Bin: …/archive would leave it binned, so the flags.
+    const req = place === 'shelf' && t0.binned_at
+      ? { url: `/conversations/${id}/flags`, body: { archived: true, binned: false } }
+      : place === 'shelf' ? { url: `/conversations/${id}/archive`, body: null }
+      : place === 'desk' ? { url: `/conversations/${id}/flags`, body: { archived: false, muted: false, binned: false } }
+      : place === 'bin' ? { url: `/conversations/${id}/flags`, body: { binned: true } } : null;
+    if (!req) return;
     ARCHIVES.add(key);
     try {
-      const res = await fetch(`/conversations/${encodeURIComponent(key)}/${archived ? 'archive' : 'unarchive'}`,
-        { method: 'POST' });
+      const res = await fetch(req.url, req.body
+        ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(req.body) }
+        : { method: 'POST' });
       if (!res.ok) throw new Error(String(res.status));
+      let out = null;
+      try { out = await res.json(); } catch (_e) { /* an empty answer: the move as asked */ }
+      const archived = out && 'archived' in out ? !!out.archived : place !== 'desk';
+      const binnedAt = out && 'binned_at' in out ? (out.binned_at || null)
+        : (place === 'bin' ? new Date().toISOString() : null);
       // Applied to, and announced by, whatever shows that thread by now (see
       // _liveFor) — never by a detached or re-pointed instance: a host
       // hearing "archived" from an element on another thread would leave
       // that one (the card returns to its list on the event).
       const target = this._liveFor(key);
-      // Archiving says "I am not waiting for this" — told to the shelf before
-      // the host leaves the thread, which would otherwise count as leaving
-      // while Ara works.
+      // Putting it away says "I am not waiting for this" — told to the shelf
+      // before the host leaves the thread, which would otherwise count as
+      // leaving while Ara works. The Bin takes it off the shelf.
       const shelfKey = target ? target._shelfKey() : (this._shelfKey() || '');
       if (shelfKey) {
         const t = (target && target._thread) || this._thread;
-        shelf.archived(shelfKey, archived, t && t.pending ? threadFacts(t).turn : '');
+        if (place === 'bin') shelf.muted(shelfKey);
+        else shelf.archived(shelfKey, archived, t && t.pending ? threadFacts(t).turn : '');
       }
       if (target) {
-        target._loadSeq += 1; // a read in flight would put the old flag back
+        target._loadSeq += 1; // a read in flight would put the old flags back
         if (target._thread) {
           target._thread.archived = archived;
-          // Unarchive is the list's Restore: the mute goes with the archive.
-          if (!archived) target._thread.muted = false;
+          target._thread.binned_at = binnedAt;
+          if (out && 'shred_at' in out) target._thread.shred_at = out.shred_at;
+          if (out && 'muted' in out) target._thread.muted = !!out.muted;
+          else if (place === 'desk') target._thread.muted = false;
+          if (out && 'starred' in out) target._thread.starred = !!out.starred;
+          else if (place === 'bin') target._thread.starred = false;
         }
-        target._emit('retinue-archived', { id: key, archived });
+        target._emit('retinue-archived', { id: key, archived, binned: !!binnedAt });
       }
     } catch (_err) {
       // keep the thread open; a later read reconciles state
@@ -3685,6 +3747,11 @@ class RetinueConversation extends HTMLElement {
       const el = this._liveFor(key);
       if (el) el.render();
     }
+  }
+
+  // The old pair, kept for callers: archive is the Shelf, unarchive the Desk.
+  _archive(archived) {
+    return this._moveTo(archived ? 'shelf' : 'desk');
   }
 
   _toggleAutoplay() {
@@ -3812,10 +3879,18 @@ class RetinueConversation extends HTMLElement {
     if (att) att.addEventListener('click', () => openAttentionSheet(`thread:${this._id}`, { here: true }));
     const star = root.querySelector('[data-star]');
     if (star) star.addEventListener('click', () => this._star());
-    const arch = root.querySelector('[data-archive]');
-    if (arch) arch.addEventListener('click', () => this._archive(true));
-    const unarch = root.querySelector('[data-unarchive]');
-    if (unarch) unarch.addEventListener('click', () => this._archive(false));
+    const places = root.querySelector('.thread-bar [data-place-group]');
+    if (places) bindPlaceButtons(places.parentNode, (p) => this._moveTo(p));
+    const about = root.querySelector('[data-about]');
+    if (about) {
+      about.addEventListener('click', () => {
+        const open = !this.hasAttribute('about-open');
+        this.toggleAttribute('about-open', open);
+        about.classList.toggle('on', open);
+        about.setAttribute('aria-pressed', String(open));
+        this._emit('retinue-about', { id: this._id, open });
+      });
+    }
     const min = root.querySelector('[data-minimize]');
     if (min) min.addEventListener('click', () => this._minimize());
     // Copy buttons, chips and speak buttons: delegated on the thread container,
