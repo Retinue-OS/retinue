@@ -1141,14 +1141,66 @@ def test_project_thread_inherits_spheres(base, wg):
         _where, row4 = _find(_sections(base), "thread:" + tagged["id"])
         assert row4["sphere"] == "customers" and row4["tags"] == ["vat", "finance"], row4
         stored = wg._load_conv(tagged["id"])["attention"]
-        assert stored["sphere_from"] == "project" and stored["tags"] == ["vat"], stored
+        # The block keeps the tags as they stand (a re-evaluation or a read
+        # with the store down works with them) and the declared ones apart.
+        assert stored["sphere_from"] == "project" and stored["tags"] == ["vat", "finance"], stored
+        assert stored["declared_tags"] == ["vat"] and stored["sphere_declared"] is False, stored
         status, listing = _http(base, "GET", "/chats")
         rows = {c["id"]: c for c in listing["chats"]}
         assert rows["ara:" + tagged["id"]]["in_focus"] is True, rows["ara:" + tagged["id"]]
-        # The store down: no inheritance this time — the thread keeps what
-        # its block last said, so the filter still answers the same.
-        STATE["projects"] = False
+        # A tags-only append to a thread that inherited its sphere keeps
+        # inheriting: the main sphere's provenance is its own, not the tags'.
+        status, out = _http(base, "POST", f"/internal/conversations/{body['id']}/messages",
+                            {"message": "And the vendor list.", "attention": {"tags": ["vendors"]}}, AGENT)
+        assert status in (200, 201), out
+        assert out["attention"]["reason"] == "Focused admits customers", out["attention"]
+        _where, row5 = _find(_sections(base), "thread:" + body["id"])
+        assert row5["sphere"] == "customers" and row5["tags"] == ["vendors", "finance"], row5
+        stored = wg._load_conv(body["id"])["attention"]
+        assert stored["sphere_declared"] is False and stored["declared_tags"] == ["vendors"], stored
+        # A declared tag that names the project's own sphere is kept as
+        # declared: when the project moves, the thread still carries it.
+        same = _open(base, "VAT: the customer's view", "What the customer sees.",
+                     {"importance": 4, "tags": ["customers"]}, project=PROJECT)
+        opened.append(same["id"])
+        assert wg._load_conv(same["id"])["attention"]["declared_tags"] == ["customers"]
+        PROJECT_ROW["sphere"] = "admin"
         wg._attention_projects_cache_invalidate()
+        _where, row6 = _find(_sections(base), "thread:" + same["id"])
+        assert row6["sphere"] == "admin" and row6["tags"] == ["customers", "finance"], row6
+        PROJECT_ROW["sphere"] = "customers"
+        wg._attention_projects_cache_invalidate()
+        # An agent's urgency update rebuilds the item from its block: the
+        # inherited tags stay in force, so the thread is admitted as before.
+        status, out = _http(base, "POST", "/internal/attention/set",
+                            {"id": "thread:" + tagged["id"], "due": _due(2)}, AGENT)
+        assert status == 200 and out["item"]["tags"] == ["vat", "finance"], out.get("item")
+        assert out["item"]["sphere"] == "customers" and (out["item"].get("admission") or {}).get("by"), out["item"]
+        # A project whose frontmatter names no sphere is in the default one,
+        # and a correction on the project moves its threads with it: the
+        # map is the home's own view of the project, not the raw frontmatter.
+        PROJECT_ROW.pop("sphere", None)
+        wg._attention_projects_cache_invalidate()
+        _where, row7 = _find(_sections(base), "thread:" + body["id"])
+        assert row7["sphere"] == "admin" and row7["tags"] == ["vendors", "finance"], row7
+        status, out = _http(base, "POST", "/attention/items/correct", {"id": PROJECT, "sphere": "customers"})
+        assert status == 200 and out["item"]["sphere"] == "customers", out
+        _where, row8 = _find(_sections(base), "thread:" + body["id"])
+        assert row8["sphere"] == "customers", row8
+        _http(base, "POST", "/attention/items/correct", {"id": PROJECT, "sphere": "admin"})
+        PROJECT_ROW["sphere"] = "customers"
+        wg._attention_projects_cache_invalidate()
+        # The store down (the projects query fails): no inheritance this
+        # time — the thread keeps what its block last said, so the filter
+        # still answers the same — and the failed read is remembered, so the
+        # next lists do not wait on the store again within the retry window.
+        real_fetch = wg._fetch_project_rows
+
+        def failing_fetch():
+            raise RuntimeError("store down")
+        wg._fetch_project_rows = failing_fetch
+        wg._attention_projects_cache_invalidate()
+        wg._project_spheres_failed_at = 0.0
         try:
             status, listing = _http(base, "GET", "/chats")
             assert status == 200, listing
@@ -1156,8 +1208,14 @@ def test_project_thread_inherits_spheres(base, wg):
             assert down["ara:" + body["id"]]["in_focus"] is True, down["ara:" + body["id"]]
             assert down["ara:" + tagged["id"]]["in_focus"] is True, down["ara:" + tagged["id"]]
             assert down["ara:" + other["id"]]["in_focus"] is False, down["ara:" + other["id"]]
+            assert wg._project_spheres_failed_at > 0, "the failure is remembered"
+            wg._fetch_project_rows = real_fetch
+            assert wg._project_spheres() == {}, "within the retry window the store is not asked"
+            wg._project_spheres_failed_at = 0.0
+            assert PROJECT in wg._project_spheres(), "after it, it is"
         finally:
-            STATE["projects"] = True
+            wg._fetch_project_rows = real_fetch
+            wg._project_spheres_failed_at = 0.0
             wg._attention_projects_cache_invalidate()
     finally:
         PROJECT_ROW.clear()

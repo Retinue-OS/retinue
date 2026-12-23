@@ -500,19 +500,28 @@ about a project (from its page, or linked to it) stays listed for as long as
 that project is, read or not, until it is archived or marked done.
 **A thread started on a project is in the project's spheres** — the user's
 from its page, an agent's with `--project` — unless a sphere was declared
-for the thread (`--sphere`, `sphere_from` `message` with a sphere) or the
-user corrected it (`you`): `attention_store.thread_item` reads them off the
-running projects' frontmatter (`_project_spheres`, the attention list's
-cached rows) and says `sphere_from` `project`. Tags declared alone
-(`--tag` without `--sphere`) sit beside the project's main sphere, with the
-project's tags, as a chat's judged tags sit beside its sender's sphere; the
-thread's block keeps only the declared tags, so a later read tells them
-from the inherited ones and follows the project's frontmatter
-(`sphere_inherits`, `block_for`). So a wake-up about a customer's project
-is judged on arrival, listed, and answered to the Conversations page's
-filter as that customer's, and a Focused scope shows or folds the thread
-exactly as it does the project. With the store down the thread keeps what
-its block last said (`own_project_thread`, `fold_projects`).
+for the thread (`--sphere`) or the user corrected it (`you`):
+`attention_store.thread_item` takes them from the project as the home has
+it — its frontmatter, the default where it names none, the user's
+corrections (`_project_spheres`, built from the attention list's cached
+project rows, so the thread is shown or held exactly as its project is)
+— and says `sphere_from` `project`. Tags declared alone (`--tag` without
+`--sphere`) sit beside the project's main sphere, with the project's tags,
+as a chat's judged tags sit beside its sender's sphere. The block keeps
+the main sphere's own provenance (`sphere_declared`, so a later tags-only
+declaration is not mistaken for a declared sphere), the tags as they stand
+(what a re-evaluation or a read with the store down works with) and the
+declared tags apart (`declared_tags`, complete even where one names the
+project's sphere), so a later read tells them from the inherited ones and
+follows the project when it moves (`sphere_inherits`, `block_for`). So a
+wake-up about a customer's project is judged on arrival, listed, and
+answered to the Conversations page's filter as that customer's. The
+projects are a store request: read once per list, before the attention
+lock on arrival, from the cached rows under it, and a failed read is
+remembered for `ATTENTION_PROJECTS_RETRY_SECONDS` (15), so an outage costs
+no list, arrival or action a store timeout of its own. With the store down
+the thread keeps what its block last said (`own_project_thread`,
+`fold_projects`).
 Breakpoints — the day plan's digest times (08:00, 12:00, 17:00, 21:00 on a
 shipped workday, 09:00 and 18:00 on a day off) and the scheduled mode changes
 (leaving *Rest* excepted: the morning digest opens the day) —

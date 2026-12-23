@@ -327,6 +327,11 @@ def item_from_doc(doc: dict, kind: str, profile: dict) -> dict:
         # spheres, "you" after a correction; a chat otherwise shows its
         # sender's spheres (attention_store.chat_item).
         "sphere_from": a.get("sphere_from"),
+        # A thread in its project's spheres (attention_store.thread_item):
+        # whether its main sphere was declared for it, and the tags declared
+        # for it alone, kept apart from the inherited ones.
+        "sphere_declared": a.get("sphere_declared"),
+        "declared_tags": list(a["declared_tags"]) if isinstance(a.get("declared_tags"), list) else None,
         "importance": float(a.get("importance", DEFAULT_IMPORTANCE)),
         "importance_from": a.get("importance_from") or ("agent" if "importance" in a else "default"),
         "due": parse_dt(a.get("due")),

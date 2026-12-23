@@ -12184,7 +12184,7 @@ def _ara_chat_rows() -> list[dict]:
     # the Chats page's mode filter is answered per row (`in_focus`), by the
     # same rule as for a messenger chat, never assumed.
     focus_mode, focus_profile = _chats_focus()
-    projects = _project_spheres() if focus_mode is not None else None
+    projects = _project_spheres(focus_profile) if focus_mode is not None else None
     for path in sorted(CONVERSATIONS_DIR.glob("*.json")):
         if not _CONV_ID_RE.match(path.stem):
             continue
@@ -20116,29 +20116,52 @@ def _attention_now() -> datetime:
     return _ATTENTION.now()
 
 
-def _project_spheres() -> dict[str, dict]:
-    """Every running project's spheres as its frontmatter states them,
-    ``{uri: {"sphere", "tags"}}`` in the words the rules use — what a thread
-    started on a project inherits (attention_store.thread_item). Read from
-    the attention list's cached project rows; empty when the store is down,
-    so a thread then keeps what its own block says rather than failing the
-    list."""
+# How long a failed read of the projects is remembered before the store is
+# asked again: within it, _project_spheres answers at once with no
+# inheritance, so an outage does not cost every chat list, arrival and
+# action a store timeout of its own (the project rows' cache keeps only
+# successful reads). Short, since the store is usually back within seconds.
+ATTENTION_PROJECTS_RETRY_SECONDS = float(os.environ.get("ATTENTION_PROJECTS_RETRY_SECONDS", "15"))
+_project_spheres_failed_at = 0.0
+
+
+def _project_spheres(profile: dict | None = None, now: datetime | None = None) -> dict[str, dict]:
+    """Every running project's spheres as the home has the project —
+    ``{uri: {"sphere", "tags"}}`` in the words the rules use: its
+    frontmatter, the kind's default where it names none, and the user's
+    corrections (the project's state block), the same item the home lists
+    and admits (attention_store.project_item). What a thread started on a
+    project inherits (attention_store.thread_item), so the thread is shown
+    or held exactly as its project is. Empty when the store is down, and
+    for ATTENTION_PROJECTS_RETRY_SECONDS after, so a thread then keeps what
+    its own block says rather than failing or delaying the list.
+
+    A store request, so never called under _attention_lock: the callers
+    read it first and pass it in."""
+    global _project_spheres_failed_at
+    if time.monotonic() - _project_spheres_failed_at < ATTENTION_PROJECTS_RETRY_SECONDS:
+        return {}
     try:
         rows = _attention_project_rows()
     except Exception as exc:  # noqa: BLE001 - the store down: no inheritance this time
+        _project_spheres_failed_at = time.monotonic()
         print(f"[web-gateway] attention: project spheres unavailable ({exc})", flush=True)
         return {}
+    _project_spheres_failed_at = 0.0
+    profile = _ATTENTION.profile() if profile is None else profile
+    now = _attention_now() if now is None else now
+    states = _ATTENTION.projects()
     out: dict[str, dict] = {}
     for row in rows:
-        said = attention_store.frontmatter_spheres(row)
-        if said.get("sphere"):
-            out[row["id"]] = said
+        item = attention_store.project_item(row, states.get(row["id"]), profile, now, _OWNER_ACTOR)
+        out[row["id"]] = {"sphere": item["sphere"], "tags": list(item.get("tags") or [])}
     return out
 
 
-def _attention_thread_items(profile: dict) -> list[dict]:
+def _attention_thread_items(profile: dict, projects: dict | None = None) -> list[dict]:
     items = []
-    projects = _project_spheres()
+    if projects is None:
+        projects = _project_spheres(profile)
     for path in CONVERSATIONS_DIR.glob("*.json"):
         if not _CONV_ID_RE.match(path.stem):
             continue
@@ -20208,16 +20231,23 @@ def _attention_items(profile: dict, now: datetime,
     pushes, digests and the life-store emit act on: without the user's read
     project threads the home keeps listed (attention_store.fold_projects).
     A thread started on a project is in the project's spheres either way
-    (attention_store.thread_item, with _project_spheres)."""
-    items = _attention_thread_items(profile) + _reminders_open_items(profile)
+    (attention_store.thread_item, with _project_spheres). The projects are
+    read once for both: their items, and the spheres the threads inherit."""
     degraded = []
-    for name, fetch in (("chats", lambda: _attention_chat_items(profile)),
-                        ("projects", lambda: _attention_project_items(profile, now))):
-        try:
-            items.extend(fetch())
-        except Exception as exc:  # noqa: BLE001 - transport/parse: degrade, do not fail
-            print(f"[web-gateway] attention: {name} unavailable ({exc})", flush=True)
-            degraded.append(name)
+    project_items: list[dict] = []
+    try:
+        project_items = _attention_project_items(profile, now)
+    except Exception as exc:  # noqa: BLE001 - transport/parse: degrade, do not fail
+        print(f"[web-gateway] attention: projects unavailable ({exc})", flush=True)
+        degraded.append("projects")
+    projects = {i["id"]: {"sphere": i["sphere"], "tags": list(i.get("tags") or [])} for i in project_items}
+    items = _attention_thread_items(profile, projects) + _reminders_open_items(profile)
+    try:
+        items.extend(_attention_chat_items(profile))
+    except Exception as exc:  # noqa: BLE001 - transport/parse: degrade, do not fail
+        print(f"[web-gateway] attention: chats unavailable ({exc})", flush=True)
+        degraded.append("chats")
+    items.extend(project_items)
     return attention_store.fold_projects(items, projects_known="projects" not in degraded,
                                          listing=listing), degraded
 
@@ -20248,7 +20278,12 @@ def _attention_item(item_id: str, profile: dict, now: datetime) -> dict | None:
         conv = _load_conv(item_id[len("thread:"):])
         if conv is None or (conv.get("kind") or "chat") != "chat":
             return None
-        return attention_store.thread_item(conv, profile, _project_spheres())
+        # Its project's spheres, from the cached rows: the callers hold
+        # _attention_lock, so the store is asked only where the cache is
+        # cold and the failure window has passed (_project_spheres), never
+        # on every action.
+        return attention_store.thread_item(conv, profile,
+                                           _project_spheres(profile, now) if conv.get("project") else None)
     if item_id.startswith("reminder:"):
         rid = item_id[len("reminder:"):]
         rec = _REMINDERS.get(rid)
@@ -20332,12 +20367,24 @@ def _attention_spec_to_block(spec, block: dict, now: datetime) -> dict:
     if sphere:
         block["sphere"] = sphere
         block["sphere_from"] = "message"
+        # The main sphere's own provenance, kept apart from the tags'
+        # (attention_store.sphere_declared): a thread in its project's
+        # spheres stops inheriting once a sphere is declared for it, and
+        # not when only tags are.
+        block["sphere_declared"] = True
     if isinstance(spec.get("tags"), list):
         block["tags"] = list(dict.fromkeys(
             t for t in (attention_policy.sphere_id(x) for x in spec["tags"]) if t))
         # Tags alone are a judgement too: the message's words beside the
         # sender's main sphere (attention_store.chat_item).
         block["sphere_from"] = "message"
+        # Declared anew: what was kept apart as the thread's own tags from
+        # an earlier inheritance is replaced (attention_store.thread_item).
+        block.pop("declared_tags", None)
+        if not sphere:
+            block.setdefault("sphere_declared", attention_store.sphere_declared(
+                {k: v for k, v in block.items() if k != "sphere_from"}) if block.get("sphere_from") == "project"
+                else block.get("sphere_declared"))
     if spec.get("kind"):
         block["kind"] = str(spec["kind"]).strip().lower()
     if "project" in spec:
@@ -20368,17 +20415,18 @@ def _attention_arrive_thread(conv: dict, spec, reopen: bool = False) -> tuple[di
     Returns ``(decision, item)`` and stores the block. A reopened thread is
     judged afresh — released state and any snooze are cleared, the push
     history kept — since the news is what the user has not seen."""
+    # A thread about a project is judged in the project's spheres unless
+    # the agent declared a sphere for it (attention_store.thread_item): a
+    # wake-up about a customer's project is admitted by Focused on that
+    # customer, as the project itself is. Read before the lock: a store
+    # request must not hold every other attention writer.
+    projects = _project_spheres() if conv.get("project") else None
     with _attention_lock:
         now = _attention_now()
         focus = _ATTENTION.focus()
         profile = _ATTENTION.profile()
         block = _attention_spec_to_block(spec, dict(conv.get("attention") or {}), now)
         block["state"] = "open"
-        # A thread about a project is judged in the project's spheres unless
-        # the agent declared a sphere for it (attention_store.thread_item):
-        # a wake-up about a customer's project is admitted by Focused on
-        # that customer, as the project itself is.
-        projects = _project_spheres() if conv.get("project") else None
         if conv.get("initiator") != "agent":
             # The user's own thread is never gated: they asked, and what
             # lands in it — Ara's answer, a file an agent adds — is pushed the
