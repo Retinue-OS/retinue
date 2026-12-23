@@ -301,27 +301,50 @@ def own_project_thread(conv: dict) -> bool:
     return (conv.get("attention") or {}).get("state", "open") != "done"
 
 
+def sphere_inherits(block: dict) -> bool:
+    """Whether a thread's main sphere is open to its project's: nothing said
+    about it yet, inherited before ("project"), or tags declared alone
+    ("message" with no sphere of its own). A declared sphere ("message" with
+    one) and the user's correction ("you") stand."""
+    origin = block.get("sphere_from")
+    if origin == "you":
+        return False
+    if origin == "message":
+        return not block.get("sphere")
+    return True
+
+
 def thread_item(conv: dict, profile: dict, projects: dict | None = None) -> dict:
     """A conversation thread as a policy item, display fields included.
 
     ``projects`` maps a project URI to ``{"sphere", "tags"}`` as its
     frontmatter has them (the gateway's _project_spheres). A thread started
     on a project — from its page, or by an agent with ``--project`` — is
-    about that work, so it is in the project's spheres unless a sphere was
-    declared for the thread itself (``sphere_from`` "message") or corrected
-    by the user ("you"); the item then says ``sphere_from`` "project". A
-    thread's own frontmatter-less sphere would otherwise be the default,
-    ``admin``, and a Focused scope on the project's sphere would hide it.
-    Without ``projects`` (the emit, a caller without the store) the thread
-    keeps what its block says, as before."""
+    about that work, so its main sphere is the project's unless a sphere was
+    declared for the thread itself (``--sphere``: ``sphere_from`` "message"
+    with a sphere) or corrected by the user ("you"); the item then says
+    ``sphere_from`` "project". Tags declared alone (``--tag`` without
+    ``--sphere``) sit beside the project's main sphere, with the project's
+    tags, as a chat's judged tags sit beside its sender's sphere (chat_item).
+    The block keeps only the declared tags (``declared_tags``, written back
+    by block_for), so the next read can still tell them from the inherited
+    ones and follows the project when its frontmatter changes. A thread's
+    own frontmatter-less sphere would otherwise be the default, ``admin``,
+    and a Focused scope on the project's sphere would hide it. Without
+    ``projects`` (the emit, a caller without the store) the thread keeps
+    what its block says, as before."""
     first = _first_message(conv)
     block = dict(conv.get("attention") or {})
     project = conv.get("project") or None
-    if project and projects and block.get("sphere_from") not in ("message", "you"):
+    declared_tags = None
+    if project and projects and sphere_inherits(block):
         inherited = projects.get(project)
         if inherited and inherited.get("sphere"):
-            block = dict(block, sphere=inherited["sphere"],
-                         tags=list(inherited.get("tags") or []), sphere_from="project")
+            sphere = inherited["sphere"]
+            declared_tags = [t for t in dict.fromkeys(block.get("tags") or []) if t != sphere]
+            tags = list(dict.fromkeys([*declared_tags, *(inherited.get("tags") or [])]))
+            block = dict(block, sphere=sphere, tags=[t for t in tags if t != sphere],
+                         sphere_from="project")
     agent = first.get("agent") or ("Ara" if first.get("role") == "assistant" else None)
     if conv.get("initiator") == "agent":
         agent = agent or "Retinue"
@@ -331,6 +354,8 @@ def thread_item(conv: dict, profile: dict, projects: dict | None = None) -> dict
     doc = {"id": f"thread:{conv['id']}", "title": conv.get("title") or "Conversation",
            "attention": block, "archived": bool(conv.get("archived"))}
     item = policy.item_from_doc(doc, "thread", profile)
+    if declared_tags is not None:
+        item["declared_tags"] = declared_tags
     if conv.get("initiator") != "agent":
         # Ara's reply to the user's own question is never an interruption to
         # rule on; it is listed while unread and pushed the way it always was.
@@ -795,10 +820,11 @@ def fold_projects(items: list[dict], projects_known: bool = True,
     ``projects_known`` is False when the projects could not be read (the
     store down): then no thread is dropped for a project the list cannot
     see. A thread's spheres are its project's already where the item was
-    built with the projects at hand (thread_item); a thread built without
-    them and listed beside its project takes the project's here, so the two
-    rows read as one piece of work either way — unless a sphere was declared
-    for the thread ("message") or corrected by the user ("you").
+    built with the projects at hand (thread_item, ``sphere_from``
+    "project"); a thread built without them and listed beside its project
+    takes the project's main sphere here, its own tags beside the project's,
+    so the two rows read as one piece of work either way — unless a sphere
+    was declared for the thread or corrected by the user (sphere_inherits).
 
     That is the home list's view only. ``listing`` False folds for what acts
     on its own — the tick's sweep and digests, a rule change's re-evaluation,
@@ -815,9 +841,11 @@ def fold_projects(items: list[dict], projects_known: bool = True,
                 listed = projects.get(i["project"])
                 if listed is None and projects_known and not i.get("unread"):
                     continue
-                if listed is not None and i.get("sphere_from") in (None, "project"):
-                    i = dict(i, sphere=listed.get("sphere") or i["sphere"],
-                             tags=list(listed.get("tags") or []), sphere_from="project")
+                if listed is not None and i.get("sphere_from") != "project" \
+                        and sphere_inherits({"sphere_from": i.get("sphere_from"), "sphere": i.get("sphere")}):
+                    sphere = listed.get("sphere") or i["sphere"]
+                    tags = dict.fromkeys([*(i.get("tags") or []), *(listed.get("tags") or [])])
+                    i = dict(i, sphere=sphere, tags=[t for t in tags if t != sphere], sphere_from="project")
             kept.append(i)
     claimed = {i["project"] for i in kept
                if i.get("kind") == "thread" and i.get("project") and not i.get("own")
@@ -850,6 +878,12 @@ def block_for(item: dict) -> dict:
     block = policy.item_to_attention(item)
     if item.get("frontmatter") is not None:
         block["frontmatter"] = item["frontmatter"]
+    if "declared_tags" in item and item.get("sphere_from") == "project":
+        # A thread in its project's spheres (thread_item): the block keeps
+        # the tags declared for the thread alone, never the inherited ones,
+        # so the next read tells them apart and follows the project. A
+        # correction since (sphere_from "you") stands as the item has it.
+        block["tags"] = list(item["declared_tags"])
     if item.get("declared"):
         block["declared"] = True
     if item.get("nobody"):

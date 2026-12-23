@@ -1132,12 +1132,30 @@ def test_project_thread_inherits_spheres(base, wg):
         status, listing = _http(base, "GET", "/chats")
         rows = {c["id"]: c for c in listing["chats"]}
         assert rows["ara:" + mine["id"]]["in_focus"] is True, rows["ara:" + mine["id"]]
-        # The store down: no inheritance this time, and the list still comes.
+        # Tags declared alone sit beside the project's main sphere, with the
+        # project's tags; the block keeps only the declared ones, so a second
+        # read (the row, the filter) says the same.
+        tagged = _open(base, "VAT: the vendor list", "Which vendors are missing?",
+                       {"importance": 4, "tags": ["vat"]}, project=PROJECT)
+        opened.append(tagged["id"])
+        _where, row4 = _find(_sections(base), "thread:" + tagged["id"])
+        assert row4["sphere"] == "customers" and row4["tags"] == ["vat", "finance"], row4
+        stored = wg._load_conv(tagged["id"])["attention"]
+        assert stored["sphere_from"] == "project" and stored["tags"] == ["vat"], stored
+        status, listing = _http(base, "GET", "/chats")
+        rows = {c["id"]: c for c in listing["chats"]}
+        assert rows["ara:" + tagged["id"]]["in_focus"] is True, rows["ara:" + tagged["id"]]
+        # The store down: no inheritance this time — the thread keeps what
+        # its block last said, so the filter still answers the same.
         STATE["projects"] = False
         wg._attention_projects_cache_invalidate()
         try:
             status, listing = _http(base, "GET", "/chats")
-            assert status == 200 and isinstance(rows["ara:" + body["id"]]["in_focus"], bool), listing.get("focus")
+            assert status == 200, listing
+            down = {c["id"]: c for c in listing["chats"]}
+            assert down["ara:" + body["id"]]["in_focus"] is True, down["ara:" + body["id"]]
+            assert down["ara:" + tagged["id"]]["in_focus"] is True, down["ara:" + tagged["id"]]
+            assert down["ara:" + other["id"]]["in_focus"] is False, down["ara:" + other["id"]]
         finally:
             STATE["projects"] = True
             wg._attention_projects_cache_invalidate()
