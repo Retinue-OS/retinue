@@ -311,16 +311,18 @@ def sphere_declared(block: dict) -> bool:
     it used to be: a judged sphere ("message" with one) was declared."""
     if "sphere_declared" in block and block["sphere_declared"] is not None:
         return bool(block["sphere_declared"])
-    return block.get("sphere_from") == "message" and bool(block.get("sphere"))
+    # Before the flag: a judged sphere ("message" with one) was declared, and
+    # a corrected one ("you") stands — a tags-only correction from then
+    # cannot be told apart, so it stands too, until the sphere is corrected.
+    return block.get("sphere_from") in ("message", "you") and bool(block.get("sphere"))
 
 
 def sphere_inherits(block: dict) -> bool:
     """Whether a thread's main sphere is open to its project's: nothing
     declared for it (tags alone included), or inherited before. A declared
-    sphere (sphere_declared) and the user's correction ("you") stand. Reads
-    a block or an item alike."""
-    if block.get("sphere_from") == "you":
-        return False
+    sphere and the user's correction of the main sphere set the flag
+    (sphere_declared; policy.correct) and stand; a correction of the tags
+    alone does not. Reads a block or an item alike."""
     return not sphere_declared(block)
 
 

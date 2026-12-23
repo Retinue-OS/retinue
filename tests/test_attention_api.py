@@ -1175,25 +1175,74 @@ def test_project_thread_inherits_spheres(base, wg):
         status, out = _http(base, "POST", "/internal/attention/set",
                             {"id": "thread:" + tagged["id"], "due": _due(2)}, AGENT)
         assert status == 200 and out["item"]["tags"] == ["vat", "finance"], out.get("item")
+        # So does a tags-only update through it: rebuilt in the project's
+        # spheres for the re-evaluation, the new tag beside the inherited.
+        status, out = _http(base, "POST", "/internal/attention/set",
+                            {"id": "thread:" + tagged["id"], "tags": ["vendors"]}, AGENT)
+        assert status == 200 and out["item"]["tags"] == ["vendors", "finance"], out.get("item")
         assert out["item"]["sphere"] == "customers" and (out["item"].get("admission") or {}).get("by"), out["item"]
+        # Declaring a sphere leaves the project's spheres whole: the
+        # inherited tags go with the inherited sphere.
+        status, out = _http(base, "POST", "/internal/attention/set",
+                            {"id": "thread:" + tagged["id"], "sphere": "admin"}, AGENT)
+        assert status == 200 and out["item"]["sphere"] == "admin" and out["item"]["tags"] == ["vendors"], out.get("item")
+        assert not out["item"].get("admission"), out["item"].get("admission")
+        # The user's correction of the tags alone on an inherited thread
+        # keeps it in the project's spheres; the project moving moves it.
+        status, out = _http(base, "POST", "/attention/items/correct", {"id": "thread:" + body["id"], "tags": ["mine"]})
+        assert status == 200 and out["item"]["sphere"] == "customers" and out["item"]["tags"] == ["mine", "finance"], out.get("item")
+        PROJECT_ROW["sphere"] = "friends"
+        wg._attention_projects_cache_invalidate()
+        _where, row9 = _find(_sections(base), "thread:" + body["id"])
+        assert row9["sphere"] == "friends" and row9["tags"] == ["mine", "finance"], row9
+        PROJECT_ROW["sphere"] = "customers"
+        wg._attention_projects_cache_invalidate()
+        # The user's correction of the sphere stands, and leaves the
+        # inherited tags behind; a tags-only append after it changes nothing
+        # about that.
+        status, out = _http(base, "POST", "/attention/items/correct", {"id": "thread:" + body["id"], "sphere": "admin"})
+        assert status == 200 and out["item"]["sphere"] == "admin" and out["item"]["tags"] == ["mine"], out.get("item")
+        status, out = _http(base, "POST", f"/internal/conversations/{body['id']}/messages",
+                            {"message": "One more.", "attention": {"tags": ["later"]}}, AGENT)
+        assert status in (200, 201), out
+        _where, row10 = _find(_sections(base), "thread:" + body["id"])
+        assert row10["sphere"] == "admin" and row10["tags"] == ["later"], row10
+        # A thread from before the provenance flag, never declared for:
+        # a tags-only append lets it inherit.
+        legacy = _open(base, "Old thread", "From before.", {"importance": 4}, project=PROJECT)
+        opened.append(legacy["id"])
+        conv = wg._load_conv(legacy["id"])
+        conv["attention"] = {k: v for k, v in conv["attention"].items() if k not in ("sphere_declared", "declared_tags")}
+        conv["attention"].update(sphere="admin", sphere_from=None)
+        wg._save_conv(conv)
+        status, out = _http(base, "POST", f"/internal/conversations/{legacy['id']}/messages",
+                            {"message": "News.", "attention": {"tags": ["x"]}}, AGENT)
+        assert status in (200, 201), out
+        _where, row11 = _find(_sections(base), "thread:" + legacy["id"])
+        assert row11["sphere"] == "customers" and row11["tags"] == ["x", "finance"], row11
         # A project whose frontmatter names no sphere is in the default one,
         # and a correction on the project moves its threads with it: the
         # map is the home's own view of the project, not the raw frontmatter.
         PROJECT_ROW.pop("sphere", None)
         wg._attention_projects_cache_invalidate()
-        _where, row7 = _find(_sections(base), "thread:" + body["id"])
-        assert row7["sphere"] == "admin" and row7["tags"] == ["vendors", "finance"], row7
+        _where, row7 = _find(_sections(base), "thread:" + legacy["id"])
+        assert row7["sphere"] == "admin" and row7["tags"] == ["x", "finance"], row7
         status, out = _http(base, "POST", "/attention/items/correct", {"id": PROJECT, "sphere": "customers"})
         assert status == 200 and out["item"]["sphere"] == "customers", out
-        _where, row8 = _find(_sections(base), "thread:" + body["id"])
+        _where, row8 = _find(_sections(base), "thread:" + legacy["id"])
         assert row8["sphere"] == "customers", row8
-        _http(base, "POST", "/attention/items/correct", {"id": PROJECT, "sphere": "admin"})
+        # The correction is undone the way the frontmatter undoes it: the
+        # author naming the sphere again replaces what the block held.
         PROJECT_ROW["sphere"] = "customers"
         wg._attention_projects_cache_invalidate()
         # The store down (the projects query fails): no inheritance this
-        # time — the thread keeps what its block last said, so the filter
-        # still answers the same — and the failed read is remembered, so the
-        # next lists do not wait on the store again within the retry window.
+        # time — a thread keeps what its block last said, so the filter
+        # answers the same for one that has a sphere saved, and says nothing
+        # (null, shown) for one that never had one saved — and the failed
+        # read is remembered, so the next lists do not wait on the store
+        # again within the retry window.
+        fresh = wg._new_conv("user", "web", "Just asked", "user", "Where are we?", project=PROJECT)
+        opened.append(fresh["id"])
         real_fetch = wg._fetch_project_rows
 
         def failing_fetch():
@@ -1205,14 +1254,18 @@ def test_project_thread_inherits_spheres(base, wg):
             status, listing = _http(base, "GET", "/chats")
             assert status == 200, listing
             down = {c["id"]: c for c in listing["chats"]}
-            assert down["ara:" + body["id"]]["in_focus"] is True, down["ara:" + body["id"]]
-            assert down["ara:" + tagged["id"]]["in_focus"] is True, down["ara:" + tagged["id"]]
+            assert down["ara:" + legacy["id"]]["in_focus"] is True, down["ara:" + legacy["id"]]
+            assert down["ara:" + body["id"]]["in_focus"] is False, down["ara:" + body["id"]]
             assert down["ara:" + other["id"]]["in_focus"] is False, down["ara:" + other["id"]]
+            assert down["ara:" + fresh["id"]]["in_focus"] is None, down["ara:" + fresh["id"]]
             assert wg._project_spheres_failed_at > 0, "the failure is remembered"
             wg._fetch_project_rows = real_fetch
-            assert wg._project_spheres() == {}, "within the retry window the store is not asked"
+            assert wg._project_spheres() is None, "within the retry window the store is not asked"
             wg._project_spheres_failed_at = 0.0
             assert PROJECT in wg._project_spheres(), "after it, it is"
+            status, listing = _http(base, "GET", "/chats")
+            rows = {c["id"]: c for c in listing["chats"]}
+            assert rows["ara:" + fresh["id"]]["in_focus"] is True, rows["ara:" + fresh["id"]]
         finally:
             wg._fetch_project_rows = real_fetch
             wg._project_spheres_failed_at = 0.0

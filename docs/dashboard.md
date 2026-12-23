@@ -508,8 +508,10 @@ project rows, so the thread is shown or held exactly as its project is)
 — and says `sphere_from` `project`. Tags declared alone (`--tag` without
 `--sphere`) sit beside the project's main sphere, with the project's tags,
 as a chat's judged tags sit beside its sender's sphere. The block keeps
-the main sphere's own provenance (`sphere_declared`, so a later tags-only
-declaration is not mistaken for a declared sphere), the tags as they stand
+the main sphere's own provenance (`sphere_declared`: set by `--sphere` and
+by the user's correction of the sphere, so a later tags-only declaration
+or a correction of the tags alone is not mistaken for one; declaring or
+correcting the sphere leaves the inherited tags behind), the tags as they stand
 (what a re-evaluation or a read with the store down works with) and the
 declared tags apart (`declared_tags`, complete even where one names the
 project's sphere), so a later read tells them from the inherited ones and
