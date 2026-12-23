@@ -33,7 +33,7 @@ sorting's words map onto the Desk's sections:
 | **Starred** | starred chats: outside the sorting, never proposed | — |
 | **Needs you** (*— see Ara* where follow-ups run) | `action`: the user should do or decide something; also an answer-by that passed with no answer, and an unread conversation with Ara | — (a row with Ara's note opens the chat on her pane) |
 | **Proposed for the Shelf** | `archive`: nothing to do, worth keeping | **Shelve all** (one Undo for the section) |
-| **Proposed for the Bin** | `delete`: nothing to do, nothing to keep | **Bin all** (one Undo for the section; nothing is erased — see *The Bin* below) |
+| **Proposed for the Bin** | `delete`: nothing to do, nothing to keep | **Bin all** (one Undo for the section; nothing is erased — see *The Bin* below; *Binning… n of N* shows from the tap on until every request has answered) |
 | **New arrivals** | a Desk chat with no fresh word: none yet, a failed sorting, a message newer than the sorting, or one the user wrote in since | — (the next sorting takes them) |
 | **With Ara** | a read conversation with Ara: never sorted | — |
 

@@ -499,7 +499,7 @@ await ok('tray Archive action: the flag is posted and the row moves to the Shelf
   post.answer({ archived: true, muted: false, starred: false });
   await settle();
   assert.deepEqual(rowIds(html(el)), ['u2', 'u3', 'u1'], 'gone from the Desk');
-  assert.ok(toast && toast.text.includes('Archived · Nr1'));
+  assert.ok(toast && toast.text.includes('Shelved · Nr1'));
   tab(el, 'shelf');
   assert.deepEqual(rowIds(html(el)), ['r1', 'a1']);
   // Restore brings an unread chat back to Unread, a read one to Read.
@@ -841,7 +841,7 @@ await ok('bulk archive: one request per chat, ONE Undo that restores them all', 
   assert.deepEqual(posts.map((w) => w.url).sort(), ['/chats/u1/flags', '/chats/u2/flags', '/chats/u3/flags']);
   assert.ok(posts.every((w) => JSON.stringify(w.body) === '{"archived":true}'));
   assert.deepEqual(rowIds(html(el)), ['r1'], 'all three off the Desk');
-  assert.ok(toast && toast.text.includes('Archived 3'), toast && toast.text);
+  assert.ok(toast && toast.text.includes('Shelved 3'), toast && toast.text);
   toast.undo();
   const undos = await answerAll((w) => w.method === 'POST', (w) => ({ archived: false, muted: false, starred: w.url.includes('u2') }));
   assert.deepEqual(undos.map((w) => w.url).sort(), ['/chats/u1/flags', '/chats/u2/flags', '/chats/u3/flags']);
@@ -894,9 +894,9 @@ await ok('a partial failure: counted in the toast, each failed row says why', as
   await answerAll((w) => w.method === 'POST',
     (w) => (w.url.includes('u3') ? { error: 'the chat state could not be written' } : { archived: true, muted: false, starred: false }),
     (w) => (w.url.includes('u3') ? 500 : 200));
-  assert.ok(toast && toast.text.includes('Archived 2 of 3 — 1 failed'), toast && toast.text);
+  assert.ok(toast && toast.text.includes('Shelved 2 of 3 — 1 failed'), toast && toast.text);
   assert.deepEqual(rowIds(html(el)), ['u3', 'r1'], 'the failed one stays');
-  assert.ok(liOf(html(el), 'u3').includes('Not archived: The chat state could not be written'));
+  assert.ok(liOf(html(el), 'u3').includes('Not shelved: The chat state could not be written'));
   toast.undo();
   const undos = await answerAll((w) => w.method === 'POST', { archived: false, muted: false, starred: false });
   assert.equal(undos.length, 2, 'only what was done is undone');

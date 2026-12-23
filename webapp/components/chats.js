@@ -209,11 +209,14 @@ export const HANDOFF_KEY = 'retinue-chat-pending-action';
 // `commit`): Spam. Delete asks for a second tap instead, and is made then.
 const DEFERRED = { spam: true };
 
+// What a section's Shelve all / Bin all says while under way.
+const SECTION_BUSY_VERB = { archive: 'Shelving', bin: 'Binning' };
+
 // What each action is called: in the toast (`done`), on a row whose action
 // failed (`failed`), and on the button that tries it again (`retry`).
 const ACTIONS = {
   read: { done: 'Marked read', failed: 'Not marked read' },
-  archive: { done: 'Archived', failed: 'Not archived' },
+  archive: { done: 'Shelved', failed: 'Not shelved' },
   mute: { done: 'Muted', failed: 'Not muted' },
   unmute: { done: 'Unmuted', failed: 'Not unmuted' },
   restore: { done: 'Restored', failed: 'Not restored' },
@@ -1019,6 +1022,10 @@ class RetinueChats extends RetinueCard {
     this._held = null;
     this._sectionRows = {};
     this._sectionAct = {};
+    // A section's Shelve all / Bin all under way: {sec, verb, total, done} —
+    // the section says so in place of its button from the tap on, until the
+    // last request has answered (it was lost with #505, see #495).
+    this._sectionBusy = null;
     // The sections the user closed, the Shelf checkbox and the list's filter
     // (each remembered on this device); the search, and whether it takes in
     // the Bin.
@@ -2028,8 +2035,14 @@ class RetinueChats extends RetinueCard {
       this._sectionAct[sec.id] = closed ? [] : act;
       if (!closed) usable.forEach((r) => this._onScreen.push(byId.get(r.id)));
       let bulk = '';
+      const busy = this._sectionBusy && this._sectionBusy.sec === sec.id ? this._sectionBusy : null;
       if (closed) {
-        // A closed section offers nothing over rows that are not on screen.
+        // A closed section offers nothing over rows that are not on screen
+        // (not even the progress of a Shelve all / Bin all under way).
+      } else if (busy) {
+        // Under way: no second tap until every request has answered.
+        bulk = `<button type="button" class="tri-all ${def.act || ''} busy" disabled aria-busy="true">${
+          esc(`${busy.verb}… ${Math.min(busy.done, busy.total)} of ${busy.total}`)}</button>`;
       } else if (this._selecting && usable.length) {
         // While selecting, the bar is the one place that acts: the section
         // picks its rows instead ("Select all", or none once all are).
@@ -2155,7 +2168,20 @@ class RetinueChats extends RetinueCard {
     const def = DESK_SECTIONS.find((s) => s.id === sec);
     const ids = (this._sectionAct && this._sectionAct[sec]) || [];
     if (!def || !def.act || !ids.length) return;
-    await this._runBulk([...ids], def.act);
+    // Binning a mail thread can take a while: the section shows the progress
+    // from the tap on, and how far, instead of the button over rows still
+    // being moved.
+    const progress = { sec, verb: SECTION_BUSY_VERB[def.act] || 'Working', total: ids.length, done: 0 };
+    this._sectionBusy = progress;
+    try {
+      await this._runBulk([...ids], def.act, () => {
+        progress.done += 1;
+        if (this._sectionBusy === progress) this._rerender();
+      });
+    } finally {
+      if (this._sectionBusy === progress) this._sectionBusy = null;
+      this._rerender();
+    }
   }
 
   // ── Multi-select ───────────────────────────────────────────────────────────
@@ -2260,7 +2286,7 @@ class RetinueChats extends RetinueCard {
     }
     const chats = inScope.filter((c) => this._selected.has(c.id));
     const n = chats.length;
-    const LABEL = { read: 'Mark read', archive: 'Archive', mute: 'Mute', unmute: 'Unmute', restore: 'Restore',
+    const LABEL = { read: 'Mark read', archive: 'Shelve', mute: 'Mute', unmute: 'Unmute', restore: 'Restore',
       star: '&#9733; Star', unstar: 'Unstar', spam: 'Spam', delete: 'Shred', bin: 'Bin', unbin: 'Restore' };
     const btn = (what) => {
       if (what === 'delete' && this._bulkArmed) {
@@ -2327,12 +2353,24 @@ class RetinueChats extends RetinueCard {
   // "Archive all"): one request per chat (bounded), the failed ones marked
   // with their reasons, and ONE Undo that writes every chat's previous state
   // back.
-  async _runBulk(ids, what) {
-    this._rerender();
+  // `onEach(id, out)` hears of every answer as it comes (progress).
+  async _runBulk(ids, what, onEach = null) {
     this._flagging = true;
+    this._rerender();
     let outs;
     try {
-      outs = await eachBounded(ids, BULK_CONCURRENCY, (id) => this._applyOne(id, what));
+      outs = await eachBounded(ids, BULK_CONCURRENCY, async (id) => {
+        let out;
+        try {
+          out = await this._applyOne(id, what);
+        } catch (err) {
+          out = { ok: false, reason: String((err && err.message) || err) };
+        }
+        if (onEach) {
+          try { onEach(id, out); } catch (_e) { /* progress only */ }
+        }
+        return out;
+      });
     } finally {
       this._flagging = false;
     }
@@ -2477,7 +2515,7 @@ class RetinueChats extends RetinueCard {
       this._failed.delete(id);
       this._changed([id]);
       // What took the row out of view (or brought it back) can be taken back.
-      const said = { archive: 'Archived', mute: 'Muted', restore: 'Restored', bin: 'Moved to the Bin', unbin: 'Restored' }[action];
+      const said = { archive: 'Shelved', mute: 'Muted', restore: 'Restored', bin: 'Moved to the Bin', unbin: 'Restored' }[action];
       if (said && before) {
         offerUndo(`${said} · ${chat ? chat.name : ''}`, () => this._setFlags(id, before));
       }
@@ -2840,6 +2878,7 @@ class RetinueChats extends RetinueCard {
       .tri-sec.ara .tri-sec-head h3 { color: var(--muted, #8b93a3); }
       .tri-all.archive { background: var(--card-2, #1c2230); }
       .tri-all.bin { background: #d0564f; color: #fff; }
+      .tri-all.busy { opacity: .75; cursor: progress; }
       .turn.shred { color: var(--muted, #8b93a3); }
       a.new-item { text-decoration: none; display: block; }
       /* Rules: a panel under the head. */
@@ -2981,9 +3020,9 @@ class RetinueChats extends RetinueCard {
         spam + bin
       : (scope === 'unread'
         ? act('Mark read', 'read', 'Mark everything in this chat as read') : '') +
-        act('Archive', 'archive', 'Out of the list until the next message') +
+        act('Shelve', 'archive', 'Onto the Shelf until the next message') +
         act('Mute', 'mute',
-            'Out of the list, and the next message does not bring it back') +
+            'Onto the Shelf, and the next message does not bring it back') +
         spam + bin);
     // The two sides of a swipe, per tab: right marks read (Unread),
     // restores (Archived) or does nothing (Read — nothing to mark); left

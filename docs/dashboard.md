@@ -87,7 +87,7 @@ and `?list=cowork` (the Ask-Ara connector's audit threads), linked at the
 foot of the Conversations page, whose tiles swipe by the mechanism the
 Conversations page's rows use (`components/swipe-rows.js`): a swipe right
 archives an active thread or restores an archived one at once, a swipe left
-(or a long press) opens a tray of Star · Archive · Mute, or Star · Restore ·
+(or a long press) opens a tray of Star · Shelve · Mute, or Star · Restore ·
 Mute/Unmute · Delete. The open thread's bar carries the three place buttons
 (Desk · Shelf · Bin, "Desk · Shelf · Bin on every conversation" below) and
 a ☆/★ before its title; what each action means is in "Archived, muted, starred,
@@ -1346,7 +1346,9 @@ and the **Bin** (thrown out, shredded after `CHAT_BIN_DAYS`;
   `retinue.chats.triage.closed`). Rows carry the sorting's one-line note,
   and where follow-ups write Ara's note on an action chat, that note, the
   row opening the chat on Ara's pane. *Shelve all* and *Bin all* each have
-  one Undo; nothing a section offers erases. The **Triage** button runs a
+  one Undo; nothing a section offers erases. From the tap on, the section
+  shows *Shelving… n of N* / *Binning… n of N* in place of its button until
+  every request has answered. The **Triage** button runs a
   sorting now (`POST /chats/triage`); the small **Sorting** disclosure says
   how the last run went — or the scheduled sweep's `sweep.running`,
   `last_at` and `next_at`, where the gateway states them — and holds *Sort
@@ -1505,10 +1507,10 @@ default) and their notes: [chat-triage.md](chat-triage.md), "When it runs".
   read. An agent's own outbound message changes nothing: it is no reply.
 - On the page's rows a **swipe right marks as read** (an unread row), a
   **swipe left reveals the tray** (however far or fast, a swipe left never
-  shelves — Archive is a tap on the tray); on a shelved row a swipe right
+  shelves — Shelve is a tap on the tray); on a shelved row a swipe right
   restores it to the Desk, in the Bin it takes the row out of the Bin. The
   tray is the same on every row and every channel — Star, on an unread row
-  Mark read, Archive and Mute (on a shelved row Restore and Mute or Unmute),
+  Mark read, Shelve and Mute (on a shelved row Restore and Mute or Unmute),
   Spam and Bin; in the Bin Restore and Shred — with one exception: **Spam**
   is for mail threads only (a messenger has no junk folder; mute the chat
   instead). Right-click and the context-menu key open the tray too, so a
