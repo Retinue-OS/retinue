@@ -2725,6 +2725,30 @@ def test_threads_are_chats_with_ara(base, wg):
     assert sum(listing["counts"].values()) == len(listing["chats"]), listing["counts"]
     assert not any(c["channel"] == "ara" for c in wg._chats_payload()["chats"]), \
         "triage and the attention list do not see them"
+    # The mode filter: a thread's row is asked the home's admission rule like
+    # a chat's, never assumed in focus. Under Focused on customers a thread
+    # declared for customers passes, one declared for nothing (admin) not,
+    # and the user's own thread while Ara's reply lies unread does.
+    status, _ = _http(base, "POST", "/attention/mode", {"mode": "focused", "subject": "customers"})
+    assert status == 200
+    try:
+        status, cust = _http(base, "POST", "/internal/conversations",
+                             {"title": "Quote for Acme", "message": "They want it today.",
+                              "attention": {"importance": 4, "sphere": "customers"}},
+                             headers={"X-Conversation-Backend-Token": "agent-token"})
+        assert status == 201, cust
+        mine = wg._new_conv("user", "web", "A question", "user", "What time is it?")
+        mine = wg._conv_set_flags(mine["id"], unread=True) or mine
+        _status, listing = _http(base, "GET", "/chats")
+        rows = {c["id"]: c for c in listing["chats"]}
+        assert listing["focus"]["label"] == "Focused on customers", listing["focus"]
+        assert rows["ara:" + cust["id"]]["in_focus"] is True, rows["ara:" + cust["id"]]
+        assert rows["ara:" + tid]["in_focus"] is False, rows["ara:" + tid]
+        assert rows["ara:" + mine["id"]]["in_focus"] is True, rows["ara:" + mine["id"]]
+        _http(base, "POST", f"/chats/{_quote('ara:' + cust['id'])}/delete")
+        _http(base, "POST", f"/chats/{_quote('ara:' + mine['id'])}/delete")
+    finally:
+        _http(base, "POST", "/attention/mode", {"mode": None})
 
     cid = _quote("ara:" + tid)
     status, body = _http(base, "POST", f"/chats/{cid}/read", {"seen": 0})
