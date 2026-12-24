@@ -348,6 +348,7 @@ python3 /workspace/scripts/conversation-push.py --title "Party RSVP" \
   "You've got an invite to Mara's party. Confirm and add to agenda, or decline?"
 # --attach PATH delivers files; --thread <id> appends to an existing thread;
 # --reply-attach PATH (alone) attaches a file to your own reply in this thread turn
+# --thread <id> --title "…" (no message) renames a thread, on the user's word
 ```
 
 **Say how much it matters.** The dashboard's home is an attention list

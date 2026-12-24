@@ -79,7 +79,11 @@ Projects (dashboard project pages):
                                          them, booleans). `starred` sorts the
                                          thread first in its list and nothing
                                          else. Archiving settles the attention
-                                         item, unarchiving reopens it.
+                                         item, unarchiving reopens it. Also
+                                         {title}: renames the thread (a
+                                         non-empty string, kept as one line
+                                         of at most 120 characters; 400 for
+                                         a blank one).
   POST /conversations/<id>/delete     -> erase the thread for good (no body);
                                          the user's own act, accepted only
                                          through the reverse proxy (403
@@ -130,8 +134,10 @@ Projects (dashboard project pages):
                                          on the user's request. Same token gate.
   POST /internal/conversations/<id>/flags
                                       -> a retinue agent sets {archived, muted,
-                                         starred} (any of them). Same token
-                                         gate. `muted` is what keeps a thread
+                                         starred} (any of them), or renames
+                                         the thread ({title}, on the user's
+                                         word; as on the user's door). Same
+                                         token gate. `muted` is what keeps a thread
                                          archived when new messages are filed
                                          into it; `starred` is the user's mark,
                                          set only on their word. Also
@@ -2950,6 +2956,27 @@ def _derive_title(text: str) -> str:
         # Reserve room for the trailing one-character ellipsis ("\u2026").
         line = line[:_TITLE_MAX_LEN - 1].rstrip() + "\u2026"
     return line or "Conversation"
+
+
+# A title set by hand (a rename) may be longer than a derived one, but stays
+# a single short line.
+_TITLE_SET_MAX_LEN = 120
+
+
+def _clean_set_title(value) -> str | None:
+    """A thread title given to a rename, as one line; None when it is not a
+    usable title (not a string, or blank once whitespace is collapsed)."""
+    if not isinstance(value, str):
+        return None
+    # Control and format characters (NUL, bidi overrides, zero-width marks)
+    # have no place in a one-line label and could disguise it.
+    value = "".join(" " if unicodedata.category(ch) in ("Cc", "Cf") else ch for ch in value)
+    line = " ".join(value.split())
+    if not line:
+        return None
+    if len(line) > _TITLE_SET_MAX_LEN:
+        line = line[:_TITLE_SET_MAX_LEN - 1].rstrip() + "\u2026"
+    return line
 
 
 def _load_conv(cid: str) -> dict | None:
@@ -26826,7 +26853,8 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_conversation_flags(self, cid: str, *, chat_row: bool = False) -> None:
         """The user sets a thread's `archived` / `muted` / `starred` flags —
         the Threads page's swipe and its tray (body {archived?, muted?,
-        starred?}, booleans; at least one).
+        starred?}, booleans; at least one) — or renames it (`title`, a
+        non-empty string, kept as one line).
 
         The same flags and the same meaning as /chats/<id>/flags, except that
         a thread's `muted` stays independent of `archived` on the server (an
@@ -26860,7 +26888,7 @@ class Handler(BaseHTTPRequestHandler):
                     "detail": reason,
                 })
                 return
-        flags: dict[str, bool] = {}
+        flags: dict = {}
         for name in ("archived", "muted", "starred", "binned"):
             if name not in payload:
                 continue
@@ -26868,8 +26896,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": f"{name} must be a boolean"})
                 return
             flags[name] = payload[name]
+        if "title" in payload:
+            title = _clean_set_title(payload["title"])
+            if title is None:
+                self._send_json(400, {"error": "title must be a non-empty string"})
+                return
+            flags["title"] = title
         if not flags:
-            self._send_json(400, {"error": "archived, muted, starred and/or binned (boolean) is required"})
+            self._send_json(400, {"error": "archived, muted, starred and/or binned (boolean), "
+                                          "or title, is required"})
             return
         if chat_row and flags.get("muted") is True and "archived" not in flags:
             flags["archived"] = True
@@ -26941,7 +26976,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(200, {"deleted": True, "id": cid})
 
     def _handle_agent_conversation_flags(self, cid: str) -> None:
-        """A retinue agent sets a thread's `archived`/`muted`/`starred` flags.
+        """A retinue agent sets a thread's `archived`/`muted`/`starred` flags,
+        or renames it (`title`, on the user's word).
 
         The agent-side counterpart to the Threads page's swipe and tray: when
         the user tells Ara to archive a thread, she archives *and* mutes it,
@@ -26960,6 +26996,13 @@ class Handler(BaseHTTPRequestHandler):
         # _contEndedByAra). Switching it on again later is the user's call.
         if payload.get("continuous_off") is True:
             flags["continuous_off"] = datetime.now(timezone.utc).isoformat()
+        # A rename: the user asked Ara to retitle the thread.
+        if "title" in payload:
+            title = _clean_set_title(payload["title"])
+            if title is None:
+                self._send_json(400, {"error": "title must be a non-empty string"})
+                return
+            flags["title"] = title
         if not flags:
             self._send_json(400, {"error": "no flags given"})
             return
