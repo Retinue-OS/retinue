@@ -29,6 +29,13 @@ And the three cases the review of #529 found:
   * the stamp keeps the view (Desk or Bin) and the search, and a page loaded
     on it comes back to them — a Bin's place is never applied to the Desk.
 
+And the two the review of #530 found:
+
+  * back from the back-forward cache at the top of the list, it stays at the
+    top, so chats that arrived meanwhile are in view;
+  * a Bin's place still pending (the Bin came back empty) is dropped on the
+    switch to the Desk.
+
 Needs only `node`; without it the test reports a skip and passes.
 Standalone like the rest of the suite.
 """
@@ -365,6 +372,32 @@ await ok('a stamp at the top still brings its view back', async () => {
   history.stack = [{ chatsScroll: { y: 0, anchors: [], scope: 'bin', query: '', searchBin: false } }];
   const el = await mount(withBin());
   assert.equal(el._scope, 'bin');
+  assert.equal(page.scrollTop, 0);
+});
+
+// ── The two cases the review of #530 found ───────────────────────────────────
+await ok('bfcache: at the top of the list, new chats appear there', async () => {
+  history.stack = [null];
+  const el = await mount(rows(IDS));
+  tapRow(el, 'c1');
+  fireWin('pagehide');
+  fireWin('pageshow', { persisted: true });
+  answer('/chats', { chats: [chat('n1', 1), chat('n2', 2), ...rows(IDS).chats], counts: null });
+  await settle(); await settle();
+  assert.deepEqual(sameRows(el).slice(0, 2), ['n1', 'n2'], 'the list re-rendered with the new rows');
+  assert.equal(page.scrollTop, 0);
+  // Used up: a later poll, scrolled down, is an ordinary one.
+  assert.equal(el._holdPlace, null);
+  assert.equal(el._opened, null);
+});
+
+await ok('a Bin stamp still pending does not reach the Desk', async () => {
+  history.stack = [{ chatsScroll: { y: 1000, anchors: [{ id: 'b9', offset: 0 }], scope: 'bin', query: '', searchBin: false } }];
+  const el = await mount(rows(IDS));   // the Bin was emptied meanwhile
+  assert.equal(el._scope, 'bin');
+  assert.equal(sameRows(el).length, 0, 'an empty Bin');
+  el._setScope('desk');
+  assert.ok(sameRows(el).length >= 30, 'the Desk has rows');
   assert.equal(page.scrollTop, 0);
 });
 

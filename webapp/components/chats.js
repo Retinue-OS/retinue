@@ -1283,13 +1283,15 @@ class RetinueChats extends RetinueCard {
   // the rows' trays are the interactive parts, wired after each render.
   renderState(s) {
     // Back from the back-forward cache: hold the place the user is at now.
+    // At the top there is none to hold: what arrived appears there.
     const hold = s && s.state === 'ok' && this._holdPlace && this.shadowRoot
       && this.shadowRoot.querySelector('li[data-id]') ? this._visibleRows(this._holdPlace.skip) : null;
+    const y = hold ? hold.sc.scrollTop || 0 : 0;
     super.renderState(s);
     if (hold) {
       this._holdPlace = null;
       this._opened = null;
-      if (hold.anchors.length) this._applyScroll({ y: hold.sc.scrollTop || 0, anchors: hold.anchors });
+      if (hold.anchors.length && y > 0) this._applyScroll({ y, anchors: hold.anchors });
     } else if (s && s.state === 'ok' && this._restoreScroll) {
       this._applyScroll(this._restoreScroll);
       this._opened = null;
@@ -1576,6 +1578,10 @@ class RetinueChats extends RetinueCard {
     // A selection is one view's: switching ends it.
     if (this._selecting) this._exitSelect(true, false);
     this._scope = scope;
+    // A place still to be restored belongs to the view left.
+    this._restoreScroll = null;
+    this._holdPlace = null;
+    this._opened = null;
     this._requestMerge('quiet', [scope]);
     this._swipe.reset();
     if (this._data) this.renderState({ state: 'ok', data: this._data });
