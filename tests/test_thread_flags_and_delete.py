@@ -15,6 +15,8 @@ Runs the REAL web-gateway handler on a local port. Covers:
     a turn that ends afterwards cannot record the session back.
   * A deleted thread stays deleted: reads, user and agent writes and a keyed
     open under the key that created it all answer 410 and create nothing.
+  * Renaming: `title` on both flags endpoints, kept as one short line;
+    conversation-push.py --thread <id> --title renames.
   * conversation-push.py: --star/--unstar go out as flags, and a 410 is
     reported as the user's decision (exit 0), not as a failure.
 
@@ -138,6 +140,29 @@ def test_flags(gw: Gateway):
     check("the agent endpoint takes starred", status == 200 and body["starred"] is False, str(body))
     status, body = gw.call("POST", f"/conversations/{cid}/archive")
     check("the bar's Archive leaves muted alone", status == 200 and body["muted"] is False)
+
+
+def test_rename(gw: Gateway):
+    print("renaming a thread (title on the flags endpoints)")
+    cid = gw.open_thread("Why is that message proposed for the Shelf?")
+    status, body = gw.call("POST", f"/internal/conversations/{cid}/flags",
+                           {"title": "  Bin   individual\nmessages "}, agent=True)
+    check("the agent endpoint renames", status == 200 and body.get("title") == "Bin individual messages",
+          str(body))
+    check("…and it is stored", (gw.wg._load_conv(cid) or {}).get("title") == "Bin individual messages")
+    status, _ = gw.call("POST", f"/internal/conversations/{cid}/flags", {"title": "   "}, agent=True)
+    check("a blank title is refused", status == 400, str(status))
+    status, _ = gw.call("POST", f"/internal/conversations/{cid}/flags", {"title": 5}, agent=True)
+    check("a non-string title is refused", status == 400, str(status))
+    status, body = gw.call("POST", f"/conversations/{cid}/flags", {"title": "x" * 300})
+    check("the user endpoint renames, cut to one short line",
+          status == 200 and len(body.get("title", "")) == gw.wg._TITLE_SET_MAX_LEN
+          and body["title"].endswith("\u2026"), str(body.get("title")))
+    status, body = gw.call("POST", f"/conversations/{cid}/flags", {"title": "Renamed", "starred": True})
+    check("a rename goes with other flags", status == 200 and body["title"] == "Renamed"
+          and body["starred"] is True, str(body))
+    status, _ = gw.call("POST", f"/internal/conversations/{'f' * 32}/flags", {"title": "Nope"}, agent=True)
+    check("renaming a missing thread is 404", status == 404, str(status))
 
 
 def test_bin(gw: Gateway):
@@ -397,6 +422,12 @@ def test_conversation_push():
     check("…to the thread's flags", cap["url"].endswith(f"/{thread}/flags"), cap.get("url", ""))
     code, cap, _ = _run_push(mod, ["--thread", thread, "--unstar"])
     check("--unstar clears it", cap["payload"] == {"starred": False}, str(cap))
+    code, cap, _ = _run_push(mod, ["--thread", thread, "--title", "Bin individual messages"])
+    check("--thread --title alone is a rename", code == 0
+          and cap["payload"] == {"title": "Bin individual messages"}, str(cap))
+    check("…sent to the thread's flags", cap["url"].endswith(f"/{thread}/flags"), cap.get("url", ""))
+    code, _, _ = _run_push(mod, ["--thread", thread, "--title", "T", "a message"])
+    check("--thread --title with a message is refused", code == 2, str(code))
     code, _, err = _run_push(mod, ["--star", "x"])
     check("--star with a message is refused", code == 2, str(code))
     code, _, err = _run_push(mod, ["--thread", thread, "News for you"], error=410)
@@ -428,6 +459,7 @@ def main() -> int:
     gw = Gateway(wg, srv.server_address[1])
     try:
         test_flags(gw)
+        test_rename(gw)
         test_bin(gw)
         test_bin_gates(gw)
         test_delete_gates(gw)

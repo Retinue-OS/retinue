@@ -2952,6 +2952,24 @@ def _derive_title(text: str) -> str:
     return line or "Conversation"
 
 
+# A title set by hand (a rename) may be longer than a derived one, but stays
+# a single short line.
+_TITLE_SET_MAX_LEN = 120
+
+
+def _clean_set_title(value) -> str | None:
+    """A thread title given to a rename, as one line; None when it is not a
+    usable title (not a string, or blank once whitespace is collapsed)."""
+    if not isinstance(value, str):
+        return None
+    line = " ".join(value.split())
+    if not line:
+        return None
+    if len(line) > _TITLE_SET_MAX_LEN:
+        line = line[:_TITLE_SET_MAX_LEN - 1].rstrip() + "\u2026"
+    return line
+
+
 def _load_conv(cid: str) -> dict | None:
     """A thread as stored, with every expired sensitive shell-action text
     already gone (_conv_purge_sensitive): whatever reads a thread — the
@@ -26826,7 +26844,8 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_conversation_flags(self, cid: str, *, chat_row: bool = False) -> None:
         """The user sets a thread's `archived` / `muted` / `starred` flags —
         the Threads page's swipe and its tray (body {archived?, muted?,
-        starred?}, booleans; at least one).
+        starred?}, booleans; at least one) — or renames it (`title`, a
+        non-empty string, kept as one line).
 
         The same flags and the same meaning as /chats/<id>/flags, except that
         a thread's `muted` stays independent of `archived` on the server (an
@@ -26860,7 +26879,7 @@ class Handler(BaseHTTPRequestHandler):
                     "detail": reason,
                 })
                 return
-        flags: dict[str, bool] = {}
+        flags: dict = {}
         for name in ("archived", "muted", "starred", "binned"):
             if name not in payload:
                 continue
@@ -26868,8 +26887,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": f"{name} must be a boolean"})
                 return
             flags[name] = payload[name]
+        if "title" in payload:
+            title = _clean_set_title(payload["title"])
+            if title is None:
+                self._send_json(400, {"error": "title must be a non-empty string"})
+                return
+            flags["title"] = title
         if not flags:
-            self._send_json(400, {"error": "archived, muted, starred and/or binned (boolean) is required"})
+            self._send_json(400, {"error": "archived, muted, starred and/or binned (boolean), "
+                                          "or title, is required"})
             return
         if chat_row and flags.get("muted") is True and "archived" not in flags:
             flags["archived"] = True
@@ -26941,7 +26967,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(200, {"deleted": True, "id": cid})
 
     def _handle_agent_conversation_flags(self, cid: str) -> None:
-        """A retinue agent sets a thread's `archived`/`muted`/`starred` flags.
+        """A retinue agent sets a thread's `archived`/`muted`/`starred` flags,
+        or renames it (`title`, on the user's word).
 
         The agent-side counterpart to the Threads page's swipe and tray: when
         the user tells Ara to archive a thread, she archives *and* mutes it,
@@ -26960,6 +26987,13 @@ class Handler(BaseHTTPRequestHandler):
         # _contEndedByAra). Switching it on again later is the user's call.
         if payload.get("continuous_off") is True:
             flags["continuous_off"] = datetime.now(timezone.utc).isoformat()
+        # A rename: the user asked Ara to retitle the thread.
+        if "title" in payload:
+            title = _clean_set_title(payload["title"])
+            if title is None:
+                self._send_json(400, {"error": "title must be a non-empty string"})
+                return
+            flags["title"] = title
         if not flags:
             self._send_json(400, {"error": "no flags given"})
             return

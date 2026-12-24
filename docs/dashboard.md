@@ -693,6 +693,15 @@ python3 /workspace/scripts/conversation-push.py --title "Party RSVP" \
   "You've got an invite to Mara's party. Confirm and add to your agenda, or decline?"
 ```
 
+**Renaming a thread.** A title is not fixed once a thread is opened: when
+the user asks, Ara renames it with `conversation-push.py --thread <id> --title
+"…"` and no message (`POST /internal/conversations/<id>/flags {title}`); the
+user's own door takes the same `title` (`POST /conversations/<id>/flags`).
+Either keeps it one line, at most 120 characters, and refuses a blank one.
+A rename is never done by editing the thread's JSON file under the gateway: it
+holds the conversations lock, and a write past it can be lost or clobber a
+turn's. The webapp has no rename field yet.
+
 The thread appears on the dashboard with an unread badge; when the user
 replies, Ara picks it up with full context and carries out what they approve.
 The endpoint is token-gated (`CONVERSATION_BACKEND_TOKEN`, set by the
