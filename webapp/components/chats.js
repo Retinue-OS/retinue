@@ -552,6 +552,8 @@ export const LIST_GROUPS = ['unread', 'read', 'archived', 'bin'];
 export const TABS = ['desk', 'shelf', 'bin'];
 export const TAB_GROUPS = { desk: ['unread', 'read'], shelf: ['archived'], bin: ['bin'] };
 export const VIEWS = ['desk', 'bin'];
+// How many rows on screen a stamp of the list's place keeps (#529 review).
+const ANCHOR_ROWS = 5;
 // Whose turn (issue #505), on the row: a chat waiting on the other side says
 // since when, and by when an answer is expected; one whose expected answer
 // did not come says so, back on the Desk.
@@ -1049,8 +1051,16 @@ class RetinueChats extends RetinueCard {
       const back = e && e.type === 'pageshow' ? !!e.persisted
         : document.visibilityState === 'visible' && document.hidden !== true;
       if (back && this._full) {
-        // A re-render may move rows: keep the one at the top in place.
-        if (e && e.type === 'pageshow') this._restoreScroll = this._savedScroll();
+        // Back from the back-forward cache: the old rows are still on screen
+        // and the user may scroll them before the list answers, so the place
+        // to hold is taken from the live view just before the re-render (not
+        // from the stamp, which would pull them back), skipping the opened
+        // chat — reading it may move it down its section.
+        if (e && e.type === 'pageshow') {
+          const at = this._savedScroll();
+          this._restoreScroll = null;
+          this._holdPlace = { skip: (at && at.opened) || this._opened || null };
+        }
         this._requestMerge('user');
         this._sig = '';
         this.load();
@@ -1058,8 +1068,13 @@ class RetinueChats extends RetinueCard {
     };
     if (this._full) {
       // Back on the page from a chat: the list where it was left (the
-      // browser's own restoration runs before the rows exist).
-      this._restoreScroll = this._savedScroll();
+      // browser's own restoration runs before the rows exist) — in the view
+      // it was left in, with the search it had.
+      const at = this._savedScroll();
+      if (at) this._adoptView(at);
+      this._restoreScroll = at && at.y > 0 ? at : null;
+      this._holdPlace = null;
+      this._opened = null;
       try { if ('scrollRestoration' in history) history.scrollRestoration = 'manual'; } catch (_e) { /* none */ }
       this._onLeave = () => this._saveScroll();
       window.addEventListener('pagehide', this._onLeave);
@@ -1068,7 +1083,11 @@ class RetinueChats extends RetinueCard {
       if (!this._onRowTap) {
         this._onRowTap = (e) => {
           const path = (e.composedPath && e.composedPath()) || [];
-          if (path.some((n) => n && n.classList && n.classList.contains('row') && n.tagName === 'A')) this._saveScroll();
+          if (!path.some((n) => n && n.classList && n.classList.contains('row') && n.tagName === 'A')) return;
+          // The row opened is remembered: it is no anchor to come back to.
+          const li = path.find((n) => n && n.tagName === 'LI' && n.getAttribute && n.getAttribute('data-id'));
+          this._opened = li ? li.getAttribute('data-id') : null;
+          this._saveScroll();
         };
         this.addEventListener('click', this._onRowTap, true);
       }
@@ -1186,18 +1205,31 @@ class RetinueChats extends RetinueCard {
     return document.scrollingElement || document.documentElement;
   }
 
+  // The rows on screen from the top down (a few, so one that moved or went
+  // still leaves another to hold on to), each with how far below the
+  // scroller's top it sits; `skip` (the chat opened) is left out.
+  _visibleRows(skip) {
+    const sc = this._scroller();
+    const top = sc === this ? this.getBoundingClientRect().top : 0;
+    const out = [];
+    for (const li of this.shadowRoot.querySelectorAll('li[data-id]')) {
+      const r = li.getBoundingClientRect();
+      if (r.bottom <= top + 1) continue;
+      const id = li.getAttribute('data-id');
+      if (id && id !== skip) out.push({ id, offset: r.top - top });
+      if (out.length >= ANCHOR_ROWS) break;
+    }
+    return { sc, top, anchors: out };
+  }
+
   _saveScroll() {
     if (!this._full || !this.shadowRoot) return;
     try {
-      const sc = this._scroller();
-      const top = sc === this ? this.getBoundingClientRect().top : 0;
-      let anchor = null;
-      let offset = 0;
-      for (const li of this.shadowRoot.querySelectorAll('li[data-id]')) {
-        const r = li.getBoundingClientRect();
-        if (r.bottom > top + 1) { anchor = li.getAttribute('data-id'); offset = r.top - top; break; }
-      }
-      const at = { y: sc.scrollTop || 0, anchor, offset };
+      const { sc, anchors } = this._visibleRows(this._opened);
+      const at = {
+        y: sc.scrollTop || 0, anchors, opened: this._opened || null,
+        scope: this._scope, query: this._query || '', searchBin: !!this._searchBin,
+      };
       history.replaceState({ ...(history.state || {}), chatsScroll: at }, '');
     } catch (_e) { /* no history: the top, as before */ }
   }
@@ -1205,21 +1237,35 @@ class RetinueChats extends RetinueCard {
   _savedScroll() {
     try {
       const at = history.state && history.state.chatsScroll;
-      return at && typeof at.y === 'number' && at.y > 0 ? at : null;
+      return at && typeof at.y === 'number' ? at : null;
     } catch (_e) { return null; }
+  }
+
+  // The view and the search the stamp was taken in: a fresh page starts on
+  // the Desk with no search, where a Bin's place or a search's rows mean
+  // nothing. A stamp from before they were kept is the Desk's.
+  _adoptView(at) {
+    if (VIEWS.includes(at.scope)) this._scope = at.scope;
+    if (typeof at.query === 'string') this._query = at.query.slice(0, 500);
+    this._searchBin = !!at.searchBin;
   }
 
   _applyScroll(at) {
     const sc = this._scroller();
     const top = sc === this ? this.getBoundingClientRect().top : 0;
-    const li = at.anchor
-      ? [...this.shadowRoot.querySelectorAll('li[data-id]')].find((n) => n.getAttribute('data-id') === at.anchor)
-      : null;
     // Rows not drawn yet (a render before the list): try again on the next.
-    if (!li && !this.shadowRoot.querySelector('li[data-id]')) return;
+    if (!this.shadowRoot.querySelector('li[data-id]')) return;
     this._restoreScroll = null;
-    if (li) sc.scrollTop += li.getBoundingClientRect().top - top - (at.offset || 0);
-    else sc.scrollTop = at.y;
+    const anchors = Array.isArray(at.anchors) ? at.anchors
+      : (at.anchor ? [{ id: at.anchor, offset: at.offset }] : []);
+    const rows = new Map([...this.shadowRoot.querySelectorAll('li[data-id]')].map((n) => [n.getAttribute('data-id'), n]));
+    for (const a of anchors) {
+      const li = a && a.id !== at.opened ? rows.get(a.id) : null;
+      if (!li) continue;
+      sc.scrollTop += li.getBoundingClientRect().top - top - (Number(a.offset) || 0);
+      return;
+    }
+    if (typeof at.y === 'number') sc.scrollTop = at.y;
   }
 
   // Draw what came in, unless it would be drawn under the user's hands: a
@@ -1236,8 +1282,18 @@ class RetinueChats extends RetinueCard {
   // RetinueCard renders static content; the head's controls, the sections and
   // the rows' trays are the interactive parts, wired after each render.
   renderState(s) {
+    // Back from the back-forward cache: hold the place the user is at now.
+    const hold = s && s.state === 'ok' && this._holdPlace && this.shadowRoot
+      && this.shadowRoot.querySelector('li[data-id]') ? this._visibleRows(this._holdPlace.skip) : null;
     super.renderState(s);
-    if (s && s.state === 'ok' && this._restoreScroll) this._applyScroll(this._restoreScroll);
+    if (hold) {
+      this._holdPlace = null;
+      this._opened = null;
+      if (hold.anchors.length) this._applyScroll({ y: hold.sc.scrollTop || 0, anchors: hold.anchors });
+    } else if (s && s.state === 'ok' && this._restoreScroll) {
+      this._applyScroll(this._restoreScroll);
+      this._opened = null;
+    }
     this._wire(this.shadowRoot);
     wireDictation(this.shadowRoot);
     const fb = this.shadowRoot.querySelector('[data-tri-fb]');
