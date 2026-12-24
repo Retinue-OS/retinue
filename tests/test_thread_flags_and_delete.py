@@ -150,6 +150,10 @@ def test_rename(gw: Gateway):
     check("the agent endpoint renames", status == 200 and body.get("title") == "Bin individual messages",
           str(body))
     check("…and it is stored", (gw.wg._load_conv(cid) or {}).get("title") == "Bin individual messages")
+    status, body = gw.call("POST", f"/internal/conversations/{cid}/flags",
+                           {"title": "Bin\u202e indi\u200bvidual\x00messages"}, agent=True)
+    check("control and format characters become spaces", status == 200
+          and body.get("title") == "Bin indi vidual messages", str(body))
     status, _ = gw.call("POST", f"/internal/conversations/{cid}/flags", {"title": "   "}, agent=True)
     check("a blank title is refused", status == 400, str(status))
     status, _ = gw.call("POST", f"/internal/conversations/{cid}/flags", {"title": 5}, agent=True)

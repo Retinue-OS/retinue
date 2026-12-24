@@ -79,7 +79,11 @@ Projects (dashboard project pages):
                                          them, booleans). `starred` sorts the
                                          thread first in its list and nothing
                                          else. Archiving settles the attention
-                                         item, unarchiving reopens it.
+                                         item, unarchiving reopens it. Also
+                                         {title}: renames the thread (a
+                                         non-empty string, kept as one line
+                                         of at most 120 characters; 400 for
+                                         a blank one).
   POST /conversations/<id>/delete     -> erase the thread for good (no body);
                                          the user's own act, accepted only
                                          through the reverse proxy (403
@@ -130,8 +134,10 @@ Projects (dashboard project pages):
                                          on the user's request. Same token gate.
   POST /internal/conversations/<id>/flags
                                       -> a retinue agent sets {archived, muted,
-                                         starred} (any of them). Same token
-                                         gate. `muted` is what keeps a thread
+                                         starred} (any of them), or renames
+                                         the thread ({title}, on the user's
+                                         word; as on the user's door). Same
+                                         token gate. `muted` is what keeps a thread
                                          archived when new messages are filed
                                          into it; `starred` is the user's mark,
                                          set only on their word. Also
@@ -2962,6 +2968,9 @@ def _clean_set_title(value) -> str | None:
     usable title (not a string, or blank once whitespace is collapsed)."""
     if not isinstance(value, str):
         return None
+    # Control and format characters (NUL, bidi overrides, zero-width marks)
+    # have no place in a one-line label and could disguise it.
+    value = "".join(" " if unicodedata.category(ch) in ("Cc", "Cf") else ch for ch in value)
     line = " ".join(value.split())
     if not line:
         return None
