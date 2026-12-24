@@ -1040,7 +1040,7 @@ class RetinueConversations extends HTMLElement {
         : starButtonHtml(!!t.starred, (set) => `data-act="${set}"`) + (t.archived
         ? act('Restore', 'restore', 'Put this thread back in the list') +
           (t.muted
-            ? act('Unmute', 'unmute', 'Stay archived, but come back when something new arrives')
+            ? act('Unmute', 'unmute', 'Stay on the Shelf, but come back when something new arrives')
             : act('Mute', 'mute', 'Keep it out of the list, even when something new arrives')) + bin
         : act('Shelve', 'archive', 'Onto the Shelf until something new arrives') +
           act('Mute', 'mute', 'Onto the Shelf, and something new does not bring it back') + bin);

@@ -575,7 +575,7 @@ await ok('the same tray on every tab and channel; Spam on mail only', async () =
   tab(el, 'shelf');
   assert.deepEqual(trayOf(html(el), 'sa'), ['star', 'restore', 'mute', 'bin']);
   assert.deepEqual(trayOf(html(el), 'ma'), ['star', 'restore', 'mute', 'spam', 'bin']);
-  assert.ok(liOf(html(el), 'ma').includes('title="Moves the thread&#39;s mails to the Junk folder of me@example.org, then mutes and archives the chat"'));
+  assert.ok(liOf(html(el), 'ma').includes('title="Moves the thread&#39;s mails to the Junk folder of me@example.org, then mutes and shelves the chat"'));
 });
 
 await ok('Shred is the Bin\'s alone, and takes two taps, mail and messenger alike', async () => {

@@ -239,6 +239,25 @@ await ok('Shelve all: one request per row on screen, one Undo for all', async ()
   dismissUndo();
 });
 
+await ok('Bin all: progress counts up per answer, from the tap on until the last (#495)', async () => {
+  const two = clone(DONE);
+  two.entries.u4 = { bucket: 'delete', note: 'More advertising.', seq: 2, run: 'r' };
+  const el = await mount(payload(LIST), two);
+  const run = el._sectionAll('delete');
+  assert.ok(sectionOf(html(el), 'delete').includes('aria-busy="true">Binning… 0 of 2</button>'), sectionOf(html(el), 'delete'));
+  await settle();
+  const first = take((w) => w.method === 'POST' && w.url === '/chats/u3/flags', 'the first bin');
+  first.answer({ id: 'u3', archived: true, muted: false, starred: false, binned_at: '2026-12-14T10:00:00Z' });
+  await settle();
+  assert.ok(html(el).includes('aria-busy="true">Binning… 1 of 2</button>'), html(el));
+  const second = take((w) => w.method === 'POST' && w.url === '/chats/u4/flags', 'the second bin');
+  second.answer({ id: 'u4', archived: true, muted: false, starred: false, binned_at: '2026-12-14T10:00:00Z' });
+  await run;
+  await settle();
+  assert.ok(!html(el).includes('Binning…'), 'gone once all answered');
+  dismissUndo();
+});
+
 await ok('Bin all: one request per row, one Undo for all, nothing erased (issue #505)', async () => {
   const el = await mount(payload(LIST), clone(DONE));
   const run = el._sectionAll('delete');

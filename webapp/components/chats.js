@@ -2176,7 +2176,9 @@ class RetinueChats extends RetinueCard {
     try {
       await this._runBulk([...ids], def.act, () => {
         progress.done += 1;
-        if (this._sectionBusy === progress) this._rerender();
+        // Not over a hand at work (a drag, the search or feedback field
+        // being typed in): the count catches up on the next answer.
+        if (this._sectionBusy === progress && !this._busyHands()) this._rerender();
       });
     } finally {
       if (this._sectionBusy === progress) this._sectionBusy = null;
@@ -3003,7 +3005,7 @@ class RetinueChats extends RetinueCard {
     // the chat is muted and archived. A messenger chat is muted instead.
     const spam = isMail(c)
       ? again('spam', 'Spam',
-          `Moves the thread's mails to the Junk folder of ${mailbox}, then mutes and archives the chat`)
+          `Moves the thread's mails to the Junk folder of ${mailbox}, then mutes and shelves the chat`)
       : '';
     const star = starButtonHtml(!!c.starred,
       (set) => `data-flag="${esc(c.id)}" data-set="${set}"`);
@@ -3015,7 +3017,7 @@ class RetinueChats extends RetinueCard {
       : star + (archived
       ? act('Restore', 'restore', 'Put this chat back in the list') +
         (c.muted
-          ? act('Unmute', 'unmute', 'Stay archived, but come back when it speaks')
+          ? act('Unmute', 'unmute', 'Stay on the Shelf, but come back when it speaks')
           : act('Mute', 'mute', 'Keep it out of the list, even when it speaks')) +
         spam + bin
       : (scope === 'unread'
