@@ -3411,7 +3411,7 @@ class RetinueChatPage extends HTMLElement {
       return `<div class="items" data-chat-acts>` +
         (mail
           ? `<button class="item" data-chat-act="spam" title="Moves the thread's mails to the Junk folder of ` +
-            `${esc(mailbox)}, then mutes and archives the chat">Spam</button>` : '') +
+            `${esc(mailbox)}, then mutes and shelves the chat">Spam</button>` : '') +
         `</div>`;
     }
     return `<div class="items" data-chat-acts>` +

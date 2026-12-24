@@ -1169,7 +1169,7 @@ await ok('the chat page\'s menu: Mute, Spam (mail only) hands over to the list; 
   assert.deepEqual(acts, ['spam'], m);
   assert.ok(!m.includes('data-flag="archived"'), 'no Archive switch: the place buttons replace it');
   assert.ok(m.indexOf('data-flag="muted"') < m.indexOf('data-chat-act="spam"'), 'Mute, then Spam');
-  assert.ok(m.includes(`title="Moves the thread's mails to the Junk folder of me@example.org, then mutes and archives the chat">Spam</button>`), m);
+  assert.ok(m.includes(`title="Moves the thread's mails to the Junk folder of me@example.org, then mutes and shelves the chat">Spam</button>`), m);
   // A messenger chat: no Spam, nothing under Mute.
   const sig = await open({ channel: 'signal', account: '+41000', participants: undefined });
   assert.deepEqual([...sig._menuHtml().matchAll(/data-chat-act="([a-z]+)"/g)].map((x) => x[1]), []);

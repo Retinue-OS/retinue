@@ -578,7 +578,7 @@ class RetinueConversations extends HTMLElement {
       this._listSig = '';
       this._partialUpdate();
       this._changed();
-      const said = { archive: 'Archived', mute: 'Muted', restore: 'Restored',
+      const said = { archive: 'Shelved', mute: 'Muted', restore: 'Restored',
         bin: 'Moved to the Bin', unbin: 'Restored' }[action];
       if (said && before) {
         offerUndo(`${said} · ${t.title || 'Conversation'}`, () => this._setFlags(id, before));
@@ -1040,11 +1040,11 @@ class RetinueConversations extends HTMLElement {
         : starButtonHtml(!!t.starred, (set) => `data-act="${set}"`) + (t.archived
         ? act('Restore', 'restore', 'Put this thread back in the list') +
           (t.muted
-            ? act('Unmute', 'unmute', 'Stay archived, but come back when something new arrives')
+            ? act('Unmute', 'unmute', 'Stay on the Shelf, but come back when something new arrives')
             : act('Mute', 'mute', 'Keep it out of the list, even when something new arrives')) + bin
-        : act('Archive', 'archive', 'Out of the list until something new arrives') +
-          act('Mute', 'mute', 'Out of the list, and something new does not bring it back') + bin);
-      const QUICK = { archive: 'Archive', restore: 'Restore', unbin: 'Restore' };
+        : act('Shelve', 'archive', 'Onto the Shelf until something new arrives') +
+          act('Mute', 'mute', 'Onto the Shelf, and something new does not bring it back') + bin);
+      const QUICK = { archive: 'Shelve', restore: 'Restore', unbin: 'Restore' };
       return `<div class="swipe" data-id="${esc(t.id)}" data-quick="${quick}">` +
         `<div class="quick ${quick}" aria-hidden="true">${QUICK[quick]}</div>` +
         `<div class="tray">${tray}</div>` +

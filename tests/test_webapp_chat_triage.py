@@ -227,7 +227,7 @@ await ok('Shelve all: one request per row on screen, one Undo for all', async ()
   await run;
   await settle();
   assert.ok(!ids(html(el)).includes('u2'), 'the shelved row leaves the Desk at once');
-  assert.ok(toast && toast.undo && /Archived 1/.test(toast.text), JSON.stringify(toast));
+  assert.ok(toast && toast.undo && /Shelved 1/.test(toast.text), JSON.stringify(toast));
   toast.undo();
   await settle();
   const back = take((w) => w.method === 'POST' && w.url === '/chats/u2/flags', 'the undo');
@@ -239,15 +239,39 @@ await ok('Shelve all: one request per row on screen, one Undo for all', async ()
   dismissUndo();
 });
 
+await ok('Bin all: progress counts up per answer, from the tap on until the last (#495)', async () => {
+  const two = clone(DONE);
+  two.entries.u4 = { bucket: 'delete', note: 'More advertising.', seq: 2, run: 'r' };
+  const el = await mount(payload(LIST), two);
+  const run = el._sectionAll('delete');
+  assert.ok(sectionOf(html(el), 'delete').includes('aria-busy="true">Binning… 0 of 2</button>'), sectionOf(html(el), 'delete'));
+  await settle();
+  const first = take((w) => w.method === 'POST' && w.url === '/chats/u3/flags', 'the first bin');
+  first.answer({ id: 'u3', archived: true, muted: false, starred: false, binned_at: '2026-12-14T10:00:00Z' });
+  await settle();
+  assert.ok(html(el).includes('aria-busy="true">Binning… 1 of 2</button>'), html(el));
+  const second = take((w) => w.method === 'POST' && w.url === '/chats/u4/flags', 'the second bin');
+  second.answer({ id: 'u4', archived: true, muted: false, starred: false, binned_at: '2026-12-14T10:00:00Z' });
+  await run;
+  await settle();
+  assert.ok(!html(el).includes('Binning…'), 'gone once all answered');
+  dismissUndo();
+});
+
 await ok('Bin all: one request per row, one Undo for all, nothing erased (issue #505)', async () => {
   const el = await mount(payload(LIST), clone(DONE));
   const run = el._sectionAll('delete');
+  // The progress shows from the tap on, in place of the button (#495).
+  const under = sectionOf(html(el), 'delete');
+  assert.ok(under.includes('aria-busy="true">Binning… 0 of 1</button>'), under);
+  assert.ok(!under.includes('data-tri-all='), 'no second Bin all while one runs');
   await settle();
   const post = take((w) => w.method === 'POST' && w.url === '/chats/u3/flags', 'the bin');
   assert.deepEqual(post.body, { binned: true });
   post.answer({ id: 'u3', archived: true, muted: false, starred: false, binned_at: '2026-12-14T10:00:00Z' });
   await run;
   await settle();
+  assert.ok(!html(el).includes('Binning…'), 'the progress is gone once all answered');
   assert.ok(!wire.some((w) => w.url.endsWith('/delete')), 'nothing erased');
   assert.ok(!ids(html(el)).includes('u3'), 'the binned row leaves the Desk');
   assert.ok(toast && toast.undo && /Moved to the Bin 1/.test(toast.text), JSON.stringify(toast));

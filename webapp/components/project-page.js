@@ -861,7 +861,7 @@ class RetinueProjectPage extends HTMLElement {
     const open = this._openLists.has(key) ? ' open' : '';
     const folded = archived.length
       ? `<details class="list" data-list="${key}"${open}>`
-        + `<summary><b>Archived</b> <span class="count">${archived.length}</span></summary>`
+        + `<summary><b>Shelf</b> <span class="count">${archived.length}</span></summary>`
         + `<div class="thread-rows">${archived.map(row).join('')}</div></details>`
       : '';
     return `<div class="threads"><div class="threads-head">Threads</div>`
