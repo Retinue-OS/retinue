@@ -1049,12 +1049,29 @@ class RetinueChats extends RetinueCard {
       const back = e && e.type === 'pageshow' ? !!e.persisted
         : document.visibilityState === 'visible' && document.hidden !== true;
       if (back && this._full) {
+        // A re-render may move rows: keep the one at the top in place.
+        if (e && e.type === 'pageshow') this._restoreScroll = this._savedScroll();
         this._requestMerge('user');
         this._sig = '';
         this.load();
       }
     };
     if (this._full) {
+      // Back on the page from a chat: the list where it was left (the
+      // browser's own restoration runs before the rows exist).
+      this._restoreScroll = this._savedScroll();
+      try { if ('scrollRestoration' in history) history.scrollRestoration = 'manual'; } catch (_e) { /* none */ }
+      this._onLeave = () => this._saveScroll();
+      window.addEventListener('pagehide', this._onLeave);
+      // A tap on a row stamps it before the page goes (pagehide is late on
+      // some browsers to touch history).
+      if (!this._onRowTap) {
+        this._onRowTap = (e) => {
+          const path = (e.composedPath && e.composedPath()) || [];
+          if (path.some((n) => n && n.classList && n.classList.contains('row') && n.tagName === 'A')) this._saveScroll();
+        };
+        this.addEventListener('click', this._onRowTap, true);
+      }
       window.addEventListener('popstate', this._onPop);
       document.addEventListener('keydown', this._onKey);
       document.addEventListener('visibilitychange', this._onVisible);
@@ -1098,6 +1115,7 @@ class RetinueChats extends RetinueCard {
   }
 
   disconnectedCallback() {
+    if (this._onLeave) window.removeEventListener('pagehide', this._onLeave);
     window.removeEventListener('popstate', this._onPop);
     document.removeEventListener('keydown', this._onKey);
     document.removeEventListener('visibilitychange', this._onVisible);
@@ -1149,6 +1167,61 @@ class RetinueChats extends RetinueCard {
     }
   }
 
+  // ── Where the list was left ───────────────────────────────────────────────
+  // A row opens its chat as a page of its own, and the way back (the back
+  // gesture, the chat's back button) reloads this one: the list arrives
+  // after the browser has given up restoring the scroll, so it lands at the
+  // top. Leaving — a tap on a row, or any pagehide — stamps this history
+  // entry with the row at the top of the view and how far it sat below the
+  // scroller's top (plus the raw offset as a fallback); the first render
+  // with rows puts that row back there, even if rows above it came or went.
+  // Kept on the history entry, so a fresh visit (the nav tab) starts at the
+  // top as before.
+  _scroller() {
+    // The wide frame scrolls the element itself; the phone scrolls the page.
+    const el = this;
+    try {
+      if (el.scrollHeight > el.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(el).overflowY)) return el;
+    } catch (_e) { /* no layout: the page */ }
+    return document.scrollingElement || document.documentElement;
+  }
+
+  _saveScroll() {
+    if (!this._full || !this.shadowRoot) return;
+    try {
+      const sc = this._scroller();
+      const top = sc === this ? this.getBoundingClientRect().top : 0;
+      let anchor = null;
+      let offset = 0;
+      for (const li of this.shadowRoot.querySelectorAll('li[data-id]')) {
+        const r = li.getBoundingClientRect();
+        if (r.bottom > top + 1) { anchor = li.getAttribute('data-id'); offset = r.top - top; break; }
+      }
+      const at = { y: sc.scrollTop || 0, anchor, offset };
+      history.replaceState({ ...(history.state || {}), chatsScroll: at }, '');
+    } catch (_e) { /* no history: the top, as before */ }
+  }
+
+  _savedScroll() {
+    try {
+      const at = history.state && history.state.chatsScroll;
+      return at && typeof at.y === 'number' && at.y > 0 ? at : null;
+    } catch (_e) { return null; }
+  }
+
+  _applyScroll(at) {
+    const sc = this._scroller();
+    const top = sc === this ? this.getBoundingClientRect().top : 0;
+    const li = at.anchor
+      ? [...this.shadowRoot.querySelectorAll('li[data-id]')].find((n) => n.getAttribute('data-id') === at.anchor)
+      : null;
+    // Rows not drawn yet (a render before the list): try again on the next.
+    if (!li && !this.shadowRoot.querySelector('li[data-id]')) return;
+    this._restoreScroll = null;
+    if (li) sc.scrollTop += li.getBoundingClientRect().top - top - (at.offset || 0);
+    else sc.scrollTop = at.y;
+  }
+
   // Draw what came in, unless it would be drawn under the user's hands: a
   // finger mid-swipe (the row it drags), the open ＋ menu (the item about to
   // be pressed), typing in the search or the feedback field (its focus). The
@@ -1164,6 +1237,7 @@ class RetinueChats extends RetinueCard {
   // the rows' trays are the interactive parts, wired after each render.
   renderState(s) {
     super.renderState(s);
+    if (s && s.state === 'ok' && this._restoreScroll) this._applyScroll(this._restoreScroll);
     this._wire(this.shadowRoot);
     wireDictation(this.shadowRoot);
     const fb = this.shadowRoot.querySelector('[data-tri-fb]');
