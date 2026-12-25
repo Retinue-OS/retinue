@@ -3571,6 +3571,30 @@ as it was) so *Type it in* overwrites it; on `insert` — and whenever no field
 was sent or the line is missing — it types at the cursor as before. The field's
 text reaches the model only on Process, like the draft.
 
+**Where the text goes.** The keyboard also sends `"target"`: `{"app"`
+(the app's name as the phone shows it), `"package"`, `"field_hint"` (the
+field's label or placeholder, e.g. "Title"), `"field_kind"` (`text`,
+`email`, `message`, `search`, `url`, …)`}`, every member optional, each cut to
+200 characters. It is context for the model (a calendar title is short and
+has no greeting, a chat message reads like one), never an instruction; a
+target that is not an object of strings is refused (400).
+
+**What the model knows of the user**, beyond the draft, the field and the
+target — still no tools, so nothing it reads can make it act:
+
+- **Names.** The dictation vocabulary (`scripts/dictation_vocabulary.py`),
+  whose people come VIP first, then by their contact's importance prior, then
+  alphabetically, so a frequent correspondent is never cut off by the list's
+  cap. A word a letter off a listed name is that name.
+- **Standing writing rules.** Live memories of relevance 1.0 tagged one of
+  `KEYBOARD_STYLE_TAGS` (comma-separated, default `style`; empty for none),
+  read with `memory.py recall`, at most 20, cached five minutes. A failing
+  read costs only the rules.
+- **Corrections.** The prompt tells the model that a draft may correct its
+  previous result ("X is the name", "no, I meant …"): the correction is
+  applied to the text before it and dropped, never typed in. Process keeps no
+  history, so the user leaves the result in the draft and talks to it.
+
 **Its model** is chosen on Settings › Instance › *Ara keyboard*
 (`GET`/`POST /keyboard/settings`, `{"process_model"}`, stored in
 `KEYBOARD_SETTINGS_FILE`, default `/root/.retinue/keyboard-settings.json`;

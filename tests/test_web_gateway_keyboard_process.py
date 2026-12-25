@@ -213,13 +213,102 @@ def test_model_setting(wg):
     print("ok: Process runs on Sonnet by default, the env and the dashboard choose otherwise")
 
 
+def test_target_and_corrections_reach_the_model(wg):
+    """The keyboard says where the text goes (app, field label, kind): it rides
+    along as context with its own prompt part. The base prompt tells the model
+    that a correction of its last result ("X is the name") is applied, never
+    kept, and that a listed name wins over a near miss."""
+    spawns = base._capture_spawns(wg, json.dumps({"result": "Cooking with Mara"}))
+    server, url = _serve(wg)
+    try:
+        status, body = _http(url, "POST", "/keyboard/process", {
+            "text": "cooking with marra",
+            "target": {"app": "Calendar", "package": "com.example.calendar",
+                       "field_hint": "  Title\n", "field_kind": "text", "extra": 1}})
+        assert status == 200 and body == {"text": "Cooking with Mara", "mode": "insert"}, body
+        cmd = spawns[-1][0]
+        system = cmd[cmd.index("--system-prompt") + 1]
+        assert "Where it goes" in system and "is the name" in system, system
+        assert ("Where it goes:\nApp: Calendar (com.example.calendar)\n"
+                "Field label: Title\nField kind: text") in cmd[-1], cmd[-1]
+
+        # Without a target, no target prompt; corrections are always covered.
+        _http(url, "POST", "/keyboard/process", {"text": "hi"})
+        cmd = spawns[-1][0]
+        system = cmd[cmd.index("--system-prompt") + 1]
+        assert "Where it goes" not in system and "is the name" in system
+
+        # Malformed targets are refused before any model runs.
+        spawns.clear()
+        assert _http(url, "POST", "/keyboard/process", {"text": "hi", "target": "Calendar"})[0] == 400
+        assert _http(url, "POST", "/keyboard/process", {"text": "hi", "target": {"app": 3}})[0] == 400
+        assert spawns == []
+        # Long values are cut; an empty target is no target.
+        assert wg._keyboard_target({"target": {"app": "x" * 500}})["app"] == "x" * wg.KEYBOARD_TARGET_MAX_CHARS
+        assert wg._keyboard_target({"target": {"app": "  "}}) is None
+    finally:
+        server.shutdown()
+    print("ok: the target app and field reach the model; corrections are covered")
+
+
+def test_style_rules_ride_along(wg):
+    """Standing writing rules (memories of relevance 1.0 under
+    KEYBOARD_STYLE_TAGS) come along with their own prompt part; read once and
+    cached; a failing read costs only the rules."""
+    calls = []
+    rows = [{"content": "Never sign off with  'herzlich'."}, {"content": ""}]
+
+    def fake_run(cmd, **kwargs):
+        if any(str(c).endswith("memory.py") for c in cmd):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rows), stderr="")
+        spawns.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"result": "ok"}), stderr="")
+
+    spawns = []
+    wg.subprocess.run = fake_run
+    wg.KEYBOARD_STYLE_TAGS = ["style", "secretary"]
+    wg._keyboard_style_cache = None
+    server, url = _serve(wg)
+    try:
+        assert _http(url, "POST", "/keyboard/process", {"text": "hi"})[0] == 200
+        assert _http(url, "POST", "/keyboard/process", {"text": "ho"})[0] == 200
+        assert len(calls) == 1, "the rules were not cached"
+        recall = calls[0]
+        assert recall[recall.index("--min-relevance") + 1] == "1"
+        assert recall.count("--tag") == 2 and "secretary" in recall
+        cmd = spawns[-1][0]
+        assert "The user's writing rules:\n- Never sign off with 'herzlich'." in cmd[-1], cmd[-1]
+        assert "writing rules" in cmd[cmd.index("--system-prompt") + 1]
+
+        # A failed read: no rules, no rules prompt, Process still answers.
+        def broken(cmd, **kwargs):
+            if any(str(c).endswith("memory.py") for c in cmd):
+                raise OSError("no store")
+            spawns.append((cmd, kwargs))
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"result": "ok"}), stderr="")
+        wg.subprocess.run = broken
+        wg._keyboard_style_cache = None
+        assert _http(url, "POST", "/keyboard/process", {"text": "hi"})[0] == 200
+        assert "writing rules" not in spawns[-1][0][-1]
+    finally:
+        wg.KEYBOARD_STYLE_TAGS = []
+        wg._keyboard_style_cache = None
+        server.shutdown()
+    print("ok: standing writing rules ride along, cached, fail-open")
+
+
 def main():
     with tempfile.TemporaryDirectory() as td:
         # Process's settings file in the sandbox, never /root/.retinue.
         wg = base._load_gateway(Path(td) / "a",
-                                {"KEYBOARD_SETTINGS_FILE": str(Path(td) / "keyboard-settings.json")})
+                                {"KEYBOARD_SETTINGS_FILE": str(Path(td) / "keyboard-settings.json"),
+                                 # No memory read in the spawn-counting tests.
+                                 "KEYBOARD_STYLE_TAGS": ""})
         test_process_returns_the_rewritten_draft(wg)
         test_field_lets_the_draft_edit_it(wg)
+        test_target_and_corrections_reach_the_model(wg)
+        test_style_rules_ride_along(wg)
         test_refusals_and_failure(wg)
         test_busy_is_a_429_and_frees_nothing(wg)
         test_model_setting(wg)
