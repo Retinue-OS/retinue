@@ -36,7 +36,9 @@
 //                     for a host that sits beside a clock-stamped timeline.
 //   placeholder       what the composer's box is called, where the host's own
 //                     framing names it better than "Reply".
-//   no-autofocus      do not take focus when connected. The default suits a
+//   no-autofocus      do not take focus when connected (on a touch device it
+//                     never does: the keyboard would cover the
+//                     conversation). The default suits a
 //                     host that mounts the element BECAUSE the user just asked
 //                     for this conversation (the card opening a thread), where
 //                     the composer is what they came for. A host that keeps it
@@ -1402,8 +1404,12 @@ class RetinueConversation extends HTMLElement {
   // the Ara tab nobody asked for. Both openings go through here, because the
   // one that does not is the one that gets missed: the attribute path fires
   // at upgrade too, before the element is ever "re-pointed" at anything.
+  // On a touch device opening never focuses: focus there pops the on-screen
+  // keyboard, which halves the room for reading the conversation and is in
+  // the way of the user who came to talk (the mic). The keyboard comes when
+  // they tap the field (see softKeyboard).
   _focusOnOpen() {
-    if (this.hasAttribute('no-autofocus')) return;
+    if (this.hasAttribute('no-autofocus') || softKeyboard()) return;
     this._focusNext = true;
   }
 
