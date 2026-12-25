@@ -1041,10 +1041,32 @@ function onReaderProgress(ev) {
   }
 }
 
+// The engine's reason for a failed utterance (SpeechSynthesisErrorEvent.error,
+// or the Ara shell's native stand-in, which reports the same names), in words:
+// "Could not play" alone leaves no way to tell a broken engine from a missing
+// voice or a network voice offline.
+const SPEECH_ERRORS = {
+  'audio-busy': 'audio output busy',
+  'audio-hardware': 'no audio output',
+  'network': 'voice needs a network connection',
+  'synthesis-unavailable': 'speech engine unavailable',
+  'synthesis-failed': 'speech engine failed',
+  'language-unavailable': 'no voice for this language',
+  'voice-unavailable': 'voice unavailable',
+  'text-too-long': 'text too long',
+  'invalid-argument': 'invalid speech request',
+  'not-allowed': 'speech not allowed yet — tap once on the page',
+};
+
+export function speechErrorText(kind) {
+  const k = String(kind || 'error');
+  return SPEECH_ERRORS[k] || (k === 'error' ? 'speech engine error' : k.replace(/[^\w -]/g, '').slice(0, 40));
+}
+
 function positionLabel(pr, fraction, previewing) {
   const pct = `${Math.round(fraction * 100)}%`;
   if (previewing) return pct;
-  if (pr.error) return 'Could not play — tap ▶ to try again';
+  if (pr.error) return `Could not play (${speechErrorText(pr.error)}) — tap ▶ to try again`;
   if (pr.state === 'paused') return `Paused · ${pct}`;
   if (pr.starting) return 'Starting …';
   // Time left at the measured speaking rate: an estimate, hence the tilde.
