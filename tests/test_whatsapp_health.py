@@ -335,6 +335,44 @@ def test_exit_when_teardowns_do_not_recover():
         assert fake.disconnects == 5 and exits == []
 
 
+def test_exit_when_link_stays_down():
+    """A linked session that drops and never comes back (whatsmeow's
+    autoreconnect gave up after one failed dial) ends in a process exit — the
+    probe loop skips while the link is down, so the wedge logic never fires."""
+    with tempfile.TemporaryDirectory() as tmp:
+        wg = _load_whatsapp_gateway(tmp)
+        wg.WHATSAPP_LINK_DOWN_EXIT = 900
+        wg._set_conn(connected=True, linked=True)
+        assert wg._conn["down_since"] is None
+        wg._set_conn(connected=False, error="bridge disconnected from WhatsApp")
+        since = wg._conn["down_since"]
+        assert since is not None
+        # Later updates while still down keep the original timestamp.
+        wg._set_conn(connected=False, error="something else")
+        assert wg._conn["down_since"] == since
+        assert not wg._link_down_too_long(since + 899)
+        assert wg._link_down_too_long(since + 900)
+
+        # Coming back clears it.
+        wg._set_conn(connected=True)
+        assert wg._conn["down_since"] is None and not wg._link_down_too_long(since + 10_000)
+
+        # Where a restart cannot help, the watchdog stays quiet.
+        for state in ({"client_outdated": True}, {"logged_out": True},
+                      {"pairing": True}, {"linked": None}):
+            wg._set_conn(connected=True, linked=True, logged_out=False,
+                         pairing=False, client_outdated=False)
+            wg._set_conn(connected=False, **state)
+            assert not wg._link_down_too_long(wg._conn["down_since"] + 10_000), state
+
+        # 0 disables it.
+        wg._set_conn(connected=True, linked=True, logged_out=False,
+                     pairing=False, client_outdated=False)
+        wg._set_conn(connected=False)
+        wg.WHATSAPP_LINK_DOWN_EXIT = 0
+        assert not wg._link_down_too_long(wg._conn["down_since"] + 10_000)
+
+
 def _run_fake_bridge(wg):
     """Run _start_bridge() against a stand-in neonize and return the handlers it
     registered, by event class name. The stand-in only records registrations;
@@ -426,6 +464,7 @@ def main() -> int:
              test_send_non_usync_error_propagates,
              test_reconnect_backoff,
              test_exit_when_teardowns_do_not_recover,
+             test_exit_when_link_stays_down,
              test_client_outdated_survives_the_disconnect_after_it]
     failures = 0
     for test in tests:
