@@ -127,7 +127,7 @@
 //   POST /conversations/transcribe      dictation audio → {text, lang}
 //   GET  /conversation-models           the offered models (once per page)
 
-import { esc, fmtAge, framesWholePdf, INLINE_SAFE_TYPES, softKeyboard, visibleHeight } from './base.js';
+import { esc, fmtAge, framesWholePdf, isInlineSafeType, softKeyboard, visibleHeight } from './base.js';
 import { renderMarkdown, MD_CSS, callOf, calledBefore, copyableMarkdown } from './markdown.js';
 import { canRecord, micErrorText, recordingRowHtml, statusRowHtml, Waveform, VOICE_CSS } from './voice.js';
 import { pastedFiles, pastedText } from './clipboard.js';
@@ -2282,7 +2282,7 @@ class RetinueConversation extends HTMLElement {
         `/${encodeURIComponent(seg)}`;
       const size = fmtSize(a.size);
       const type = String(a.content_type || '').split(';')[0].trim().toLowerCase();
-      const viewable = INLINE_SAFE_TYPES.has(type);
+      const viewable = isInlineSafeType(type);
       // Same-tab navigation, deliberately: in a standalone PWA a target="_blank"
       // link is handed to a browsing context outside the app window, with no
       // history behind it — the back gesture then leaves the PWA instead of
@@ -2292,13 +2292,23 @@ class RetinueConversation extends HTMLElement {
       // PDF or image view carries no navigation, so an installed PWA had no
       // button back to the thread. A PDF keeps the bare link where a frame
       // would not show it whole (viewerHref).
-      const view = viewable ? viewerHref(url, name, type) : '';
-      const open = viewable
+      // Audio and video play in place, as the chat page plays messenger
+      // media: an <audio>/<video> element under the name row, loaded from
+      // the bare inline URL, with the ↓ save link beside it. The viewer has
+      // no player of its own, and a PDF or image keeps its view link.
+      const player = viewable && (type.startsWith('audio/') || type.startsWith('video/'))
+        ? `<div class="attach-row">${type.startsWith('audio/')
+            ? `<audio class="a-player" controls preload="none" src="${esc(`${url}?inline=1`)}" ` +
+              `title="${esc(name)}"></audio>`
+            : `<video class="a-player" controls preload="metadata" playsinline ` +
+              `src="${esc(`${url}?inline=1`)}" title="${esc(name)}"></video>`}</div>` : '';
+      const view = viewable && !player ? viewerHref(url, name, type) : '';
+      const open = viewable && !player
         ? `<a class="attach" href="${esc(view)}">`
         : `<a class="attach" href="${esc(url)}" download="${esc(name)}">`;
       const preview = viewable && type.startsWith('image/')
         ? this._imagePreviewHtml(view, `${url}?inline=1`, name, a) : '';
-      return preview + `<div class="attach-row${preview ? ' a-caption' : ''}">` + open +
+      return player + preview + `<div class="attach-row${preview ? ' a-caption' : ''}">` + open +
         (preview ? '' : `<span class="a-icon" aria-hidden="true">\u{1F4CE}</span>`) +
         `<span class="a-name">${esc(name)}</span>` +
         (size ? `<span class="a-size">${esc(size)}</span>` : '') +
@@ -4391,6 +4401,10 @@ const CSS = `
   .msg.me .bubble .md a, .msg.me .bubble a { color: #0b0d12; }
   .msg.me .bubble .md code, .msg.me .bubble code { background: rgba(11, 13, 18, .15); }
   .attachments { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+  /* An audio or video attachment's in-place player, above its name row (the
+     chat page's .att-audio sizing, in this sheet's style). */
+  .a-player { display: block; width: 250px; max-width: 100%; height: 40px; }
+  video.a-player { height: auto; max-height: 280px; }
   /* A files-only message (e.g. a reply that is just a chart): no text above. */
   .md:empty + .attachments { margin-top: 0; }
   .attach-row { display: flex; align-items: stretch; gap: 6px; }

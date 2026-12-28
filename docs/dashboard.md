@@ -135,7 +135,7 @@ origin. No image or medium is loaded from another origin: the chat page
 shows an attachment that is a web link as a link to open (see
 "Attachments"), and the session log shows an image an answer names (a web
 address or a `data:` URL) as a link to it, or as its alt text, never as an
-image, as the dashboard's Markdown renderer does. Every page but one plays
+image, as the dashboard's Markdown renderer does. Every page but two plays
 no audio or video, and every page but two frames nothing, so `media-src`
 and `frame-src` are `'none'`: markup that slipped into a page can then not
 frame another page of this origin either (an approval card, under a click
@@ -145,8 +145,10 @@ a source added to a directive that is `'none'` takes its place):
 the chat page (`/chat.html`) adds `blob:` to `img-src`, for its previews of
 the images about to be sent, which it makes itself as object URLs (no other
 page makes one), gets `media-src 'self'`, for the messenger media it
-plays — it is the only page that plays any — and gets `frame-src 'self'`,
-for the one thing it frames: a mail's HTML part (below). (The briefing card
+plays — and gets `frame-src 'self'`,
+for the one thing it frames: a mail's HTML part (below). The conversations
+page (`/conversations.html`) gets `media-src 'self'` for its in-place
+players of thread audio and video attachments. (The briefing card
 would play audio on the start page, but `index.html` leaves it out for now;
 bringing it back means giving `index.html` `media-src 'self'` there.) The
 file viewer (`/viewer.html`) gets `frame-src 'self'`, for the attachment it
@@ -1122,9 +1124,12 @@ kept with it go only into the download's `Content-Type`.
 A file row has two links: its name opens the file to view — in the
 dashboard's file viewer (below) or, for a PDF a frame would not show whole,
 as the bare file; either way the file is fetched with `?inline=1`, answered
-with `Content-Disposition: inline` for `_INLINE_SAFE_TYPES` — and ↓ saves a
+with `Content-Disposition: inline` for the inline-safe types — and ↓ saves a
 copy (`attachment`); a type the gateway does not serve inline gets the save
-link alone. Both attachment URLs end in the file's own name —
+link alone. **An audio or video attachment plays in place** above its name
+row, an `<audio>` or `< video>` element loaded from the `?inline=1` URL (the
+conversations page gets `media-src 'self'` for it, like the chat page), with
+↓ saving a copy; it has no view link. Both attachment URLs end in the file's own name —
 `…/attachments/<att-id>/<filename>`, which is also the viewer's `src` — a
 segment the route ignores (the header always carries the stored name). It is there for clients that name a
 saved file after the URL rather than the header: Android's
@@ -1149,6 +1154,13 @@ other spelling of a path step leads to another route of the origin — and only
 the inline types; its `frame-src 'self'` keeps a link inside a PDF from
 loading another site into the frame. The service worker serves the page from
 its cache whatever the query, so it opens offline too, ‹ and all.
+
+The inline-safe types (`_inline_safe_essence` in `web-gateway.py`:
+`_INLINE_SAFE_TYPES`, widened by `audio/*` and `video/*` — a player loads
+what it is handed and runs nothing; a `+xml` subtype is no medium a player
+loads and stays a download) decide what a row may show in place: the viewer
+accepts exactly those, and a row renders a player for audio and video rather
+than sending it to the viewer.
 
 Images and text open in the viewer everywhere. A PDF does only where a frame
 shows the whole document (`framesWholePdf` in `components/base.js`);

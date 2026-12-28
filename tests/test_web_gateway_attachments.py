@@ -507,9 +507,56 @@ def test_worker_attaches_reply_files_to_the_reply(wg, tmp: Path):
     assert reply["text"] == "(no reply)" and "attachments" not in reply, reply
 
 
+def test_inline_safe_essence(wg):
+    """Audio and video are inline-safe like the listed types — a player loads
+    what it is handed and runs nothing — except a `+xml` subtype, which is no
+    medium a player loads and a browser may take for an XML document."""
+    for essence in ("image/png", "application/pdf", "text/plain",
+                    "audio/mpeg", "audio/ogg", "audio/wav", "audio/mp4",
+                    "audio/webm", "video/mp4", "video/webm"):
+        assert wg._inline_safe_essence(essence), essence
+    for essence in ("image/svg+xml", "text/html", "application/xhtml+xml",
+                    "audio/xml", "audio/foo+xml", "video/foo+xml",
+                    "application/octet-stream", "text/csv", ""):
+        assert not wg._inline_safe_essence(essence), essence
+    print("ok: _inline_safe_essence admits audio/video, refuses +xml and scripts")
+
+
+def test_audio_and_video_serve_inline(wg):
+    """An audio or video attachment serves inline on ?inline=1, as an image or
+    PDF does — the thread renders its player from that URL — and as a download
+    without it. A `+xml` audio type stays a download even asked inline."""
+    cid = "c" * 32
+    stored = wg._store_attachments(cid, [
+        {"filename": "read.mp3", "content_type": "audio/mpeg", "data": _b64(b"ID3 mp3")},
+        {"filename": "clip.webm", "content_type": "video/webm", "data": _b64(b"webm")},
+        {"filename": "doc.xml", "content_type": "application/xml", "data": _b64(b"<xml/>")},
+    ])
+    assert [a["content_type"] for a in stored] == [
+        "audio/mpeg", "video/webm", "application/xml"], stored
+    wg._save_conv({"id": cid, "messages": [{"attachments": stored}]})
+    for att in stored[:2]:
+        fake = _serve(wg, cid, att["id"], inline=True)
+        _assert_clean_headers(fake)
+        assert fake.headers["Content-Type"] == att["content_type"], fake.headers
+        assert fake.headers["Content-Disposition"].startswith("inline;"), fake.headers
+        fake = _serve(wg, cid, att["id"])
+        assert fake.headers["Content-Disposition"].startswith("attachment;"), fake.headers
+    # A +xml audio type is no medium a player loads: a download either way.
+    xml = wg._store_attachments(cid, [
+        {"filename": "track.xml", "content_type": "audio/foo+xml", "data": _b64(b"<x/>")},
+    ])
+    wg._save_conv({"id": cid, "messages": [{"attachments": stored + xml}]})
+    fake = _serve(wg, cid, xml[0]["id"], inline=True)
+    assert fake.headers["Content-Disposition"].startswith("attachment;"), fake.headers
+    print("ok: audio and video serve inline on ?inline=1, +xml audio does not")
+
+
 def main():
     with tempfile.TemporaryDirectory() as td:
         wg = _load_gateway(Path(td))
+        test_inline_safe_essence(wg)
+        test_audio_and_video_serve_inline(wg)
         test_suffix_derived_from_filename(wg)
         test_suffix_derived_from_content_type_when_filename_has_none(wg)
         test_unknown_type_falls_back_to_no_suffix(wg)
