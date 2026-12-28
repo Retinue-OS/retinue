@@ -336,9 +336,8 @@ def test_exit_when_teardowns_do_not_recover():
 
 
 def test_exit_when_link_stays_down():
-    """A linked session that drops and never comes back (whatsmeow's
-    autoreconnect gave up after one failed dial) ends in a process exit — the
-    probe loop skips while the link is down, so the wedge logic never fires."""
+    """A linked session that drops and never comes back ends in a process exit —
+    the probe loop skips while the link is down, so the wedge logic never fires."""
     with tempfile.TemporaryDirectory() as tmp:
         wg = _load_whatsapp_gateway(tmp)
         wg.WHATSAPP_LINK_DOWN_EXIT = 900
@@ -371,6 +370,76 @@ def test_exit_when_link_stays_down():
         wg._set_conn(connected=False)
         wg.WHATSAPP_LINK_DOWN_EXIT = 0
         assert not wg._link_down_too_long(wg._conn["down_since"] + 10_000)
+
+
+class _WatchdogStopped(Exception):
+    pass
+
+
+def _run_link_watchdog(wg, rounds, before_round=None):
+    """Run _link_watchdog_loop() without waiting, for at most `rounds` rounds.
+    Returns what `connected` said at each exit it asked for."""
+    connected_at_exit = []
+    wg._exit_process = lambda _code: connected_at_exit.append(wg._conn["connected"])
+    left = [rounds]
+
+    def sleep(_seconds):
+        if left[0] == 0:
+            raise _WatchdogStopped
+        left[0] -= 1
+        if before_round:
+            before_round()
+
+    real_sleep = wg.time.sleep
+    wg.time.sleep = sleep
+    try:
+        wg._link_watchdog_loop()
+    except _WatchdogStopped:
+        pass
+    finally:
+        wg.time.sleep = real_sleep
+    return connected_at_exit
+
+
+def _gateway_with_overdue_link(tmp):
+    wg = _load_whatsapp_gateway(tmp)
+    wg.WHATSAPP_LINK_DOWN_EXIT = 900
+    wg._set_conn(connected=True, linked=True)
+    wg._set_conn(connected=False)
+    wg._conn["down_since"] -= 1000
+    return wg
+
+
+def test_link_watchdog_loop_exits_only_while_down():
+    with tempfile.TemporaryDirectory() as tmp:
+        wg = _gateway_with_overdue_link(tmp)
+        assert _run_link_watchdog(wg, rounds=3) == [False]
+
+        # Back before the next round: no exit, and the loop keeps running.
+        wg = _gateway_with_overdue_link(tmp)
+        assert _run_link_watchdog(wg, 3, lambda: wg._set_conn(connected=True)) == []
+
+
+def test_link_watchdog_reconnect_during_the_check():
+    """A reconnect recorded as soon as the watchdog lets go of the lock must
+    neither end its thread with an error nor exit a link that is back."""
+    with tempfile.TemporaryDirectory() as tmp:
+        wg = _gateway_with_overdue_link(tmp)
+        real_lock = wg._CONN_LOCK
+        armed = [True]
+
+        class _ReconnectOnRelease:
+            def __enter__(self):
+                real_lock.acquire()
+
+            def __exit__(self, *_exc):
+                real_lock.release()
+                if armed[0]:
+                    armed[0] = False
+                    wg._set_conn(connected=True)
+
+        wg._CONN_LOCK = _ReconnectOnRelease()
+        assert _run_link_watchdog(wg, rounds=3) == [False]
 
 
 def _run_fake_bridge(wg):
@@ -465,6 +534,8 @@ def main() -> int:
              test_reconnect_backoff,
              test_exit_when_teardowns_do_not_recover,
              test_exit_when_link_stays_down,
+             test_link_watchdog_loop_exits_only_while_down,
+             test_link_watchdog_reconnect_during_the_check,
              test_client_outdated_survives_the_disconnect_after_it]
     failures = 0
     for test in tests:
