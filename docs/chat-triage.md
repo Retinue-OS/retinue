@@ -307,9 +307,11 @@ lists fill in as each batch answers.
 Each chat sorted *action* is handed, as soon as its batch answers, to one
 turn in that chat's companion thread (created if it has none) on
 `CHAT_TRIAGE_FOLLOWUP_MODEL`, else the frontier tier
-(`RETINUE_FRONTIER_MODEL`), else the companion's own model. It is the
-companion's *Propose* chip run for the user, with the sorting's note quoted
-as data: read the chat, tell the user in two or three sentences what to do
+(`RETINUE_FRONTIER_MODEL`), else the companion's own model. It does for the
+user what the companion's *Propose* chip does, under a prompt of its own:
+the chip always drafts, except to a sender no person reads, while this turn
+drafts only where a reply is wanted. The prompt quotes the sorting's note
+as data and asks the turn to read the chat, tell the user in two or three sentences what to do
 (or that the note was wrong), have the `secretary` write a reply and stage it
 in the draft where one is wanted — and nothing else: no send, no flag, no
 calendar entry, nothing queued; such steps are offered as chips. The turn

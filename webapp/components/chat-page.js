@@ -721,10 +721,11 @@ export const QUICK_PATTERNS = [
   // (Translate, Summarize).
   //
   // The manual counterpart of what a forwarded arrival now does by itself
-  // (docs/messenger-chats.md, phase 4): the same ask, for a message that
-  // reached the chat without earning a turn — a held sender, a drained
-  // backlog — or for one whose turn the user wants run again.
+  // (docs/messenger-chats.md, phase 4), for a message that reached the chat
+  // without earning a turn — a held sender, a drained backlog — or for
+  // one whose turn the user wants run again.
   //
+  // Unlike an arrival turn, which stages nothing where no reply is wanted,
   // Propose always drafts: a short answer staged beats an explanation of why
   // none is needed. Where the answer could go either way, the likelier one is
   // staged and the other offered as a chip.

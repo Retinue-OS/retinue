@@ -645,12 +645,12 @@ verdict's judgement and without a ring.
   it. Arrival turns and quick patterns go into whichever conversation is
   open — a fresh one after a close. Deleting the chat deletes them all; a
   merged chat's companions become the survivor's closed ones.
-- **Quick patterns** are chips above the composer — *Proofread*, *Translate*,
-  *Draft reply*, *Summarize*, *Shorten* — each a canned prompt over the current
-  draft. Tapping one switches to the companion pane with that prompt already
-  running as the user's turn; the companion applies the result to the draft and
-  answers in one line. No new machinery: a chip is a pre-filled companion turn.
-  While that turn is on its way it shows in the pane as a *Sending* bubble (it
+- **Quick patterns** are chips above the composer — *Propose*, *Proofread*,
+  *Warmer*, *Shorter*, *More formal*, *Translate*, *Summarize* — each a canned
+  prompt over the current draft or what has come in. Tapping one switches to
+  the companion pane with that prompt already running as the user's turn; the
+  companion applies the result to the draft and answers in one line. No new
+  machinery: a chip is a pre-filled companion turn. While that turn is on its way it shows in the pane as a *Sending* bubble (it
   is in no composer to see), and the same chip pressed again sends nothing. A
   send the gateway does not answer within its deadline is given up: the pane
   unlocks with the turn in its box and a note that it may still turn up —
