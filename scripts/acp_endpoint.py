@@ -67,6 +67,14 @@ def _lock_for(path: Path) -> threading.Lock:
         return _PATH_LOCKS.setdefault(key, threading.Lock())
 
 
+def _valid_id(request_id: object) -> bool:
+    """A request id the agent reads as the same value we do. JavaScript rounds
+    numbers beyond 2^53 - 1, so two ids that differ here could be one there."""
+    if isinstance(request_id, (int, float)):
+        return abs(request_id) <= 2 ** 53 - 1
+    return isinstance(request_id, (str, type(None)))
+
+
 class OwnedSessions:
     """The ids of sessions created through the endpoint, kept in a JSON file
     so a client finds its sessions again after the gateway restarts. Any
@@ -157,7 +165,7 @@ class Policy:
             # for it (a session/list filtered to the client's sessions) by
             # that match: a second request under an id still in flight would
             # have its answer pass unmatched, and unfiltered.
-            valid = isinstance(request_id, (str, int, float, type(None)))
+            valid = _valid_id(request_id)
             if not valid or request_id in self._pending or request_id in self._held:
                 return [], [{"jsonrpc": "2.0", "id": request_id if valid else None, "error": {
                     "code": _INVALID_REQUEST,
@@ -212,14 +220,15 @@ class Policy:
         if "error" in msg:
             return [], [msg]
         result = msg.get("result") if isinstance(msg.get("result"), dict) else {}
-        if method == "session/list" or (method is None and "sessions" in result):
-            # (An answer matched to no request is filtered all the same.)
+        # Whatever request the answer was matched to, or none: a listing is
+        # recognised by what it carries, never by the match alone.
+        if "sessions" in result:
             owned = self._owned.all()
-            sessions = result.get("sessions")
-            if isinstance(sessions, list):
-                result["sessions"] = [s for s in sessions if isinstance(s, dict)
-                                      and s.get("sessionId") in owned]
-        elif method == "session/delete" and isinstance(asked_id, str):
+            sessions = result["sessions"]
+            result["sessions"] = [s for s in sessions if isinstance(s, dict)
+                                  and s.get("sessionId") in owned
+                                  ] if isinstance(sessions, list) else []
+        if method == "session/delete" and isinstance(asked_id, str):
             self._owned.discard(asked_id)
         elif method in _CREATE or method in _ATTACH:
             session_id = result.get("sessionId") or asked_id
