@@ -18236,8 +18236,9 @@ def _mail_trim_parse(answer: str) -> list | None:
 # the frontier tier, which writes Ara's note and stages a reply where one is
 # wanted; the sorted lists are shown while those still work. The pass itself
 # is tool-less, like the mail trim: what a correspondent wrote can at worst
-# mis-sort its own chat. The follow-up is the companion's "Propose" chip, run
-# for the user, and is told to send, archive and queue nothing.
+# mis-sort its own chat. The follow-up does for the user what the companion's
+# "Propose" chip does, under its own prompt (a draft only where a reply is
+# wanted), and is told to send, archive and queue nothing.
 CHAT_TRIAGE = os.environ.get("CHAT_TRIAGE", "1").strip().lower() not in (
     "0", "false", "no", "off")
 # The frontier tier, never the router tier or a fast model (issue #505): the
