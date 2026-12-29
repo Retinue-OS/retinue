@@ -8565,6 +8565,9 @@ def _keyboard_style_rules() -> list[str]:
             return _keyboard_style_cache[1]
         cmd = ["python3", str(Path(__file__).resolve().parent / "memory.py"),
                "recall", "--min-relevance", "1", "--summary-limit", "0",
+               # A rule folded into a summary by memory-compact is still on
+               # record; without this it would silently drop out after ~2 weeks.
+               "--include-compacted",
                "--limit", str(KEYBOARD_STYLE_LIMIT), "--json"]
         for tag in KEYBOARD_STYLE_TAGS:
             cmd += ["--tag", tag]

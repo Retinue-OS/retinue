@@ -277,6 +277,8 @@ def test_style_rules_ride_along(wg):
         recall = calls[0]
         assert recall[recall.index("--min-relevance") + 1] == "1"
         assert recall.count("--tag") == 2 and "secretary" in recall
+        # Compacted rules still count (memory-compact has no relevance exemption).
+        assert "--include-compacted" in recall, recall
         cmd = spawns[-1][0]
         assert "The user's writing rules:\n- Never sign off with 'herzlich'." in cmd[-1], cmd[-1]
         assert "writing rules" in cmd[cmd.index("--system-prompt") + 1]
