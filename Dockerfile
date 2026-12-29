@@ -75,7 +75,9 @@ RUN npm install -g @agentclientprotocol/claude-agent-acp@${CLAUDE_AGENT_ACP_VERS
 # Push notifications; see scripts/push_notify.py.
 # langdetect gives the dashboard's speech synthesis a language-agnostic tag for
 # stored replies (~55 languages, no per-language bias); see web-gateway.py.
-RUN python3 -m pip install --break-system-packages --no-cache-dir markdown-it-py pywebpush langdetect
+# rdflib lets scripts/migrate-projects.py compare what two converters state
+# before it removes a chamber's own.
+RUN python3 -m pip install --break-system-packages --no-cache-dir markdown-it-py pywebpush langdetect rdflib
 
 # ── YASGUI, for the dashboard's SPARQL page (webapp/sparql.html) ─────
 # Vendored at build time, pinned by version and checksum, never from a CDN —

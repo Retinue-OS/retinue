@@ -89,8 +89,8 @@ def log_section(log_text: str) -> str:
     while lines and not lines[0].strip():
         lines.pop(0)
     # Only a title is dropped (`# Log`, `# Log — demo`); a first heading that
-    # is an entry (`# 2026-12-01`) is kept.
-    if lines and re.match(r"^#\s+log\b", lines[0], re.I):
+    # is an entry (`# 2026-12-01`, `# Log 2026-12-01`) is kept.
+    if lines and re.match(r"^#\s+log\b(?!.*\b\d{4}\b)", lines[0], re.I):
         lines.pop(0)
     # Demote so the highest remaining heading becomes `###`: an entry that
     # came out as `##` would end the `## Log` section, and the dashboard's
@@ -156,7 +156,7 @@ def _argv(qlever_dir: Path, cmd: list[str], path: Path) -> list[str]:
 
 
 def _predicates(turtle: str, path: Path) -> set[str]:
-    import rdflib  # noqa: PLC0415 - only the migration's converter check needs it
+    import rdflib  # noqa: PLC0415 - converter_extra checks that it is there
     g = rdflib.Graph()
     g.parse(data=turtle, format="turtle", publicID=path.as_uri())
     return {str(p) for p in g.predicates()}
@@ -170,7 +170,8 @@ def converter_extra(qlever_dir: Path, scope: Path) -> tuple[list[Path], list[str
     both convert counts as extra when the chamber's converter states a
     predicate the framework's does not (a `budget`, say). A run that fails, or
     output that does not parse, is a problem: the converter is then kept,
-    never judged by an empty stdout."""
+    never judged by an empty stdout. So is a missing rdflib, once there is a
+    file whose predicates have to be compared."""
     cmd = _md_command(qlever_dir)
     if cmd is None:
         return [], []
@@ -197,6 +198,13 @@ def converter_extra(qlever_dir: Path, scope: Path) -> tuple[list[Path], list[str
         if not mine.stdout.strip():
             extra.append(path)
             continue
+        try:
+            import rdflib  # noqa: F401, PLC0415 - only this comparison needs it
+        except ImportError as exc:
+            # Not to be mistaken for output that does not parse, below.
+            problems.append("cannot compare what the two converters state: "
+                            f"rdflib is not importable ({exc})")
+            return extra, problems
         try:
             stated = _predicates(theirs.stdout, path)
         except Exception:  # noqa: BLE001 - rapper rejects it the same way
