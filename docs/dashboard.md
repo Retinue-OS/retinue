@@ -135,24 +135,22 @@ origin. No image or medium is loaded from another origin: the chat page
 shows an attachment that is a web link as a link to open (see
 "Attachments"), and the session log shows an image an answer names (a web
 address or a `data:` URL) as a link to it, or as its alt text, never as an
-image, as the dashboard's Markdown renderer does. Every page but two plays
+image, as the dashboard's Markdown renderer does. Every page but three plays
 no audio or video, and every page but two frames nothing, so `media-src`
 and `frame-src` are `'none'`: markup that slipped into a page can then not
 frame another page of this origin either (an approval card, under a click
 meant for something else). No page loads a font.
-Three pages get more, each for itself alone (`PAGE_SOURCES` in the module;
+Five pages get more, each for itself alone (`PAGE_SOURCES` in the module;
 a source added to a directive that is `'none'` takes its place):
 the chat page (`/chat.html`) adds `blob:` to `img-src`, for its previews of
 the images about to be sent, which it makes itself as object URLs (no other
 page makes one), gets `media-src 'self'`, for the messenger media it
 plays — and gets `frame-src 'self'`,
 for the one thing it frames: a mail's HTML part (below). The conversations
-page (`/conversations.html`) gets `media-src 'self'` for its in-place
-players of thread audio and video attachments. (The briefing card
-would play audio on the start page, but `index.html` leaves it out for now;
-bringing it back means giving `index.html` `media-src 'self'` there.) The
-file viewer (`/viewer.html`) gets `frame-src 'self'`, for the attachment it
-shows in a frame; it and the chat page are the only pages that frame
+page (`/conversations.html`) and the start page (`/`), which opens threads in
+place too, get `media-src 'self'` for the in-place players of thread audio
+and video attachments. The file viewer (`/viewer.html`) gets
+`frame-src 'self'`, for the attachment it shows in a frame; it and the chat page are the only pages that frame
 anything. `/sparql` (also served as
 `/sparql.html`) adds `data:` to `img-src`, for the icons in YASGUI's
 stylesheet. It needs nothing else: the vendored YASGUI compiles no strings.
@@ -1128,8 +1126,8 @@ with `Content-Disposition: inline` for the inline-safe types — and ↓ saves a
 copy (`attachment`); a type the gateway does not serve inline gets the save
 link alone. **An audio or video attachment plays in place** above its name
 row, an `<audio>` or `<video>` element loaded from the `?inline=1` URL (the
-conversations page gets `media-src 'self'` for it, like the chat page), with
-↓ saving a copy; it has no view link. Both attachment URLs end in the file's own name —
+conversations page and the start page get `media-src 'self'` for it, like the
+chat page), with ↓ saving a copy; it has no view link. Both attachment URLs end in the file's own name —
 `…/attachments/<att-id>/<filename>`, which is also the viewer's `src` — a
 segment the route ignores (the header always carries the stored name). It is there for clients that name a
 saved file after the URL rather than the header: Android's

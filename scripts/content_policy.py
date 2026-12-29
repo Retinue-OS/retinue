@@ -84,11 +84,9 @@ DIRECTIVES = (
     # an image an answer names as a link or its alt text (web-gateway.py,
     # _image_as_link), as webapp/components/markdown.js does.
     ("img-src", ("'self'",)),
-    # Audio and video: none. Only the chat page and the conversations page
-    # play any, and get this origin for themselves (PAGE_SOURCES). The
-    # briefing card would play audio on the start page, but index.html leaves
-    # it out (commented out until it is backed by real data); whoever brings
-    # it back gives index.html media-src 'self' here.
+    # Audio and video: none. Only the chat page, the conversations page and
+    # the start page play any, and get this origin for themselves
+    # (PAGE_SOURCES).
     ("media-src", ("'none'",)),
     # No page loads a font: the dashboard uses the system's.
     ("font-src", ("'none'",)),
@@ -147,6 +145,9 @@ PAGE_SOURCES = {
     # from this origin's own attachment route, as the chat page plays
     # messenger media. It frames nothing.
     "conversations.html": {"media-src": ("'self'",)},
+    # The start page (webapp/index.html) opens threads in place too, in the
+    # same element (<retinue-conversations viewer>), with the same players.
+    "index.html": {"media-src": ("'self'",)},
     # The file viewer (webapp/viewer.html, components/viewer-page.js): a
     # thread attachment of this origin, in a frame. Its own <meta> policy
     # says the same, so a link inside a PDF cannot load another site into the
