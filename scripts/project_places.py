@@ -381,7 +381,15 @@ def append_log_note(text: str, line: str) -> str:
     if start is None:
         body = (text or "").rstrip("\n")
         return f"{body}\n\n## Log\n\n{line}\n"
-    end = next((i for i in range(start + 1, len(lines)) if re.match(r"^#{1,2}\s", lines[i])), len(lines))
+    # The section ends at the next heading of level 1 or 2 — not at a line
+    # inside a code fence that only looks like one (a shell comment, say).
+    end, fence = len(lines), False
+    for i in range(start + 1, len(lines)):
+        if lines[i].lstrip().startswith(("```", "~~~")):
+            fence = not fence
+        elif not fence and re.match(r"^#{1,2}\s", lines[i]):
+            end = i
+            break
     while end > start + 1 and not lines[end - 1].strip():
         end -= 1
     lines[end:end] = [line]

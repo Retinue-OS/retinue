@@ -1059,8 +1059,9 @@ remote-control client.
    are installed in the `retinue` container.
 4. The `qlever-life` service indexes every `.nt`/`.ttl`/`.n3` file in the shared
    chambers volume — plus any extension a chamber declares a converter for in
-   `.qlever/converters.json`, which is how Markdown frontmatter becomes
-   queryable — all chambers equally, and serves it on `qlever-life:7001`
+   `.qlever/converters.json` — Markdown projects and goals through the
+   framework's own converter, installed at the chambers root
+   (`docs/projects.md`) — all chambers equally, and serves it on `qlever-life:7001`
    (network; publish a host port via the deployment override). It watches for
    filesystem changes: an ordinary edit to one file — native RDF or a declared
    converter extension alike — is applied to the live index via SPARQL Update

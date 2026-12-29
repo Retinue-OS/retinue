@@ -82,6 +82,14 @@ executable invoked as `<converter> <input-file>` that emits Turtle on stdout;
 the source file keeps its own path-derived graph IRI. That's the entire
 contract — no plugin API, no registration.
 
+**Projects need no declaration.** There is one project format for every
+chamber (`docs/projects.md`), and the framework installs its converter,
+`scripts/md2ttl.py`, at the root of the chambers volume
+(`chambers/.qlever/`, by `scripts/emit-project-converter.py` at boot), so
+every chamber's project and goal files reach it through the same
+nearest-config rule. A chamber declares a converter of its own only for
+other data (a sensor CSV, a ledger, Markdown contacts).
+
 A second reference converter, `scripts/jsonld2ttl.py`, expands **JSON-LD** the
 same way (declare it with `{ "jsonld": "jsonld2ttl.py" }`). This is useful for a
 document a program also needs to read as *plain JSON* without an RDF library —
@@ -118,7 +126,7 @@ the single source; the `.nt` is disposable generated output — never edit it.
 > first boot ever created `chambers/_generated/` may need one unrelated store
 > change (or a restart) before these triples show up.
 
-The reference converter turns YAML frontmatter into triples. A project file is
+The project converter turns YAML frontmatter into triples. A project file is
 just a Markdown note a human is happy to open and edit:
 
 ```markdown
@@ -156,10 +164,11 @@ its agent definition's basename (`coach.md` -> `urn:retinue:actor:coach`), and
 every consumer that reads `currentActor` — the projects card below,
 `scripts/agent-self-review.py`, `scripts/recurring-projects.py` — expects a
 human or external actor's slug (`manufacturer`, `reto`) to land in the same
-shape, so it can compare or join against it. The reference converter,
-[`scripts/md2ttl.py`](../scripts/md2ttl.py), implements exactly this mapping;
-a chamber's own converter must produce the same shape or its projects vanish
-from every one of those consumers — this doc's own example carried the bug
+shape, so it can compare or join against it. The project converter,
+[`scripts/md2ttl.py`](../scripts/md2ttl.py), implements exactly this mapping,
+and is the only one projects go through; a chamber converter that still
+covers Markdown (`docs/projects.md`) must produce the same shape or its
+projects vanish from every one of those consumers — this doc's own example carried the bug
 until [retinue-os/retinue#1](https://github.com/Retinue-OS/retinue/issues/1)
 (a chamber converter had emitted `urn:retinue:actor-aros`, one dash away from
 the correct shape).

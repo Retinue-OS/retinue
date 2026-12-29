@@ -226,6 +226,13 @@ commands. Two base jobs act on projects: `agent-self-review` sweeps unresolved
 projects whose `current_actor` is an AI agent, and `recurring-projects` wakes
 resting projects when their date comes. The rules that make them work:
 
+- **One project format, every chamber** (`docs/projects.md`): a project is
+  one file `<chamber>/projects/<id>.md` with `type: project` and `id:` in its
+  frontmatter, its log as the closing `## Log` section, its material in a
+  companion folder `projects/<id>/`. File it in the chamber whose remit it
+  belongs to (a company's work in that company's chamber, the owner's own
+  matters in the private one); ask when two could fit. The framework's
+  converter indexes it — never give a chamber a converter copy for projects.
 - **Park projects honestly.** Whenever a project waits on you or a subagent,
   set `current_actor: <agent-basename>` (`ara`, `coach`, …) — any other name
   is invisible to the sweep.
@@ -533,6 +540,7 @@ variable a session needs is named in `RETINUE_SESSION_ENV_EXTRA`
 | non-trivial SPARQL, new data design, a new endpoint | `docs/triple-stores.md` |
 | model tiers, escalation | `docs/model-routing.md` |
 | memory design, compaction, the store guards | `docs/memory.md` |
+| creating a project, the project file format, migrating a chamber's projects | `docs/projects.md` |
 | chamber mounting, plugins, INSTRUCTIONS.md contract | `docs/chambers.md` |
 | editing `.refresh.json`/`.schedule.json`/`.inbox.json`, project wake semantics | `docs/scheduling.md` |
 | unfamiliar messaging accounts, send policies, gateway config | `docs/messaging.md` |
