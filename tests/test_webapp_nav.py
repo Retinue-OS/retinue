@@ -18,6 +18,9 @@ These checks pin that contract under Node with a scripted DOM:
   Chats' place, to chats.html; the old `current` names still mark it;
 - conversations.html without a thread goes to the Conversations page in
   place, and closing a thread there goes back to it;
+- the tabs come in the instance's order (scripts/nav_layout.py), Contacts
+  before News and Apps by default; hidden ones are left out, never all, and
+  with another tab first that one is the default page and the home `/?home`;
 - a tab press is a plain link and always goes — on a page holding unsent
   input too: that input is kept on the device and waits in its field, so
   nothing is held and no note pops up at the bottom of the screen; the
@@ -140,7 +143,7 @@ globalThis.setInterval = () => 0;
 globalThis.clearInterval = () => {};
 
 const shell = await import('./shell.js');
-await import('./nav.js');
+const nav = await import('./nav.js');
 await import('./conversations.js');
 const Nav = registry.get('retinue-nav');
 const Card = registry.get('retinue-conversations');
@@ -172,11 +175,28 @@ await ok('one Conversations tab where Chats and Threads were', () => {
   const nav = mountNav({ current: 'home' });
   const tabs = [...html(nav).matchAll(/<a class="tab" href="([^"]+)"[^>]*>([^<]+)<\/a>/g)].map((m) => [m[1], m[2]]);
   assert.deepEqual(tabs, [['/', 'Home'], ['/chats.html', 'Conversations'], ['/projects.html', 'Projects'],
-    ['/news.html', 'News'], ['/apps.html', 'Apps'], ['/contacts.html', 'Contacts']]);
+    ['/contacts.html', 'Contacts'], ['/news.html', 'News'], ['/apps.html', 'Apps']]);
   assert.ok(!/>Chats<|>Threads</.test(html(nav)));
   for (const old of ['chats', 'threads']) {
     assert.match(html(mountNav({ current: old })), /href="\/chats\.html" aria-current="page">Conversations</, old);
   }
+});
+
+await ok('the instance layout orders and hides the tabs; the first shown is the default page', () => {
+  const navMod = nav;
+  const ids = (lay) => navMod.arrangeTabs(lay).map((p) => p.id);
+  assert.deepEqual(ids(null), ['home', 'conversations', 'projects', 'contacts', 'news', 'apps'], 'default');
+  assert.deepEqual(ids({ order: ['news', 'home'], hidden: ['apps'] }),
+    ['news', 'home', 'conversations', 'projects', 'contacts'], 'unnamed tabs keep their default place');
+  assert.deepEqual(ids({ order: ['bogus', 'projects', 'projects'], hidden: [] }),
+    ['home', 'conversations', 'projects', 'contacts', 'news', 'apps'], 'unknown ids and repeats dropped');
+  const all = ['home', 'conversations', 'projects', 'contacts', 'news', 'apps'];
+  assert.deepEqual(ids({ order: all, hidden: all }), ['home'], 'never no tab at all');
+  // With another tab first, it is the default page and the home is /?home.
+  const lay = { order: ['conversations', 'home'], hidden: [] };
+  assert.equal(navMod.defaultPage(lay).id, 'conversations');
+  assert.equal(navMod.arrangeTabs(lay).find((p) => p.id === 'home').href, '/?home');
+  assert.equal(navMod.arrangeTabs(null).find((p) => p.id === 'home').href, '/', 'home first: plain /');
 });
 
 await ok('`back` renders the button first in the row, and it comes and goes', () => {

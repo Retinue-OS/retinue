@@ -22,8 +22,8 @@
 //   <retinue-nav current="conversations"></retinue-nav>
 //   <retinue-nav back current="conversations"></retinue-nav>   (a drill-down)
 //
-// `current` names the page (home · conversations · projects · news · apps ·
-// contacts · sends · settings; `chats` and `threads` are old names of
+// `current` names the page (home · conversations · projects · contacts ·
+// news · apps · sends · settings; `chats` and `threads` are old names of
 // conversations); without it the page is recognised by its
 // path. `back` may come and go (the thread viewer on the home sets it while a
 // thread is open). Plain links, so the row works offline from the service
@@ -31,6 +31,14 @@
 // network). One exception: inside the Android app with a settings page of its
 // own (RetinueShell/4), a plain press on the gear opens that page, which has
 // the phone's settings and this instance's (components/shell.js).
+//
+// The tabs' order, and which are shown, are this instance's (Settings › This
+// instance › Navigation; scripts/nav_layout.py). The gateway writes the
+// layout in force into LAYOUT below as it serves this file, so the row needs
+// no request of its own and works offline from the service worker's cache;
+// served as baked (or opened off disk) it is the default. The first visible
+// tab is the default page: the start address `/` opens it when it is not the
+// home, and the home tab then links to `/?home`, which stays.
 //
 // Contacts and the sends queue used to sit in an app dock at the foot of the
 // home, beside the phone's own dialer, SMS, mail and map buttons. Those four
@@ -59,12 +67,54 @@ const PAGES = [
   { id: 'conversations', href: '/chats.html', label: 'Conversations',
     paths: ['/chats.html', '/chat.html', '/conversations.html'], aliases: ['chats', 'threads'] },
   { id: 'projects', href: '/projects.html', label: 'Projects', paths: ['/projects.html', '/project.html'] },
+  // The address book before News and Apps: it is browsed like the chats.
+  { id: 'contacts', href: '/contacts.html', label: 'Contacts', paths: ['/contacts.html'] },
   { id: 'news', href: '/news.html', label: 'News', paths: ['/news.html'] },
   // The chambers' own apps (docs/chamber-apps.md): the list is a page of
   // the dashboard; an app opens on its own page, /apps/<chamber>/<app>/.
   { id: 'apps', href: '/apps.html', label: 'Apps', paths: ['/apps.html'] },
-  { id: 'contacts', href: '/contacts.html', label: 'Contacts', paths: ['/contacts.html'] },
 ];
+
+// The instance's layout, {order, hidden} — filled in by the gateway
+// (scripts/nav_layout.py, inject()); null is the default.
+const LAYOUT = /*__NAV_LAYOUT__*/null;
+
+// The tabs as the layout puts them: in its order (a tab it does not name
+// keeps its default place after its default predecessor, as the server
+// completes it), without the hidden ones, never none. Exported for the tests.
+export function arrangeTabs(layout = LAYOUT) {
+  const byId = new Map(PAGES.map((p) => [p.id, p]));
+  const order = [];
+  for (const id of (layout && Array.isArray(layout.order) ? layout.order : [])) {
+    if (byId.has(id) && !order.includes(id)) order.push(id);
+  }
+  PAGES.forEach((p, i) => {
+    if (order.includes(p.id)) return;
+    const before = PAGES.slice(0, i).map((q) => q.id).filter((id) => order.includes(id));
+    order.splice(before.length ? order.indexOf(before[before.length - 1]) + 1 : 0, 0, p.id);
+  });
+  const hidden = new Set(layout && Array.isArray(layout.hidden) ? layout.hidden : []);
+  let shown = order.filter((id) => !hidden.has(id));
+  if (!shown.length) shown = order.slice(0, 1);
+  const home = shown[0] !== 'home';
+  return shown.map((id) => {
+    const p = byId.get(id);
+    // With another tab first, `/` opens that one: the home is `/?home`.
+    return id === 'home' && home ? { ...p, href: '/?home' } : p;
+  });
+}
+
+// The page the start address opens: the first visible tab.
+export function defaultPage(layout = LAYOUT) { return arrangeTabs(layout)[0]; }
+
+// The start address, bare — no deep link (?item=, ?wake=1, a #conversation-…
+// hash), no `?home` — opens the default page when that is not the home. The
+// Android shell's Home press and an installed app's start_url arrive here.
+if (typeof location !== 'undefined' && (location.pathname === '/' || location.pathname === '/index.html')
+    && !location.search && !location.hash) {
+  const first = defaultPage();
+  if (first.id !== 'home') location.replace(first.href);
+}
 // The icons at the right end: the outbox, then the gear.
 const SENDS = { id: 'sends', href: '/sends', label: 'Pending sends', paths: ['/sends'] };
 const SETTINGS = { id: 'settings', href: '/settings.html', label: 'Settings', paths: ['/settings.html'] };
@@ -142,7 +192,7 @@ class RetinueNav extends HTMLElement {
       ? '<a class="back" href="/" data-back title="Back" aria-label="Back">&#8249;</a>' : '';
     this.shadowRoot.innerHTML = `<style>${CSS}</style>` +
       `<nav aria-label="Dashboard">${back}<div class="tabs">` +
-      PAGES.map((p) => link(p, 'tab', esc(p.label))).join('') +
+      arrangeTabs().map((p) => link(p, 'tab', esc(p.label))).join('') +
       `</div>${link(SENDS, 'icon', OUTBOX_SVG)}${link(SETTINGS, 'icon', '&#9881;')}</nav>`;
     const btn = this.shadowRoot.querySelector('[data-back]');
     if (btn) btn.addEventListener('click', (e) => this._onBack(e));

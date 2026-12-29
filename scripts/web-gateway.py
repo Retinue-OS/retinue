@@ -619,6 +619,7 @@ import shell_health_sync
 import thread_index
 import gateway_auth
 import instance_branding
+import nav_layout
 import letterbox
 import mail_threads
 import mail_trim
@@ -1986,6 +1987,17 @@ _BRANDED_ICON_CACHE: dict[tuple[str, str], bytes] = {}
 APP_SETTINGS_ORIGIN = "https://appassets.androidplatform.net"
 
 
+def _shell_transform(rel: str):
+    """The response-only rewrite for a shell file, or None: the navigation row's
+    layout (scripts/nav_layout.py) on nav.js, then the instance branding."""
+    branding = _branding_transform(rel)
+    if rel != "components/nav.js":
+        return branding
+    if branding is None:
+        return nav_layout.inject
+    return lambda data: branding(nav_layout.inject(data))
+
+
 def _branding_transform(rel: str):
     """The instance-branding rewrite for a shell file, or None (scripts/instance_branding.py)."""
     if not instance_branding.branded():
@@ -2036,6 +2048,10 @@ def _shell_hash() -> str:
     # Only when set, so an unbranded deployment keeps the hash it always had.
     if instance_branding.branded():
         entries.append(f"branding:{instance_branding.signature()}")
+    # The navigation row's layout is written into nav.js on the response too
+    # (scripts/nav_layout.py); only when it differs from the default.
+    if nav_layout.signature():
+        entries.append(f"nav:{nav_layout.signature()}")
     # So is the Content-Security-Policy: the worker serves the shell pages
     # from its cache with the headers they were cached with, so a changed mode
     # (RETINUE_CSP) or policy reaches an installed client only with a new
@@ -21939,7 +21955,7 @@ class Handler(BaseHTTPRequestHandler):
         if not rel:
             return False
         return self._serve_static_file(WEBAPP_DIR / rel, WEBAPP_DIR,
-                                       transform=_branding_transform(rel))
+                                       transform=_shell_transform(rel))
 
     def _handle_sparql(self) -> None:
         """/sparql, GET or POST — see "The life store, published" above."""
@@ -22653,6 +22669,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path.split("?", 1)[0].rstrip("/") == "/instance":
             self._handle_instance_write()
+            return
+        if self.path.split("?", 1)[0].rstrip("/") == "/nav-layout":
+            self._handle_nav_layout_write()
             return
         attention_match = _ATTENTION_POST_RE.match(self.path)
         if attention_match:
@@ -26514,6 +26533,34 @@ class Handler(BaseHTTPRequestHandler):
         _BRANDED_ICON_CACHE.clear()
         self._send_json(200, result)
 
+    def _handle_nav_layout_write(self) -> None:
+        """Settings › Navigation: the order of the navigation row's tabs and which are hidden.
+
+        Body {order?, hidden?} (lists of tab ids) or {reset: true}: a key given
+        replaces the stored one, a key left out is left alone; reset brings
+        the default back. Unknown ids are dropped and at least one tab stays
+        visible (scripts/nav_layout.py). Shared by every device: nav.js carries
+        the layout from the next response on, and the shell hash moves with
+        it, so installed clients pick it up like any changed shell file."""
+        payload = self._read_json_body()
+        if not isinstance(payload, dict):
+            self._send_json(400, {"error": "invalid JSON"})
+            return
+        order, hidden, reset = payload.get("order"), payload.get("hidden"), payload.get("reset") is True
+        if order is None and hidden is None and not reset:
+            self._send_json(400, {"error": "order, hidden or reset is required"})
+            return
+        try:
+            result = nav_layout.write_setting(order=order, hidden=hidden, reset=reset)
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+        except OSError as exc:
+            self._send_json(500, {"error": "could not save the navigation layout",
+                                  "detail": str(exc)})
+            return
+        self._send_json(200, result)
+
     def _handle_transcribe(self) -> None:
         """Voice input: proxy uploaded audio to the shared STT service.
 
@@ -27685,6 +27732,11 @@ class Handler(BaseHTTPRequestHandler):
             # list the thread picker offers (scripts/agent_models.py).
             self._send_json(200, {"agents": agent_models.status(),
                                   "models": _conversation_models()})
+            return
+        if conv_path in ("/nav-layout", "/nav-layout/"):
+            # Settings › Navigation: the tabs of the navigation row in their
+            # order, which are hidden, and the default page (scripts/nav_layout.py).
+            self._send_json(200, nav_layout.status())
             return
         if conv_path in ("/instance", "/instance/"):
             # Settings › Instance: the name and colour stored by the dashboard,

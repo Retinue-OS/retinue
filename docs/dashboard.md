@@ -36,8 +36,10 @@ lives in `webapp/` (baked into the image):
   connectivity.
 
 **Navigation is one row at the top of every page**
-(`webapp/components/nav.js`): *Home · Chats · Threads · Projects · News ·
-Apps · Contacts*, (*Apps*: the chambers' own apps, `docs/chamber-apps.md`) then an outbox icon for the pending sends (`/sends`, the approval
+(`webapp/components/nav.js`): by default *Home · Conversations · Projects ·
+Contacts · News · Apps* (*Apps*: the chambers' own apps,
+`docs/chamber-apps.md`; the order and which tabs are shown are configurable,
+see "The navigation row's layout" below), then an outbox icon for the pending sends (`/sends`, the approval
 queue — a queue that wants action, one tap away) and the settings gear, with
 the page you are on underlined. It is the first thing
 on the home, the list pages and settings, and it stays pinned while a list
@@ -3417,6 +3419,33 @@ taskbar entry that still shows the old icon after Chrome's update is Windows'
 icon cache; unpinning and pinning it again refreshes it. The Android shell is
 not held up by any of that: it fetches the manifest itself.
 
+## The navigation row's layout
+
+Settings › This instance › **Navigation** orders the row's tabs (↑/↓) and
+hides the ones the user does not want (a switch per tab); *Default order*
+brings the stock row back. It is an instance setting, the same on every
+device and in the Android app's embedded settings: `GET/POST /nav-layout`
+(`{order?, hidden?}` as lists of tab ids, or `{reset: true}`), stored in
+`RETINUE_NAV_FILE` (default `/root/.retinue/nav.json`;
+`scripts/nav_layout.py`). The stored layout is completed on every read —
+unknown ids dropped, a tab it does not name kept after its default
+predecessor — and never hides every tab. The outbox and the gear are not
+tabs and always stay, so a choice can always be undone. A hidden tab's page
+is still served; hiding takes it out of the row only.
+
+**The first visible tab is the default page.** The bare start address `/`
+(the installed app's `start_url`, the Android shell's Home press, a
+notification without a target) opens it when it is not the home; the home
+tab then links to `/?home`, which stays. Deep links (`?item=`, `?wake=1`, a
+`#conversation-…` hash) are never redirected.
+
+The row needs no request for it: the gateway writes the layout in force into
+`nav.js`'s `LAYOUT` placeholder as it serves the file, on the response only,
+and the layout's signature joins the service worker's shell hash — so a saved
+change reaches installed clients like any changed shell file, and the row
+works offline from the cache. With the default layout, `nav.js` is served as
+baked and the shell hash is unchanged.
+
 ## The settings page
 
 `settings.html` (the gear in the navigation row) has two parts in a browser:
@@ -3425,7 +3454,7 @@ not held up by any of that: it fetches the manifest itself.
   notifications, the voice timeouts, the layout, the shelf size, and the
   dashboard version with a manual update check.
 - **This instance** — what is the same on every device: the instance's name
-  and colour (see above), whether it follows focus modes (see "The home"),
+  and colour (see above), the navigation row's layout (see above), whether it follows focus modes (see "The home"),
   the agent models, the system pages
   (`components/instance-settings.js`, `<retinue-instance-settings>`).
 
