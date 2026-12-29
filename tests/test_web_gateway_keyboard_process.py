@@ -112,6 +112,33 @@ def test_field_lets_the_draft_edit_it(wg):
     print("ok: with the field sent, the draft can edit it and the reply says replace")
 
 
+def test_an_edit_without_the_field_is_refused(wg):
+    """No field came (the keyboard could not read it): a draft that only
+    edits the field's text is answered 422, never handed back as the text."""
+    spawns = base._capture_spawns(wg, json.dumps({"result": " [no-field] "}))
+    server, url = _serve(wg)
+    try:
+        status, body = _http(url, "POST", "/keyboard/process",
+                             {"text": "Delete everything in the text field except the last sentence."})
+        assert status == 422 and body == {"error": "field not readable"}, (status, body)
+        assert "[no-field]" in spawns[-1][0][spawns[-1][0].index("--system-prompt") + 1]
+        # With a field the no-field rule is not in the prompt, and the marker is plain text.
+        spawns = base._capture_spawns(wg, json.dumps({"result": "[no-field]"}))
+        status, body = _http(url, "POST", "/keyboard/process", {"text": "hi", "field": "x"})
+        assert status == 200 and body == {"text": "[no-field]", "mode": "insert"}, (status, body)
+        assert "[no-field]" not in spawns[-1][0][spawns[-1][0].index("--system-prompt") + 1]
+        # The marker opening the reply counts too, never typed into the app.
+        for reply in ("[no-field].", "`[no-field]`", "[no-field]\nThe field was not sent."):
+            base._capture_spawns(wg, json.dumps({"result": reply}))
+            assert _http(url, "POST", "/keyboard/process", {"text": "hi"})[0] == 422, reply
+        # Anywhere else it is just text.
+        base._capture_spawns(wg, json.dumps({"result": "Note: [no-field] is a marker"}))
+        assert _http(url, "POST", "/keyboard/process", {"text": "hi"})[0] == 200
+    finally:
+        server.shutdown()
+    print("ok: an edit of a field that was not sent is a 422")
+
+
 def test_refusals_and_failure(wg):
     spawns = base._capture_spawns(wg, json.dumps({"result": "x"}))
     server, url = _serve(wg)
@@ -309,6 +336,7 @@ def main():
                                  "KEYBOARD_STYLE_TAGS": ""})
         test_process_returns_the_rewritten_draft(wg)
         test_field_lets_the_draft_edit_it(wg)
+        test_an_edit_without_the_field_is_refused(wg)
         test_target_and_corrections_reach_the_model(wg)
         test_style_rules_ride_along(wg)
         test_refusals_and_failure(wg)

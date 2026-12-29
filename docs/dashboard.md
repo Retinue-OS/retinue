@@ -3584,7 +3584,13 @@ an instruction about that text: "delete the last two words", "fix the typos",
 the keyboard selects the text it sent (the whole field, or the selection kept
 as it was) so *Type it in* overwrites it; on `insert` — and whenever no field
 was sent or the line is missing — it types at the cursor as before. The field's
-text reaches the model only on Process, like the draft.
+text reaches the model only on Process, like the draft. When **no field** came
+(the keyboard could not read it, or it is empty) and the draft is only an
+instruction about text already there ("delete everything but the last
+sentence"), the model answers `[no-field]` instead of returning the
+instruction polished as text; a reply that opens with that marker is answered
+**422** `{"error": "field not readable"}`, and the keyboard keeps its draft and
+says so.
 
 **Where the text goes.** The keyboard also sends `"target"`: `{"app"`
 (the app's name as the phone shows it), `"package"`, `"field_hint"` (the
@@ -3623,8 +3629,8 @@ none free within `KEYBOARD_PROCESS_WAIT` (10 s) is answered 429 at once,
 which the keyboard shows as busy, instead of timing out on the phone while the
 server still runs the model for nobody.
 
-Refused: an empty draft (400), a longer one (413), another site's page (403).
-A run that fails or returns nothing answers 502, and the keyboard keeps the
+Refused: an empty draft (400), a longer one (413), another site's page (403),
+an edit of a field that was not sent (422, above). A run that fails or returns nothing answers 502, and the keyboard keeps the
 draft as it was.
 
 ### Shell actions: typing on a paired device
