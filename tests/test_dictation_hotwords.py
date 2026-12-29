@@ -151,6 +151,47 @@ def test_every_rank_gets_a_share_of_the_budget():
     assert hotwords[0] == "Aaaa", hotwords
 
 
+def test_software_names_reach_the_decoder():
+    """A coined software name ('Quillbase') is the word Whisper renders as
+    something else entirely; it sits at rank 4, behind people, organisations
+    and medications, and must still get a share of a full window."""
+    dv = _load_vocabulary()
+    for cls in ("<http://schema.org/SoftwareApplication> 4",
+                "<http://schema.org/SoftwareSourceCode> 4",
+                "<http://usefulinc.com/ns/doap#Project> 4"):
+        assert cls in dv.NAME_QUERY, cls
+    assert "<http://usefulinc.com/ns/doap#name>" in dv.NAME_QUERY
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    rows = ([(1, f"Person{a}{b}x") for a in letters for b in letters]
+            + [(2, f"Org{a}{b}x") for a in letters for b in letters]
+            + [(3, f"Drug{a}{b}x") for a in letters for b in letters]
+            + [(4, "Quillbase")])
+    dv._bindings = lambda q: _bindings(*rows)
+    names, hotwords = dv.vocabulary()
+    assert "Quillbase" in hotwords.split(), hotwords[-80:]
+    assert "Quillbase" in names, names[-5:]
+
+
+def test_coined_names_keep_their_digits():
+    """Software names carry digits; a run that starts with a letter keeps them
+    (and they count toward its length), a bare number is still dropped."""
+    dv = _load_vocabulary()
+    assert dv._words("Log4j") == ["Log4j"]
+    assert dv._words("Neo4j Qwen3") == ["Neo4j", "Qwen3"]
+    assert dv._words("n8n k3s") == ["n8n", "k3s"]
+    assert dv._words("Room 101") == ["Room"]
+
+
+def test_absent_ranks_hand_their_share_on():
+    """A store holding only rank-4 names gets the whole window, not rank 4's
+    tenth: the shares of the absent ranks carry forward."""
+    dv = _load_vocabulary()
+    rows = [(4, f"Soft{a}{b}ware") for a in "abcdefghijklmnopqrstuvwxyz"
+            for b in "abcdefghijklmnopqrstuvwxyz"]
+    hot = dv.hotword_string(rows, 600)
+    assert len(hot) > 500, len(hot)
+
+
 def test_name_limit_caps_the_query_result():
     dv = _load_vocabulary({"DICTATION_NAME_LIMIT": "3"})
     dv._bindings = lambda q: _bindings(*[f"Name{i}" for i in range(50)])
@@ -447,6 +488,9 @@ def main():
     test_name_limit_caps_the_query_result()
     test_a_large_store_does_not_starve_the_lower_ranks()
     test_name_limit_hands_unused_rank_shares_to_the_rest()
+    test_software_names_reach_the_decoder()
+    test_coined_names_keep_their_digits()
+    test_absent_ranks_hand_their_share_on()
     test_people_who_matter_come_first()
     test_name_query_covers_foaf_contacts()
     test_endpoint_comes_from_the_environment()

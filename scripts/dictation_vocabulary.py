@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The deployment's dictation vocabulary, read from the life store.
 
-The proper nouns a dictation contains — people, organisations, medications —
-are exactly the words an ASR model mangles, and they are all in the life store
+The proper nouns a dictation contains — people, organisations, medications,
+the software and projects the user works on — are exactly the words an ASR model mangles, and they are all in the life store
 already: every chamber's RDF is indexed there, so asking the store reaches a
 doctor in a care-provider list as readily as a contact entry (a regex over one
 chamber's `contacts/*.ttl` saw neither).
@@ -57,7 +57,7 @@ CACHE_TTL_EMPTY = 30.0   # a store that was unreachable deserves a retry soon
 # Share of the hotword budget per rank. Ranks are spent in order, and an unused
 # share carries forward — but no rank may eat the whole window, or in a store
 # full of people a medication name would never reach the decoder at all.
-HOTWORD_SHARES = {1: 0.55, 2: 0.2, 3: 0.25}
+HOTWORD_SHARES = {1: 0.5, 2: 0.2, 3: 0.2, 4: 0.1}
 
 # The most names read per rank. The query orders by rank, then priority and alphabet, so
 # the hotword budget (which has its own per-rank shares) must see every rank;
@@ -80,6 +80,13 @@ SELECT DISTINCT ?rank ?prio ?name WHERE {
     (<http://schema.org/MedicalClinicOrHospital> 2)
     (<http://schema.org/Drug> 3)
     (<http://schema.org/MedicalTherapy> 3)
+    (<http://schema.org/SoftwareApplication> 4)
+    (<https://schema.org/SoftwareApplication> 4)
+    (<http://schema.org/WebApplication> 4)
+    (<http://schema.org/MobileApplication> 4)
+    (<http://schema.org/SoftwareSourceCode> 4)
+    (<https://schema.org/SoftwareSourceCode> 4)
+    (<http://usefulinc.com/ns/doap#Project> 4)
   }
   VALUES ?np {
     <http://www.w3.org/2006/vcard/ns#fn>
@@ -91,6 +98,7 @@ SELECT DISTINCT ?rank ?prio ?name WHERE {
     <http://schema.org/legalName>
     <https://w3id.org/retinue/kb#name>
     <https://w3id.org/retinue/kb#fullName>
+    <http://usefulinc.com/ns/doap#name>
   }
   ?s rdf:type ?cls ; ?np ?name .
   FILTER(isLiteral(?name))
@@ -125,6 +133,10 @@ def _words(name: str) -> list[str]:
     numbers, punctuation and honorific stops ("Dr.") left behind. Whisper
     matches hotwords as words, so word pieces are the right unit.
 
+    Digits inside a run that starts with a letter stay in it and count toward
+    its length, so coined names keep their shape ("Log4j", "Qwen3", "n8n",
+    "k3s"); a number on its own is still left behind.
+
     A run needs three letters, or two when it is Han, Kana or Hangul. Combining
     marks belong to the run but do not count as letters: the vowel signs of
     Devanagari or Thai (हिन्दी, สวัสดี) and a decomposed accent are marks, and
@@ -136,12 +148,14 @@ def _words(name: str) -> list[str]:
     def flush() -> None:
         word = "".join(run)
         run.clear()
-        letters = sum(unicodedata.category(c).startswith("L") for c in word)
+        letters = sum(unicodedata.category(c).startswith("L")
+                      or unicodedata.category(c) == "Nd" for c in word)
         if letters >= (2 if _IDEOGRAPHIC_RE.search(word) else 3):
             words.append(word)
 
     for char in name:
-        if unicodedata.category(char)[0] in "LM":
+        cat = unicodedata.category(char)
+        if cat[0] in "LM" or (cat == "Nd" and run):
             run.append(char)
         elif run:
             flush()
@@ -178,7 +192,10 @@ def hotword_string(ranked: list[tuple[int, str]], max_chars: int = HOTWORD_CHARS
     seen: set[str] = set()
     used = 0
     budget = 0
-    for rank in sorted({rank for rank, _ in ranked}):
+    # Every rank with a share counts, present or not: a share an absent rank
+    # leaves unused carries forward like any other (a store of software names
+    # alone must not be held to rank 4's tenth of the window).
+    for rank in sorted(set(HOTWORD_SHARES) | {rank for rank, _ in ranked}):
         share = HOTWORD_SHARES.get(rank, 0.0)
         budget = min(max_chars, budget + round(share * max_chars))
         for word in (w for r, name in ranked if r == rank
