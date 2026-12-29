@@ -244,6 +244,37 @@ def check_only_endpoint_sessions(tmp: Path):
     print("PASS a client lists, loads, prompts and deletes only the endpoint's sessions")
 
 
+def check_listings_are_filtered_however_matched(tmp: Path):
+    policy, _ = _policy(tmp, "listing.json")
+    _new_session(policy)
+    foreign = {"sessionId": "a-thread-session"}
+
+    def answer(request_id, sessions):
+        _, to_client = policy.from_agent({"jsonrpc": "2.0", "id": request_id,
+                                          "result": {"sessions": sessions}})
+        return to_client
+
+    # A listing matched to another method's request is filtered too.
+    policy.from_client({"jsonrpc": "2.0", "id": 30, "method": "session/set_title",
+                        "params": {"sessionId": "s1", "title": "t"}})
+    to_client = answer(30, [{"sessionId": "s1"}, foreign])
+    assert to_client[0]["result"]["sessions"] == [{"sessionId": "s1"}], to_client
+    # Sessions in any other shape than a list are withheld.
+    assert answer(31, {"x": foreign})[0]["result"]["sessions"] == []
+
+    # Numbers JavaScript would round are refused; the largest exact one is not.
+    limit = 2 ** 53 - 1
+    for bad in (limit + 1, limit + 2, -limit - 1, 1e300, float("inf"), float("nan")):
+        to_agent, to_client = policy.from_client(
+            {"jsonrpc": "2.0", "id": bad, "method": "session/list", "params": {}})
+        assert not to_agent and to_client[0]["id"] is None, bad
+        assert to_client[0]["error"]["code"] == -32600, bad
+    to_agent, to_client = policy.from_client(
+        {"jsonrpc": "2.0", "id": limit, "method": "session/list", "params": {}})
+    assert to_agent and not to_client
+    print("PASS a listing is filtered however its answer was matched")
+
+
 def check_connections_share_the_owned_file(tmp: Path):
     # The gateway makes an OwnedSessions per connection, all on one file: two
     # connections that each create a session at the same moment must both
@@ -549,6 +580,7 @@ def main() -> int:
         check_wire()
         check_session_start_is_the_gateways(tmp)
         check_only_endpoint_sessions(tmp)
+        check_listings_are_filtered_however_matched(tmp)
         check_connections_share_the_owned_file(tmp)
         check_only_session_methods(tmp)
         check_endpoint_is_off_and_guarded(tmp)
