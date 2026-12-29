@@ -75,6 +75,7 @@ const SHELL_ASSETS = [
   '/components/shelf-store.js',
   '/components/swipe-rows.js',
   '/components/place-buttons.js',
+  '/components/move-undo.js',
   '/components/device-store.js',
   '/components/instance-settings.js',
   '/components/viewer-page.js',

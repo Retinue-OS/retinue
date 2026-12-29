@@ -1409,6 +1409,14 @@ nothing; the other two move it.
 
 What else to know:
 
+- **The Bin on a conversation's page can be undone**, like a swipe in the
+  list: the same Undo toast, for the same `UNDO_MS`
+  (`components/move-undo.js`). The page leaves for its list right after, so
+  the offer is kept in `sessionStorage` and the Conversations list takes it
+  up — on load and on a return from the back-forward cache; Undo writes back
+  the flags the item had (its star included). The Bin also stands apart from
+  Desk and Shelf (a gap and a divider), and the chat page's phone header
+  leaves more room between its two rows, so it is harder to hit by mistake.
 - **Binning a starred item unstars it** — a chat as a thread
   (`chat_state.set_flags`, the thread flags handler): a star is never in the
   Bin. The Bin button's title says so on a starred one; the list's tray and

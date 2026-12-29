@@ -14,7 +14,9 @@
 //
 // Each button carries data-place-to="desk|shelf|bin"; bind with
 // bindPlaceButtons(root, (place) => …). PLACE_CSS styles the group; a host
-// with a shadow root includes it in its own CSS.
+// with a shadow root includes it in its own CSS. It sets the Bin apart from
+// the other two (a gap and a divider), and a Bin pressed on a chat's or a
+// thread's page offers Undo like a swipe in the list (move-undo.js).
 
 import { esc } from './base.js';
 
@@ -82,4 +84,11 @@ export const PLACE_CSS = `
   .place-btn.current, .place-btn.current:disabled { opacity: 1; background: var(--accent, #6ea8fe);
                                                     color: #0b0d12; }
   .place-btn.bin.current { background: #b3261e; color: #fff; }
+  /* The Bin stands apart from Desk and Shelf — a gap and a hairline — so a
+     thumb aiming for Shelf does not land on it (it can be undone, but should
+     not need to be). */
+  .place-btn.bin { position: relative; margin-left: 11px; }
+  .place-btn.bin::before { content: ''; position: absolute; left: -7px; top: 7px; bottom: 7px;
+                           width: 1px; background: var(--line, rgba(231, 235, 242, .18)); }
+  .place-btn.bin:hover:not(:disabled) { background: rgba(255, 138, 128, .16); color: #ff8a80; }
 `;
