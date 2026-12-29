@@ -716,9 +716,9 @@ const UNDO_CLEAR_MS = 12000;
 // both.
 const noun = (mail) => (mail ? 'mail' : 'message');
 export const QUICK_PATTERNS = [
-  // The user's most used chips first: Propose, then the draft rewrites
-  // (Proofread, Warmer, Shorter, More formal — each also proofreads), then the
-  // two that read the incoming side (Translate, Summarize).
+  // Order: Propose, then the draft rewrites (Proofread, Warmer, Shorter, More
+  // formal — each also proofreads), then the two that read the incoming side
+  // (Translate, Summarize).
   //
   // The manual counterpart of what a forwarded arrival now does by itself
   // (docs/messenger-chats.md, phase 4): the same ask, for a message that
