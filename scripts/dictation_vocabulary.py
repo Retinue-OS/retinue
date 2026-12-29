@@ -22,6 +22,10 @@ Lean by construction (`docs/triple-stores.md`): the classes and name predicates
 are bounded by VALUES instead of matched by a wildcard pattern, which is what
 keeps QLever's planning cheap over ~100 graphs. The ranks order the vocabulary
 by how much a mishearing costs, so the caps below cut the least useful first.
+Within a rank, the people who matter come first — a VIP (`kb:vip`), then by the
+contact's importance prior (`kb:importance`, docs/contacts.md) — and the rest
+alphabetically: in a large address book the caps would otherwise keep the
+names from A to F and drop the user's most frequent correspondents.
 
 Configuration (environment)
   QLEVER_LIFE_URL / SPARQL_ENDPOINT_LIFE   Life-store endpoint.
@@ -55,14 +59,16 @@ CACHE_TTL_EMPTY = 30.0   # a store that was unreachable deserves a retry soon
 # full of people a medication name would never reach the decoder at all.
 HOTWORD_SHARES = {1: 0.55, 2: 0.2, 3: 0.25}
 
-# The most names read per rank. The query orders by rank and then alphabet, so
+# The most names read per rank. The query orders by rank, then priority and alphabet, so
 # the hotword budget (which has its own per-rank shares) must see every rank;
 # this only bounds memory for a store with an absurd number of names.
 RANK_ROW_CAP = 2000
 
 NAME_QUERY = """
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
-SELECT DISTINCT ?rank ?name WHERE {
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX kb: <https://w3id.org/retinue/kb#>
+SELECT DISTINCT ?rank ?prio ?name WHERE {
   VALUES (?cls ?rank) {
     (<http://www.w3.org/2006/vcard/ns#Individual> 1)
     (<http://xmlns.com/foaf/0.1/Person> 1)
@@ -88,6 +94,11 @@ SELECT DISTINCT ?rank ?name WHERE {
   }
   ?s rdf:type ?cls ; ?np ?name .
   FILTER(isLiteral(?name))
+  # Who matters first: a VIP outranks any importance prior (0-5).
+  OPTIONAL { ?s kb:vip ?vip }
+  OPTIONAL { ?s kb:importance ?imp }
+  BIND((IF(BOUND(?vip) && LCASE(STR(?vip)) IN ("true", "1"), 10, 0)
+        + COALESCE(xsd:decimal(STR(?imp)), 0)) AS ?prio)
   # Two characters are a whole name in Han, Kana and Hangul (see _IDEOGRAPHIC).
   FILTER((STRLEN(STR(?name)) > 2 || REGEX(STR(?name), "[@IDEOGRAPHIC@]"))
          && STRLEN(STR(?name)) < 60)
@@ -95,7 +106,7 @@ SELECT DISTINCT ?rank ?name WHERE {
   # label with that many words is not a proper noun anyone dictates.
   FILTER(STRLEN(STR(?name)) - STRLEN(REPLACE(STR(?name), " ", "")) < 5)
 }
-ORDER BY ?rank ?name
+ORDER BY ?rank DESC(?prio) ?name
 """
 
 # Scripts in which one character carries a syllable or a whole word, so a name

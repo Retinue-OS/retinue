@@ -185,6 +185,21 @@ def test_name_limit_hands_unused_rank_shares_to_the_rest():
     assert names[:-1] == [f"Person{i}" for i in range(9)], names
 
 
+def test_people_who_matter_come_first():
+    """Within a rank the query orders VIPs, then the importance prior, ahead
+    of the alphabet: a large address book must not keep A to F and drop the
+    user's most frequent correspondents (a VIP named R...)."""
+    dv = _load_vocabulary()
+    assert "kb:vip" in dv.NAME_QUERY and "kb:importance" in dv.NAME_QUERY
+    assert "ORDER BY ?rank DESC(?prio) ?name" in dv.NAME_QUERY
+    # Rows arrive in that order; the caps keep the head of each rank.
+    dv = _load_vocabulary({"DICTATION_NAME_LIMIT": "4"})
+    dv._bindings = lambda q: _bindings(
+        "Rosa Vip", *[f"Aaron{i}" for i in range(40)], (3, "Zolabin"))
+    names, _ = dv.vocabulary()
+    assert names[0] == "Rosa Vip" and "Zolabin" in names, names
+
+
 def test_name_query_covers_foaf_contacts():
     """The contact book accepts foaf:Person named by foaf:name (contacts.py)."""
     dv = _load_vocabulary()
@@ -432,6 +447,7 @@ def main():
     test_name_limit_caps_the_query_result()
     test_a_large_store_does_not_starve_the_lower_ranks()
     test_name_limit_hands_unused_rank_shares_to_the_rest()
+    test_people_who_matter_come_first()
     test_name_query_covers_foaf_contacts()
     test_endpoint_comes_from_the_environment()
     test_decode_uses_the_stores_hotwords_vad_and_no_conditioning()
