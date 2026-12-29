@@ -267,6 +267,26 @@ SELECT ?title ?actor ?next ?file WHERE {
 ```sparql
 PREFIX kb: <https://w3id.org/retinue/kb#>
 
+# Projects off the Desk by the user's hand or an agent's word (issue #505):
+# shelved by the user (kb:shelvedAt), in the Bin (kb:binnedAt), or proposed
+# for the Bin by an agent (kb:binProposed: superseded | obsolete, with the
+# successor in kb:supersededBy). The plain strings as written in the file.
+SELECT ?title ?shelved ?binned ?proposed ?successor WHERE {
+  GRAPH ?file {
+    ?project a kb:Project .
+    OPTIONAL { ?project kb:title ?title }
+    OPTIONAL { ?project kb:shelvedAt ?shelved }
+    OPTIONAL { ?project kb:binnedAt ?binned }
+    OPTIONAL { ?project kb:binProposed ?proposed }
+    OPTIONAL { ?project kb:supersededBy ?successor }
+  }
+  FILTER (BOUND(?shelved) || BOUND(?binned) || BOUND(?proposed))
+} ORDER BY ?title
+```
+
+```sparql
+PREFIX kb: <https://w3id.org/retinue/kb#>
+
 # The session log: the latest memories, who stored them, and the newer entry
 # that corrected, superseded or questioned each one, if any.
 SELECT ?when ?actor ?content ?challengedBy WHERE {

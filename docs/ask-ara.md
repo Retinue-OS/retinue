@@ -40,7 +40,7 @@ it has answered), and when `ARA_MCP_TIMEOUT` kills it anyway, a final answer
 it had already written is still returned rather than reported as a timeout. Every exchange is appended to a per-day
 dashboard thread of kind `cowork`, quietly (no unread badge, no Web Push), as an
 audit trail the user reads when curious. The user may delete that day's thread
-(the Threads page's Cowork tab); what is asked afterwards goes to a fresh one,
+(`conversations.html?list=cowork`, linked at the foot of the Conversations page); what is asked afterwards goes to a fresh one,
 since a deleted record is no reason to stop recording.
 
 **Stated facts go to the user, not into memory.** A client often *tells* as

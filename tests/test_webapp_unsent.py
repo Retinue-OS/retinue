@@ -873,6 +873,26 @@ await ok('...unless the thread holds it already: a message is never sent twice',
   el.disconnectedCallback();
 });
 
+await ok('opening a conversation focuses its composer, but never pops a touch keyboard', () => {
+  const open = (coarse) => {
+    const mm = globalThis.matchMedia;
+    globalThis.matchMedia = (q) => ({ ...mm(q), matches: coarse && q === '(pointer: coarse)' });
+    try {
+      page('c5');
+      const el = new (customElements.get('retinue-conversation'))();
+      el._attrs.set('conversation-id', S8);
+      el.connectedCallback();
+      const wants = el._focusNext;
+      el.disconnectedCallback();
+      return wants;
+    } finally {
+      globalThis.matchMedia = mm;
+    }
+  };
+  assert.equal(open(false), true, 'with a mouse the composer takes focus');
+  assert.equal(open(true), false, 'on a touch screen the keyboard waits for a tap');
+});
+
 console.log(`${passed} checks passed`);
 process.exit(0);
 """

@@ -2615,6 +2615,7 @@ async function mountList(offers, chats = [listChat('email:~me@example.org:r1')])
   el.connectedCallback();
   clearInterval(el._timer);
   const compose = take((w) => w.url === '/chats/compose', 'GET /chats/compose');
+  take((w) => w.url === '/chats/triage', 'GET /chats/triage').answer({ entries: {} });
   take((w) => w.url === '/chats', 'GET /chats').answer({ chats: clone(chats) });
   await settle();
   if (offers instanceof Error) compose.answer({}, 502);
@@ -2627,15 +2628,18 @@ async function mountList(offers, chats = [listChat('email:~me@example.org:r1')])
 await ok('＋ is there when the server offers something to start, and opens the sheet', async () => {
   const el = await mountList({ channels: [{ channel: 'email', label: 'E-mail', accounts: [ACCT, 'work@example.com'] }] });
   const h = el.shadowRoot.innerHTML;
-  assert.ok(h.includes('<div class="list-head"><div class="filter" role="tablist"'), h.slice(0, 300));
+  assert.ok(h.includes('<div class="list-head"><div class="places"'), h.slice(0, 300));
   assert.ok(h.includes('class="new-btn" data-new aria-expanded="false" aria-controls="chats-new" ' +
     'title="Start a new conversation" aria-label="Start a new conversation">&#65291;</button>'), h);
   assert.ok(h.includes('id="chats-new" data-new-menu hidden>'));
-  assert.ok(h.includes('<button type="button" class="new-item" data-new-offer="0">New e-mail</button>'));
+  // A new conversation with Ara comes first, then what the gateways offer.
+  assert.ok(h.includes('data-new-menu hidden><a class="new-item" href="/conversations.html#new" data-new-ara>' +
+    'New conversation with Ara</a><button type="button" class="new-item" data-new-offer="0">New e-mail</button>'), h);
   // A refresh is not rendered under the open menu.
   el._newOpen = true;
   el._sig = '';
   el.load();
+  take((w) => w.url === '/chats/triage', 'GET /chats/triage').answer({ entries: {} });
   take((w) => w.url === '/chats', 'GET /chats').answer({ chats: [] });
   await settle();
   assert.ok(el.shadowRoot.innerHTML.includes('data-new-offer'), 'the menu is not rebuilt away');
@@ -2678,12 +2682,12 @@ await ok('the mailboxes on offer are asked for again as the ＋ is opened', asyn
   assert.equal(el._compose.length, 1);
 });
 
-await ok('no ＋ without an offer; a gateway without the endpoint is not asked again', async () => {
+await ok('without an offer ＋ starts a conversation with Ara alone; a gateway without the endpoint is not asked again', async () => {
   let el = await mountList({ channels: [] });
-  assert.ok(!el.shadowRoot.innerHTML.includes('data-new'));
-  // The tabs share their row with Triage alone (docs/chat-triage.md).
-  assert.ok(/<div class="list-head"><div class="filter"[^]*data-triage="open"[^>]*>Triage<\/button><\/div>/
-    .test(el.shadowRoot.innerHTML), 'the tabs and Triage, no ＋');
+  assert.ok(el.shadowRoot.innerHTML.includes('data-new-ara'), 'a conversation with Ara can always be started');
+  assert.ok(!el.shadowRoot.innerHTML.includes('data-new-offer'));
+  assert.ok(/<div class="list-head"><div class="places"[^]*data-triage="run"[^>]*>Triage<\/button>[^]*data-rules/
+    .test(el.shadowRoot.innerHTML), 'the places, Triage and Rules');
   el = await mountList(404);
   assert.deepEqual(el._compose, []);
   el.load();
@@ -2695,34 +2699,23 @@ await ok('no ＋ without an offer; a gateway without the endpoint is not asked a
   assert.ok(wire.some((w) => w.url === '/chats/compose'), 'asked again with the next refresh');
 });
 
-await ok('Delete on a mail thread says the mails go to the Trash; a messenger chat\'s as before', async () => {
+await ok('Shred (the Bin\'s) on a mail thread says the mails go to the Trash', async () => {
   const el = await mountList({ channels: [] }, [
-    listChat('email:~me@example.org:r1'),
-    { ...listChat('signal:~+41000:+41999'), channel: 'signal', account: '+41000', participants: undefined, name: 'Mara' },
+    listChat('email:~me@example.org:r1', { binned_at: '2026-12-01T00:00:00Z', archived: true, list_group: 'bin' }),
+    { ...listChat('signal:~+41000:+41999', { binned_at: '2026-12-01T00:00:00Z', archived: true, list_group: 'bin' }),
+      channel: 'signal', account: '+41000', participants: undefined, name: 'Mara' },
   ]);
-  el._setScope('unread');
-  el._setScope('archived');
+  el._setScope('bin');
   const h = el.shadowRoot.innerHTML;
   const delOf = (id) => {
     const li = h.slice(h.indexOf(`data-id="${id}"`));
-    return (/<button type="button" class="delete"[^>]*>Delete<\/button>/.exec(li) || [''])[0];
+    return (/<button type="button" class="delete"[^>]*>Shred<\/button>/.exec(li) || [''])[0];
   };
   const m = delOf('email:~me@example.org:r1');
   assert.ok(m.includes('title="Moves the thread&#39;s mails to the Trash of me@example.org, then erases the chat here"'), m);
-  assert.ok(m.includes('data-confirm="Move mails to Trash?"'), m);
+  assert.ok(m.includes('data-confirm="Shred for good?"'), m);
   const s = delOf('signal:~+41000:+41999');
-  assert.ok(s.includes('title="Erase this chat and all its messages from the system"') && !s.includes('data-confirm'), s);
-  // The armed button says it.
-  const rows = new SwipeRows({}, { onQuick() {} });
-  const btn = (confirm) => ({ classList: { add() {}, remove() {} }, dataset: confirm ? { confirm } : {}, textContent: 'Delete' });
-  const mailBtn = btn('Move mails to Trash?');
-  rows._arm(mailBtn);
-  assert.equal(mailBtn.textContent, 'Move mails to Trash?');
-  rows._unarm(mailBtn);
-  assert.equal(mailBtn.textContent, 'Delete');
-  const sigBtn = btn('');
-  rows._arm(sigBtn);
-  assert.equal(sigBtn.textContent, 'Delete for good?');
+  assert.ok(s.includes('title="Erase this chat and all its messages from the system"'), s);
 });
 
 await ok('a chat that is only a queued mail previews as waiting — or as what became of it', async () => {

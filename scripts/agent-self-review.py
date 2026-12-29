@@ -21,20 +21,27 @@ never match — the join lives in the store, not in a list maintained here.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import subprocess
 import sys
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import agent_models  # noqa: E402
 import claude_auth  # noqa: E402
 import session_env  # noqa: E402
+import project_places  # noqa: E402
 
 KB = "https://w3id.org/retinue/kb#"
 ENDPOINT = os.environ.get("SPARQL_ENDPOINT_LIFE", "http://qlever-life:7001")
+CHAMBERS_ROOT = Path(os.environ.get("CHAMBERS_ROOT", "/workspace/chambers"))
+# The prefix of every chamber file's named graph in the life store, as the
+# web gateway reads it (QLEVER_GRAPH_BASE, default ``file:``).
+GRAPH_BASE = os.environ.get("QLEVER_GRAPH_BASE", "file:")
 # Self-review is supervision — an Ara senior job — so the frontier tier wins
 # when the deployment declares one (docs/model-routing.md).
 CLAUDE_MODEL = (
@@ -48,9 +55,19 @@ PERMISSION_MODE = os.environ.get("CLAUDE_PERMISSION_MODE", "acceptEdits")
 # `resolved` triple at all (the common case) as well as `resolved = false`, and
 # the same for `paused` -- a project explicitly parked with `paused: true`
 # (recurring-projects.py's resting state) is not the sweep's business either.
+#
+# A project the user put on the Shelf (`shelved_at`, issue #505) is theirs to
+# take back, so it is not swept either — until its date brings it back to the
+# Desk (project_places.shelf_return), which may be before recurring-projects.py
+# has cleared `shelved_at`. That date (a cadence, or `expected_by` less
+# `remind_before`) is the file's to tell, so the store does not filter
+# shelved projects out: the file, read for every row (keep_row), decides,
+# and is the authority anyway, since a chamber's own converter need not map
+# `shelved_at` or `binned_at`. A binned project never comes back by itself:
+# the store filter on `binnedAt` is the fast half of the same answer.
 QUERY = f"""
 PREFIX kb: <{KB}>
-SELECT ?project ?actor ?actorName ?title ?nextAction ?waitingSince WHERE {{
+SELECT ?project ?g ?actor ?actorName ?title ?nextAction ?waitingSince WHERE {{
   GRAPH ?g {{
     ?project a kb:Project ;
              kb:currentActor ?actor ;
@@ -59,6 +76,7 @@ SELECT ?project ?actor ?actorName ?title ?nextAction ?waitingSince WHERE {{
     OPTIONAL {{ ?project kb:waitingSince ?waitingSince }}
     FILTER NOT EXISTS {{ ?project kb:resolved true }}
     FILTER NOT EXISTS {{ ?project kb:paused true }}
+    FILTER NOT EXISTS {{ ?project kb:binnedAt ?binned }}
   }}
   ?actor a kb:AiAgent .
   OPTIONAL {{ ?actor kb:name ?actorName }}
@@ -85,6 +103,31 @@ def query(sparql: str) -> list[dict]:
     return rows
 
 
+def keep_row(row: dict, today: dt.date | None = None) -> bool:
+    """Whether the sweep takes this project: False when its file says the
+    user binned it, or shelved it and its date has not brought it back
+    (project_places.place_of). A file that cannot be read is kept — the
+    store's own filters already applied."""
+    graph = row.get("g") or ""
+    if not GRAPH_BASE or not graph.startswith(GRAPH_BASE):
+        return True
+    base = CHAMBERS_ROOT.resolve()
+    path = (base / graph[len(GRAPH_BASE):].lstrip("/")).resolve()
+    if base not in path.parents:
+        return True
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return True
+    fm = project_places.read_frontmatter(text)
+    if str(fm.get("binned_at") or "").strip():
+        return False
+    if not str(fm.get("shelved_at") or "").strip():
+        return True
+    back = project_places.shelf_return(fm)
+    return back is not None and (today or dt.date.today()) >= back
+
+
 def build_prompt(rows: list[dict]) -> str:
     """Hand the agent the fetched tuples so it need not re-query."""
     by_actor: dict[str, list[dict]] = {}
@@ -105,6 +148,12 @@ def build_prompt(rows: list[dict]) -> str:
         "  - If it needs the owner's input, open a dashboard conversation with a "
         "concrete proposal (conversation-push.py). Do not nag: no thread for "
         "work you can simply do.",
+        "  - If a project has lost its use — superseded by another project, or "
+        "obsolete — PROPOSE the Bin in its frontmatter (bin_proposed: "
+        "superseded|obsolete, superseded_by, bin_proposed_note, bin_proposed_at, "
+        "bin_proposed_by: <your basename>; docs/dashboard.md, \"Desk, Shelf and "
+        "Bin\"). Never set binned_at or shelved_at: binning and shelving are "
+        "the owner's. A project that is simply done gets resolved: true.",
         "  - Route each project to its owning agent: handle Ara's directly; "
         "dispatch the owning chamber subagent for theirs and "
         "relay/escalate as usual.",
@@ -131,6 +180,7 @@ def main() -> int:
               file=sys.stderr)
         return 0
 
+    rows = [r for r in rows if keep_row(r)]
     if not rows:
         print("[agent-self-review] no projects pending on an AI agent; "
               "nothing spawned", file=sys.stderr)

@@ -46,7 +46,10 @@ only on the user's word. There is no way to delete a thread from here: that is
 the user's act, on the dashboard. A thread the user deleted answers 410 to
 every append, flag change or keyed open — reported below, exit status 0,
 nothing written. It is their answer on the subject: do not reopen it in a new
-thread on your own.
+thread on your own. A thread the user put in the Bin takes your messages for
+six hours (THREAD_BIN_OPEN_HOURS) — the reply to what they asked before
+binning it; after that every append, flag change or keyed open answers 409
+`closed`, exit status 4, nothing written: news on its subject is a new thread.
 
 Redact one of the user's own messages — on their request, typically the one in
 which they dictated a password you then typed (shell-type.py --sensitive). The
@@ -236,7 +239,8 @@ def main() -> int:
     )
     parser.add_argument("message", nargs="?", default="",
                         help="the message/question to show the user")
-    parser.add_argument("--title", help="short tab title (derived from the message if omitted)")
+    parser.add_argument("--title", help="short tab title (derived from the message if omitted); "
+                        "with --thread and no message, renames that thread")
     parser.add_argument("--thread", metavar="ID",
                         help="append to this existing thread instead of opening a new one")
     parser.add_argument("--archive", dest="archived", action="store_true", default=None,
@@ -334,8 +338,10 @@ def main() -> int:
         return _redact(args, vars(parser.parse_args([])))
 
     message = args.message.strip()
+    # --thread with --title and no message is a rename: a flags-only call.
+    rename = bool(args.thread and args.title and not message and not args.attach)
     flags_only = (args.archived is not None or args.muted is not None
-                  or args.starred is not None or args.end_continuous)
+                  or args.starred is not None or args.end_continuous or rename)
     if not args.thread and args.end_continuous and not args.url:
         # A dashboard turn knows its own thread: the one the user just spoke in.
         args.thread = os.environ.get("RETINUE_THREAD_ID") or None
@@ -349,8 +355,9 @@ def main() -> int:
     if args.thread and not _THREAD_ID_RE.fullmatch(args.thread):
         print(f"conversation-push: not a thread id: {args.thread}", file=sys.stderr)
         return 2
-    if args.thread and args.title:
-        print("conversation-push: --title applies only to a new thread", file=sys.stderr)
+    if args.thread and args.title and not rename:
+        print("conversation-push: --title with --thread renames the thread and cannot be "
+              "combined with a message", file=sys.stderr)
         return 2
     # The project link is set when a thread opens; an append would drop it
     # without a word, and the agent would believe the thread linked.
@@ -391,6 +398,8 @@ def main() -> int:
             payload["starred"] = args.starred
         if args.end_continuous:
             payload["continuous_off"] = True
+        if rename:
+            payload["title"] = args.title
     else:
         payload["message"] = message
         if args.agent:
@@ -405,7 +414,7 @@ def main() -> int:
         if not args.thread:
             payload["key"] = args.key or f"auto:{uuid.uuid4().hex}"
             payload["key_ephemeral"] = not args.key
-    if args.title:
+    if args.title and not flags_only:
         payload["title"] = args.title
     if args.project and not args.thread and not flags_only:
         payload["project"] = args.project
@@ -502,6 +511,15 @@ def main() -> int:
                       "written. That is their answer on the subject: do not reopen "
                       "it in a new thread.", file=sys.stderr)
                 return 0
+            if exc.code == 409 and '"closed": true' in detail:
+                # The user binned the thread a while ago (issue #505): nothing
+                # was written. Not their answer on the subject, as a delete
+                # is — but anything new is a thread of its own.
+                print(detail)
+                print("conversation-push: the user binned this thread — nothing was "
+                      "written. Open a new thread (without --thread) if this is news "
+                      "they should see.", file=sys.stderr)
+                return 4
             print(f"conversation-push: HTTP {exc.code}: {detail}", file=sys.stderr)
             return 1
         except (urllib.error.URLError, OSError) as exc:

@@ -327,6 +327,11 @@ def item_from_doc(doc: dict, kind: str, profile: dict) -> dict:
         # spheres, "you" after a correction; a chat otherwise shows its
         # sender's spheres (attention_store.chat_item).
         "sphere_from": a.get("sphere_from"),
+        # A thread in its project's spheres (attention_store.thread_item):
+        # whether its main sphere was declared for it, and the tags declared
+        # for it alone, kept apart from the inherited ones.
+        "sphere_declared": a.get("sphere_declared"),
+        "declared_tags": list(a["declared_tags"]) if isinstance(a.get("declared_tags"), list) else None,
         "importance": float(a.get("importance", DEFAULT_IMPORTANCE)),
         "importance_from": a.get("importance_from") or ("agent" if "importance" in a else "default"),
         "due": parse_dt(a.get("due")),
@@ -1142,8 +1147,18 @@ def correct(item: dict, profile: dict, patch: dict, now: datetime) -> list[str]:
     # learns it for the sender — main sphere and further ones alike — and the
     # item stops carrying a message's own judgement (``sphere_from``).
     if patch.get("sphere"):
+        if item.get("kind") == "thread" and item.get("sphere_from") == "project":
+            # Leaving the project's spheres: the inherited tags go with the
+            # inherited sphere, the thread's own stay
+            # (attention_store.thread_item); a tags patch below replaces them.
+            item["tags"] = list(item.get("declared_tags") or [])
         item["sphere"] = str(patch["sphere"])
         item["sphere_from"] = "you"
+        if item.get("kind") == "thread":
+            # The main sphere's own provenance (attention_store.sphere_declared):
+            # a correction of it stands against the project's; one of the
+            # tags alone (below) does not.
+            item["sphere_declared"] = True
         key = item.get("sender")
         if key:
             profile.setdefault("spheres", {})[key] = item["sphere"]
@@ -1156,9 +1171,21 @@ def correct(item: dict, profile: dict, patch: dict, now: datetime) -> list[str]:
         # (the item keeps showing that message's sphere, now and on reload;
         # the sender's next message shows the corrected spheres).
         words = [t for t in dict.fromkeys(sphere_id(x) for x in patch["tags"]) if t]
-        item["tags"] = [t for t in words if t != item["sphere"]]
-        if item.get("sphere_from") != "message":
-            item["sphere_from"] = "you"
+        if item.get("kind") == "thread" and item.get("sphere_from") == "project":
+            # A thread in its project's spheres keeps them: the correction
+            # is of the thread's own tags, beside the inherited ones
+            # (attention_store.thread_item), and the main sphere stays the
+            # project's, so the thread still follows the project. The
+            # project's tags are the project's: they are not taken off
+            # its thread here.
+            declared = item.get("declared_tags") or []
+            inherited = [t for t in item.get("tags") or [] if t not in declared]
+            item["declared_tags"] = [t for t in words if t != item["sphere"]]
+            item["tags"] = [t for t in dict.fromkeys([*item["declared_tags"], *inherited]) if t != item["sphere"]]
+        else:
+            item["tags"] = [t for t in words if t != item["sphere"]]
+            if item.get("sphere_from") != "message":
+                item["sphere_from"] = "you"
         key = item.get("sender")
         if key:
             main = item["sphere"]

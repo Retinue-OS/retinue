@@ -285,6 +285,14 @@ services:
       # value here and on the messenger gateways; unset, deletion is refused.
       # Not a *_GATEWAY_TOKEN on purpose — agent sessions inherit those.
       - CHAT_ERASE_TOKEN
+      # The Bin's grace period in days (default 30): a binned chat is erased
+      # by the Shredder this long after it was binned; 0 keeps binned chats
+      # for good (docs/chat-triage.md, "The Bin").
+      - CHAT_BIN_DAYS
+      # How long (hours, default 6) an agent may still write into a dashboard
+      # thread the user binned — the reply to what they asked just before;
+      # after that, news is a new thread (docs/dashboard.md, "Bin").
+      - THREAD_BIN_OPEN_HOURS
       # The chat surface's ownership of inbound messages: "1" (the default)
       # has the chat take every arrival — the user sees it there, pushed, for
       # no model turn, and the gateway marks it delivered — and run a companion
@@ -556,10 +564,10 @@ services:
       - MAIL_MODEL_TRIM_QUEUE
       - MAIL_MODEL_TRIM_RETRY_SECONDS
       - MAIL_MODEL_TRIM_ATTEMPTS
-      # Chat triage, the Chats page's Triage button (docs/chat-triage.md):
-      # on/off, the sorting model (else the router tier) and the follow-up's
-      # (else the frontier tier), chats per call, calls at once, a call's
-      # timeout, follow-ups per press and at once.
+      # Chat triage, the sweep that sorts the Desk (docs/chat-triage.md):
+      # on/off, the sorting model (else the frontier tier — never the router
+      # tier) and the follow-up's (else the frontier tier), chats per call,
+      # calls at once, a call's timeout, follow-ups per press and at once.
       - CHAT_TRIAGE
       - CHAT_TRIAGE_MODEL
       - CHAT_TRIAGE_FOLLOWUP_MODEL
@@ -568,6 +576,17 @@ services:
       - CHAT_TRIAGE_TIMEOUT
       - CHAT_TRIAGE_FOLLOWUPS
       - CHAT_TRIAGE_FOLLOWUP_CONCURRENCY
+      # When sweeps run by themselves, in RETINUE_DISPLAY_TZ (default
+      # "mon-fri 07-19/1h; mon-fri 19-22/3h; sat-sun 08-22/3h"; "off" leaves
+      # the Triage button and urgent turns), how many chats one scheduled or
+      # urgent sweep sorts at most (96), how many one Triage press sorts at
+      # most (200, the newest first; the rest wait for the next press or
+      # sweep), and the instructed turns timed `sweep` it runs at once (2)
+      # (docs/chat-triage.md, "When it runs").
+      - CHAT_SWEEP_SCHEDULE
+      - CHAT_SWEEP_MAX
+      - CHAT_SWEEP_PRESS_MAX
+      - CHAT_SWEEP_TURN_CONCURRENCY
       - GATEWAY_HEALTH_TIMEOUT
       # Gateway auth (scripts/gateway_auth.py) beyond the three above.
       - GATEWAY_BASIC_AUTH_USERS

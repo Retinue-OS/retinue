@@ -1583,6 +1583,32 @@ def test_owed_calls_outlast_the_process():
     print("PASS test_owed_calls_outlast_the_process")
 
 
+def test_the_bin_keeps_a_chat_whole_and_lets_only_a_person_back():
+    """Issue #505: binning archives and unstars, keeps everything, and a new
+    message brings a binned chat back only when it is a person's."""
+    with tempfile.TemporaryDirectory() as tmp:
+        store = cs.ChatStateStore(tmp)
+        cid = "signal:+41794456312"
+        store.set_flags(cid, starred=True)
+        doc = store.set_flags(cid, binned=True)
+        assert doc["binned_at"] and doc["archived"] and not doc["starred"], doc
+        first = doc["binned_at"]
+        assert store.set_flags(cid, binned=True)["binned_at"] == first, "binning again keeps the date"
+        doc = store.unarchive_unless_muted(cid, protected=False)
+        assert doc["binned_at"] and doc["archived"], "an advertiser writing again stays binned"
+        doc = store.unarchive_unless_muted(cid, protected=True)
+        assert not doc["binned_at"] and not doc["archived"], "a person writing again comes back"
+        store.set_flags(cid, binned=True)
+        doc = store.set_flags(cid, archived=False)
+        assert not doc["binned_at"], "any unarchive takes it out of the Bin"
+        store.set_flags(cid, binned=True)
+        doc = store.set_flags(cid, binned=False)
+        assert not doc["binned_at"] and doc["archived"], "out of the Bin, into the archive"
+        store.set_flags(cid, binned=True, muted=True)
+        doc = store.unarchive_unless_muted(cid, protected=True)
+        assert doc["binned_at"], "muted: stays where it is"
+
+
 if __name__ == "__main__":
     test_split_and_filename_safety()
     test_account_is_half_the_identity()
@@ -1618,4 +1644,5 @@ if __name__ == "__main__":
     test_a_send_that_was_decided_stays_as_decided()
     test_owed_calls_outlast_the_process()
     test_what_is_owed_for_a_mail_outlasts_the_newest_arrivals()
+    test_the_bin_keeps_a_chat_whole_and_lets_only_a_person_back()
     print("all chat-state tests passed")

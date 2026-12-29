@@ -439,6 +439,10 @@ def _load_gateway(tmp: Path, sparql_port: int):
         "web_gateway_mail_under_test", SCRIPTS_DIR / "web-gateway.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    # Every urgent arrival turn starts a sweep once it is over (a frontier
+    # sorting call); no test here may spawn `claude` — the sweep has its own
+    # tests (tests/test_chat_triage_gateway.py).
+    mod._sweep_request = lambda reason: None
     # The mail gateway's token, as compose hands it to both sides: what an
     # e-mail event on the chats rail is taken with (RAIL_TOKEN).
     mod.MAIL_GATEWAY_TOKEN = RAIL_TOKEN
@@ -1508,8 +1512,8 @@ def test_merge(base, wg):
     assert not wg._CHAT_STATE.exists(cs.make_chat_id("email", "never-seen@x.org", ACCOUNT))
 
     # A second chat joins: the survivor now has a draft and a companion, so
-    # it keeps both — and the other companion becomes an ordinary
-    # conversation that still points at the surviving chat.
+    # it keeps both — and the other companion is one of its closed ones
+    # (issue #505), pointing at the surviving chat.
     _rail(base, chat=late, sender="fay@u.org", sender_name="Fay", chat_name="Offer",
           subject="Re: Offer", group=False, message_id="ml1@u.org", ts=T0 - 2000, text="late",
           participants=[party, {"address": "gus@t.org", "name": "Gus"}], peer=party)
@@ -1525,9 +1529,10 @@ def test_merge(base, wg):
     assert doc["draft"]["text"] == "half a reply" and doc["draft_version"] >= version
     assert doc["companion"] == companion
     moved = wg._load_conv(second)
-    assert moved["kind"] == "chat" and moved["chat"] == old_id, moved
+    assert moved["kind"] == "companion" and moved["chat"] == old_id, moved
+    assert doc["companions_closed"] == [second], doc.get("companions_closed")
     listed = {c["id"] for c in wg._list_convs()}
-    assert second in listed and companion not in listed
+    assert second not in listed and companion not in listed
     # Muted on either half is muted, and muting archives.
     assert doc["muted"] is True and doc["archived"] is True
     # One arrival after the newest read, in the absorbed chat: still unread.

@@ -232,7 +232,9 @@ export function pickWakeThread(entries, now, windowMs = WAKE_WINDOW_MS) {
 //                               per take): play the warning tone
 //   {type: 'noise'}             what began as speech was the room getting
 //                               louder: back to waiting, nothing was heard
-//   {type: 'end', reason}       the take is over: 'silence' after speech;
+//   {type: 'end', reason}       the take is over: 'silence' after speech
+//                               (carrying lastVoiceAt, the last voiced
+//                               frame's time, see keepThrough);
 //                               'max' when it ran to the length cap; or
 //                               'unsure' when the no-speech window closed
 //                               after a run was taken back as the room. Only
@@ -376,7 +378,7 @@ export class Vad {
     } else {
       this._dipped = true;
       this._learn(lv);
-      if (now - this._lastVoice >= o.silenceMs) return this._done({ type: 'end', reason: 'silence' });
+      if (now - this._lastVoice >= o.silenceMs) return this._done({ type: 'end', reason: 'silence', lastVoiceAt: this._lastVoice });
     }
     return null;
   }
@@ -404,6 +406,49 @@ export class Vad {
     this.state = 'done';
     return ev;
   }
+}
+
+// ── Trailing silence ─────────────────────────────────────────────────────────
+// A take that ends on a pause carries that pause (silenceMs, up to seconds) at
+// its end, and silence is where Whisper invents text: a subtitle-style line,
+// or an echo of the last words ("one, two, three" + "one, three"). The
+// recorder hands over its audio in slices, each stamped with the time it
+// arrived; the slices that arrived more than TAIL_KEEP_MS after the last
+// voiced frame hold nothing but that pause, and are left out of the upload
+// (unless delivery was irregular, see SLICE_LAG_FACTOR).
+// The margin keeps the last syllable's decay and the encoder's own lag.
+// Truncating the container at a slice boundary is what the page already does
+// when it hands a take over on leaving (_handOffRecording): the decoder reads
+// it as a stream that ended there.
+export const TAIL_KEEP_MS = 600;
+
+// Arrival is a proxy for what a slice holds, and only a good one while the
+// recorder delivers on its timeslice: a page that is busy, or throttled in the
+// background, gets its slices late or coalesced, and a late slice holds
+// audio older than its stamp — cut by its stamp, the take could lose the end
+// of its last word. So the cut is made only when delivery up to it was
+// regular: no gap between two slices (nor before the first) longer than
+// SLICE_LAG_FACTOR timeslices. Otherwise the take uploads whole, as before
+// this trim existed — an occasional invented line beats a clipped word.
+export const SLICE_LAG_FACTOR = 2;
+
+// How many of the slices (their arrival times, in order) to keep for a take
+// whose last voiced frame was at `lastVoiceAt`: every slice up to and
+// including the first that arrived `keepMs` after it. All of them when the
+// time is unknown, when no slice arrived that late, or when delivery up to
+// the cut was irregular (given `sliceMs`, the recorder's timeslice, and
+// `startedAt`, when it started).
+export function keepThrough(stamps, lastVoiceAt, keepMs = TAIL_KEEP_MS, { sliceMs = 0, startedAt = null } = {}) {
+  const n = (stamps && stamps.length) || 0;
+  if (!Number.isFinite(lastVoiceAt)) return n;
+  const maxGap = sliceMs > 0 ? sliceMs * SLICE_LAG_FACTOR : Infinity;
+  let prev = Number.isFinite(startedAt) ? startedAt : null;
+  for (let i = 0; i < n; i++) {
+    if (prev != null && stamps[i] - prev > maxGap) return n;
+    prev = stamps[i];
+    if (stamps[i] >= lastVoiceAt + keepMs) return i + 1;
+  }
+  return n;
 }
 
 // RMS of one block of time-domain samples (floats in -1..1).

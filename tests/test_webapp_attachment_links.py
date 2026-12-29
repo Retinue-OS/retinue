@@ -208,6 +208,25 @@ ok("an image's preview loads from the named URL and opens in the viewer", () => 
   assert.equal(save, `${BASE}/chart.png`);
 });
 
+ok('an audio attachment plays in place and still offers a save link', () => {
+  const html = row({ filename: 'geleitwort.mp3', content_type: 'audio/mpeg' });
+  assert.ok(html.includes(`<audio class="a-player" controls preload="none" src="${BASE}/geleitwort.mp3?inline=1" `), html);
+  assert.deepEqual(hrefs(html), [`${BASE}/geleitwort.mp3`, `${BASE}/geleitwort.mp3`],
+    'no view link: the player is the view; the name row and the ↓ save link');
+  assert.deepEqual(downloads(html), ['geleitwort.mp3', 'geleitwort.mp3']);
+  assert.ok(html.includes('<span class="a-name">geleitwort.mp3</span>'), html);
+});
+
+ok('a video attachment plays in place; a +xml audio type does not', () => {
+  const html = row({ filename: 'clip.webm', content_type: 'video/webm' });
+  assert.ok(html.includes(`<video class="a-player" controls preload="metadata" playsinline `), html);
+  assert.ok(html.includes(`src="${BASE}/clip.webm?inline=1"`), html);
+  const xml = row({ filename: 'track.xml', content_type: 'audio/foo+xml' });
+  assert.ok(!xml.includes('<audio'), xml);
+  assert.deepEqual(hrefs(xml), [`${BASE}/track.xml`]);
+  assert.deepEqual(downloads(xml), ['track.xml']);
+});
+
 // The served <title> of a named instance, as the gateway brands viewer.html;
 // the viewer reads its brand from it once, when the module loads.
 document.title = 'Retinue (Admin) — File';

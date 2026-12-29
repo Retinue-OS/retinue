@@ -487,6 +487,51 @@ await ok('?channel=&handle= opens its holder, else a new contact with it filled 
   assert.equal(held2._open, 'wa');
 });
 
+await ok('a new contact started from a link says so; one opened by hand only carries the title', async () => {
+  const fresh = await mountAt('?channel=whatsapp&handle=221839523619054%40lid');
+  const h = editor(fresh);
+  assert.ok(h.includes('<h3 class="title">New contact</h3>'), h);
+  assert.ok(h.includes('Nobody in the address book has the WhatsApp account <b>221839523619054@lid</b> yet.'), h);
+  assert.ok(h.indexOf('class="title"') < h.indexOf('data-set="name"'), 'the title comes before the name field');
+  // The handle removed from the form, the hint no longer speaks of it.
+  click(fresh, 'drop-handle', '0');
+  assert.ok(editor(fresh).includes('class="title"'));
+  assert.ok(!editor(fresh).includes('Nobody in the address book has'), editor(fresh));
+  // The same page, "+ New contact" pressed: the title, but no word about a link.
+  const again = await mountAt('?channel=whatsapp&handle=221839523619054%40lid');
+  click(again, 'new');
+  assert.ok(editor(again).includes('<h3 class="title">New contact</h3>'));
+  assert.ok(!editor(again).includes('Nobody in the address book has'), editor(again));
+  const byHand = await mount();
+  click(byHand, 'new');
+  assert.ok(!editor(byHand).includes('Nobody in the address book has'));
+  // Cancelled, the hint is gone with the form.
+  const cancelled = await mountAt('?channel=whatsapp&handle=221839523619054%40lid');
+  click(cancelled, 'cancel');
+  assert.ok(!html(cancelled).includes('Nobody in the address book has'));
+  // A person who exists gets neither.
+  const held = await mountAt('?contact=acme');
+  assert.ok(!editor(held).includes('class="title"'), editor(held));
+});
+
+await ok('the hint names each channel\'s handle as one would say it, and escapes it', async () => {
+  const cases = [
+    ['?channel=email&handle=New%40Example.org', 'the e-mail address <b>new@example.org</b>'],
+    ['?channel=sms&handle=%2B41790009999', 'the phone number <b>+41790009999</b>'],
+    ['?channel=signal&handle=%2B41790009999', 'the Signal account <b>+41790009999</b>'],
+    ['?channel=telegram&handle=Some_User', 'the Telegram account <b>@some_user</b>'],
+  ];
+  for (const [q, want] of cases) assert.ok(editor(await mountAt(q)).includes(want), `${q}: ${editor(await mountAt(q))}`);
+  const evil = await mountAt('?channel=email&handle=%3Cimg%20src%3Dx%3E%40x.example');
+  assert.ok(!editor(evil).includes('<img'), 'the handle is escaped');
+});
+
+await ok('the open editor takes the whole row of the list grid', async () => {
+  assert.ok(html(await mountAt('?contact=acme')).includes('<li class="open"><div class="editor">'));
+  assert.ok(html(await mountAt('?channel=email&handle=new%40example.org')).includes('<li class="open"><div class="editor">'));
+  assert.ok(html(await mount()).includes('li.open { grid-column: 1 / -1; }'), 'the rule that spans it');
+});
+
 await ok('an id the book no longer has says so, and opens nothing', async () => {
   const el = await mountAt('?contact=gone');
   assert.equal(el._open, null);

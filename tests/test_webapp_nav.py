@@ -12,7 +12,12 @@ These checks pin that contract under Node with a scripted DOM:
   conversations card toggles it as a thread opens and closes);
 - a plain press dispatches `retinue-back` and navigates nowhere; a modified
   press (new tab) is left to the link;
-- a drill-down's path underlines its list (Chats on a chat);
+- a drill-down's path underlines its list (Conversations on a chat and
+  on a thread's page);
+- one tab, Conversations, where Chats and Threads were (issue #505): at
+  Chats' place, to chats.html; the old `current` names still mark it;
+- conversations.html without a thread goes to the Conversations page in
+  place, and closing a thread there goes back to it;
 - a tab press is a plain link and always goes — on a page holding unsent
   input too: that input is kept on the device and waits in its field, so
   nothing is held and no note pops up at the bottom of the screen; the
@@ -93,13 +98,15 @@ globalThis.customElements = { define: (n, c) => registry.set(n, c), get: (n) => 
 globalThis.document = {
   addEventListener() {}, removeEventListener() {}, createElement: () => new FakeElement(),
   querySelector(sel) { return sel === 'retinue-nav' ? navOnPage : null; },
-  getElementById() { return note; },
+  getElementById() { return note; }, referrer: '',
   hidden: false, visibilityState: 'visible',
   body: { appendChild(el) { note = el; } },
 };
 globalThis.window = globalThis;
 const assigned = [];
-globalThis.location = { hash: '', pathname: '/', search: '', href: 'http://dash/', assign: (u) => { assigned.push(u); } };
+const replacedTo = [];
+globalThis.location = { hash: '', pathname: '/', search: '', href: 'http://dash/', assign: (u) => { assigned.push(u); },
+  replace: (u) => { replacedTo.push(u); } };
 globalThis.addEventListener = (t, f) => { if (!winListeners.has(t)) winListeners.set(t, []); winListeners.get(t).push(f); };
 globalThis.removeEventListener = () => {};
 const fire = (type, detail) => { for (const f of winListeners.get(type) || []) f({ type, detail }); };
@@ -156,9 +163,20 @@ let passed = 0;
 async function ok(name, fn) { await fn(); passed++; console.log('  ok  ' + name); }
 
 await ok('a top-level page has no back button', () => {
-  const nav = mountNav({ current: 'chats' });
+  const nav = mountNav({ current: 'conversations' });
   assert.ok(!html(nav).includes('data-back'));
   assert.match(html(nav), /href="\/chats\.html" aria-current="page"/);
+});
+
+await ok('one Conversations tab where Chats and Threads were', () => {
+  const nav = mountNav({ current: 'home' });
+  const tabs = [...html(nav).matchAll(/<a class="tab" href="([^"]+)"[^>]*>([^<]+)<\/a>/g)].map((m) => [m[1], m[2]]);
+  assert.deepEqual(tabs, [['/', 'Home'], ['/chats.html', 'Conversations'], ['/projects.html', 'Projects'],
+    ['/news.html', 'News'], ['/apps.html', 'Apps'], ['/contacts.html', 'Contacts']]);
+  assert.ok(!/>Chats<|>Threads</.test(html(nav)));
+  for (const old of ['chats', 'threads']) {
+    assert.match(html(mountNav({ current: old })), /href="\/chats\.html" aria-current="page">Conversations</, old);
+  }
 });
 
 await ok('`back` renders the button first in the row, and it comes and goes', () => {
@@ -198,6 +216,8 @@ await ok('a modified press is left to the link', () => {
 
 await ok("a drill-down's path underlines its list", () => {
   location.pathname = '/chat.html';
+  assert.match(html(mountNav({ back: '' })), /href="\/chats\.html" aria-current="page"/);
+  location.pathname = '/conversations.html';
   assert.match(html(mountNav({ back: '' })), /href="\/chats\.html" aria-current="page"/);
   location.pathname = '/project.html';
   assert.match(html(mountNav({ back: '' })), /href="\/projects\.html" aria-current="page"/);
@@ -278,6 +298,72 @@ await ok('a deep-linked thread closes in place, without leaving the page', () =>
   assert.equal(location.hash, '', 'the hash is dropped in place');
   assert.ok(!navOnPage.hasAttribute('back'), 'the list: no back');
   card.disconnectedCallback();
+  navOnPage = null;
+});
+
+await ok('conversations.html: a thread stays, no thread goes to the Conversations page in place', () => {
+  const mk = () => {
+    const card = new Card();
+    card._attrs.set('full', '');
+    card._attrs.set('list-href', '/chats.html');
+    card.render = function () { this._reflectView(this._active ? 'thread' : (this._composing ? 'composer' : 'list')); };
+    return card;
+  };
+  navOnPage = new FakeElement();
+  location.pathname = '/conversations.html';
+  // No thread in the address: off to the list, the address replaced.
+  location.hash = '';
+  replacedTo.length = 0;
+  let card = mk();
+  card.connectedCallback();
+  assert.deepEqual(replacedTo, ['/chats.html']);
+  // A thread (an old link, a push): it opens, with back.
+  location.hash = '#conversation-' + 'd'.repeat(32);
+  replacedTo.length = 0;
+  card = mk();
+  card.connectedCallback();
+  assert.equal(card._active, 'd'.repeat(32));
+  assert.deepEqual(replacedTo, [], 'the thread stays');
+  assert.ok(navOnPage.hasAttribute('back'));
+  // Back from a deep link: to the Conversations page, in place.
+  backs = 0;
+  navOnPage.dispatchEvent(new CustomEvent('retinue-back', {}));
+  assert.equal(backs, 0);
+  assert.deepEqual(replacedTo, ['/chats.html']);
+  card.disconnectedCallback();
+  // Opened from the Conversations page: back is a step back to it.
+  navOnPage = new FakeElement();
+  location.hash = '#conversation-' + 'e'.repeat(32);
+  document.referrer = 'http://dash/chats.html';
+  replacedTo.length = 0;
+  card = mk();
+  card.connectedCallback();
+  backs = 0;
+  navOnPage.dispatchEvent(new CustomEvent('retinue-back', {}));
+  assert.equal(backs, 1, 'one step back, to the list as it was left');
+  assert.deepEqual(replacedTo, []);
+  // The kinds the Conversations page leaves out are listed here, by address.
+  location.hash = '';
+  location.search = '?list=cowork';
+  replacedTo.length = 0;
+  card = mk();
+  card.connectedCallback();
+  assert.deepEqual(replacedTo, [], 'stays, listing them');
+  assert.equal(card._scope, 'cowork');
+  assert.ok(card._filterHtml().includes('data-scope="edits"') && !card._filterHtml().includes('data-scope="active"'));
+  card.disconnectedCallback();
+  location.search = '';
+  // The composer (#new) opens too.
+  location.hash = '#new';
+  replacedTo.length = 0;
+  card = mk();
+  card.connectedCallback();
+  assert.equal(card._composing, true);
+  assert.deepEqual(replacedTo, []);
+  card.disconnectedCallback();
+  document.referrer = '';
+  location.hash = '';
+  location.pathname = '/';
   navOnPage = null;
 });
 

@@ -656,6 +656,12 @@ def state_filename(chat_id: str) -> str:
     return hashlib.sha256((chat_id or "").encode("utf-8")).hexdigest()[:32] + ".json"
 
 
+
+def _now_iso() -> str:
+    """Now, as the UTC stamp the documents keep."""
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
 class ChatStateStore:
     """One JSON document per chat; atomic writes behind one in-process lock."""
 
@@ -717,6 +723,21 @@ class ChatStateStore:
             "draft_version": 0,
             "archived": False,
             "muted": False,
+            # The Bin (issue #505): when the user threw the chat out, or None.
+            # A binned chat is archived too — the mailbox, the attention item
+            # and the lists follow the archive — and is kept whole until the
+            # grace period ends, when the Shredder erases it.
+            "binned_at": None,
+            # Whose turn (issue #505): the user put a chat that waits on the
+            # other side back on the Desk (any unarchive). It stays there
+            # while it waits, its answer-by (`expect_by`) untouched. Shelving
+            # it again only ends this — it waits on the Shelf and comes back
+            # at that same answer-by; the Shelf is where a waiting chat lives,
+            # so shelving never ends a wait. Mute, Bin, an answer or a new
+            # message of the user's end the keeping too.
+            # A stamp (when it was kept) or False: a message of the user's
+            # sent after it — from any device — is a new wait, not kept.
+            "kept": False,
             # The user's mark: the chat sorts above the rest of its list.
             # Independent of the two above — muting, restoring and an arrival
             # all leave it as it is.
@@ -838,6 +859,27 @@ class ChatStateStore:
             # where the user works out a reply with Ara. None until one is
             # first asked for; see `set_companion`.
             "companion": None,
+            # The companion conversations the user closed (the side panel's
+            # cross), most recently closed first: ids of kind-`companion`
+            # threads of this chat, collapsed to their summary line above the
+            # open one. Clicking one swaps it with the open `companion`; see
+            # `swap_companion`.
+            "companions_closed": [],
+            # Whose turn (issue #505): when the user expects an answer to
+            # their own last message by, as a UTC stamp — set with "expect an
+            # answer within N days" after a send; None for no such date. The
+            # chat waits on the Shelf until then; past it with no answer, it
+            # is back on the Desk. An arrival clears it (count_arrival).
+            "expect_by": None,
+            # Which of the user's rules (scripts/chat_rules.py, issue #505)
+            # put the chat where it is: ``{"id", "at", "target"}`` — the
+            # rule, when, and the place it moved the chat to (shelf, bin).
+            # What "restore what this rule moved" goes by. Cleared by every
+            # later move of the chat — set_flags, an arrival that brings it
+            # back (unarchive_unless_muted), a turn's or the attention
+            # timer's archive (archive_through, archive_unless_arrived), a
+            # merge that changes the place; None for a chat no rule moved.
+            "placed_by_rule": None,
             # The attention model's block for this chat (scripts/attention.py,
             # `item_from_doc`): importance, deadline, lead, sphere, tags, kind
             # and the delivery state. Written by the web-gateway when an
@@ -1285,9 +1327,15 @@ class ChatStateStore:
             if doc["unread_since"] and mark and mark >= doc["unread_since"]:
                 doc["unread_since"] = None
 
+            place_before = (bool(doc.get("archived")), bool(doc.get("muted")),
+                            bool(doc.get("binned_at")))
             doc["starred"] = bool(doc.get("starred") or gone.get("starred"))
             doc["muted"] = bool(doc.get("muted") or gone.get("muted"))
             doc["archived"] = doc["muted"] or bool(doc.get("archived") and gone.get("archived"))
+            if place_before != (doc["archived"], doc["muted"], bool(doc.get("binned_at"))):
+                # The whole is not where a rule put the survivor: no rule's
+                # placement describes it now (the absorbed half's never does).
+                doc["placed_by_rule"] = None
 
             version = max(int(doc.get("draft_version") or 0),
                           int(gone.get("draft_version") or 0))
@@ -1300,6 +1348,14 @@ class ChatStateStore:
             doc["draft_version"] = version
 
             doc["companion"] = doc.get("companion") or gone.get("companion")
+            # Both halves' closed companions stay closed companions of the
+            # whole; an absorbed open one that did not become the open one is
+            # closed too (its thread is the caller's to keep).
+            closed = list(doc.get("companions_closed") or [])
+            theirs = list(gone.get("companions_closed") or [])
+            if gone.get("companion") and gone.get("companion") != doc.get("companion"):
+                theirs.insert(0, gone["companion"])
+            doc["companions_closed"] = closed + [c for c in theirs if c not in closed]
             # The queued sends of both: they are this conversation's now.
             if doc.get("pending") or gone.get("pending"):
                 doc["pending"] = clean_pendings(
@@ -1386,6 +1442,46 @@ class ChatStateStore:
         with self._lock:
             doc = self._read(chat_id)
             doc["companion"] = conv_id or None
+            self._write(doc)
+            return doc
+
+    def swap_companion(self, chat_id: str, open_id: str | None, *,
+                       keep_open: bool = True) -> dict:
+        """Make ``open_id`` the chat's open companion (None: a fresh one on the
+        next question) and put the one that was open at the head of
+        ``companions_closed`` — unless ``keep_open`` is False (an empty
+        conversation, which simply goes). ``open_id`` leaves the closed list.
+        The side panel's cross is ``swap_companion(id, None)``, a click on a
+        collapsed conversation ``swap_companion(id, that)``."""
+        with self._lock:
+            doc = self._read(chat_id)
+            was = doc.get("companion")
+            closed = [c for c in (doc.get("companions_closed") or []) if c != open_id and c != was]
+            if was and was != open_id and keep_open:
+                closed.insert(0, was)
+            doc["companions_closed"] = closed
+            doc["companion"] = open_id or None
+            self._write(doc)
+            return doc
+
+    def set_expect_by(self, chat_id: str, when: str | None, *,
+                      new_wait: bool = False) -> dict:
+        """Set — or clear, with None — when an answer is expected by.
+        ``new_wait``: the user wrote again, a wait of its own — the Desk the
+        last one was kept on (``kept``) does not carry over."""
+        with self._lock:
+            doc = self._read(chat_id)
+            doc["expect_by"] = when or None
+            if new_wait:
+                doc["kept"] = False
+            self._write(doc)
+            return doc
+
+    def drop_closed_companion(self, chat_id: str, conv_id: str) -> dict:
+        """Forget a closed companion (its thread is gone)."""
+        with self._lock:
+            doc = self._read(chat_id)
+            doc["companions_closed"] = [c for c in (doc.get("companions_closed") or []) if c != conv_id]
             self._write(doc)
             return doc
 
@@ -1765,6 +1861,10 @@ class ChatStateStore:
             if (iso_z(now) < stamp <= iso_z(now + READ_SKEW_SECONDS)
                     and stamp > (doc.get("inbound_ahead") or "")):
                 doc["inbound_ahead"] = stamp
+            # An answer came: whatever was expected of it is met (issue #505),
+            # and the wait the user kept on the Desk is over.
+            doc["expect_by"] = None
+            doc["kept"] = False
             self._write(doc)
             return doc, had_unread, True
 
@@ -1875,6 +1975,9 @@ class ChatStateStore:
             doc = self._read(chat_id)
             if int(doc.get("inbound_seq") or 0) > int(cut) and not asked_through(doc, cut):
                 return doc, False
+            if not doc.get("archived"):
+                # Moved by a turn, not by a rule: no rule's placement.
+                doc["placed_by_rule"] = None
             doc["archived"] = True
             self._write(doc)
             return doc, True
@@ -1895,10 +1998,12 @@ class ChatStateStore:
                 return doc, False
             if not doc.get("archived"):
                 doc["archived"] = True
+                # Moved by the attention timer, not by a rule.
+                doc["placed_by_rule"] = None
                 self._write(doc)
             return doc, True
 
-    def unarchive_unless_muted(self, chat_id: str) -> dict:
+    def unarchive_unless_muted(self, chat_id: str, *, protected: bool = True) -> dict:
         """Bring an archived chat back for a new message — unless it is muted.
 
         The check and the write are one operation under the lock because they
@@ -1909,17 +2014,29 @@ class ChatStateStore:
         back in the active list. Nothing wrote these flags concurrently with
         the rail until the dashboard could, which is why the split version
         stood for as long as it did.
+
+        A binned chat comes back out of the Bin only when ``protected`` (a
+        chat with a person, issue #505); any other stays binned.
         """
         with self._lock:
             doc = self._read(chat_id)
+            if doc.get("binned_at") and not protected:
+                # A binned chat stays in the Bin for anyone but a person
+                # (issue #505): advertising that writes again is not back.
+                return doc
             if doc.get("archived") and not doc.get("muted"):
                 doc["archived"] = False
+                doc["binned_at"] = None
+                # Back on the Desk: no rule's placement describes it now.
+                doc["placed_by_rule"] = None
                 self._write(doc)
             return doc
 
     def set_flags(self, chat_id: str, *, archived: bool | None = None,
                   muted: bool | None = None, starred: bool | None = None,
-                  forget_asked: bool = False) -> dict:
+                  binned: bool | None = None, kept: bool | None = None,
+                  forget_asked: bool = False,
+                  placed: dict | None = None) -> dict:
         """Set a chat's user-facing flags, which say where the user wants
         the chat on their screen and nothing else. `starred` puts it at the
         top of whichever list it is in, and is independent of the other two. (Whether a message is
@@ -1937,15 +2054,38 @@ class ChatStateStore:
         The inverse rule lives in :meth:`unarchive_unless_muted`, which an
         arrival calls: a new message un-archives an unmuted chat.
 
+        ``binned``: into the Bin (issue #505) — archived, unstarred, with
+        ``binned_at`` — or out of it; any unarchive takes it out too.
+
         ``forget_asked``, with ``archived`` false: the user brought the
         thread back, and what the turns that completed so far asked
         (:func:`archive_asked`) is no archive a later turn may make over
         their mails (:func:`asked_through`) — in the same write, so no turn
         archives between the two. And ``asked_epoch`` moves on, so a turn
         that asked before it notes no ask when it completes
-        (:meth:`note_turn_done` ``epoch``)."""
+        (:meth:`note_turn_done` ``epoch``).
+
+        ``kept``: the chat stays on the Desk while it waits on the other
+        side (see the field); the Desk button on a waiting chat sends it with
+        the unarchive. Shelving a kept chat
+        (``archived=True``, or ``kept=False``) only clears it — the chat is
+        not archived, so it waits on the Shelf and comes back at its
+        answer-by; muting or binning clears it and puts the chat away.
+
+        ``placed``: a rule made this move (chat_rules.placement), noted as
+        ``placed_by_rule`` in the same write. Any other change of the place
+        (archived, muted, binned) clears that note: the chat is no longer
+        where the rule put it on the rule's account."""
         with self._lock:
             doc = self._read(chat_id)
+            if archived and not muted and not binned and doc.get("kept") \
+                    and not doc.get("archived") and not doc.get("binned_at"):
+                # Shelving a chat kept on the Desk while it waits (only the
+                # Desk button on a waiting chat keeps one): back to waiting
+                # — on the Shelf, back at its answer-by — not archived.
+                archived, kept = None, False
+            if archived is not None or muted is not None or binned is not None:
+                doc["placed_by_rule"] = dict(placed) if placed else None
             if archived is not None:
                 doc["archived"] = bool(archived)
                 if forget_asked and not archived:
@@ -1957,6 +2097,22 @@ class ChatStateStore:
                     doc["archived"] = True
             if starred is not None:
                 doc["starred"] = bool(starred)
+            if binned is not None:
+                # Binning archives and unstars (a starred chat stays on the
+                # Desk — the page offers no Bin for one); taking a chat out
+                # of the Bin leaves the archive to the call's own `archived`.
+                if binned:
+                    doc["binned_at"] = doc.get("binned_at") or _now_iso()
+                    doc["archived"] = True
+                    doc["starred"] = False
+                else:
+                    doc["binned_at"] = None
+            elif archived is False:
+                doc["binned_at"] = None
+            if archived or muted or binned:
+                doc["kept"] = False
+            if kept is not None:
+                doc["kept"] = _now_iso() if kept else False
             self._write(doc)
             return doc
 

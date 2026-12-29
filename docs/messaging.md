@@ -355,7 +355,7 @@ on the phone (is the app running, allowed in the background, online?).
 The `mail-gateway` service (`scripts/mail-gateway.py`, image
 `mail-gateway/Dockerfile`, port 8096) mirrors **one mailbox** into the same
 per-message ledger the messenger gateways write, so each mail thread is a chat
-on the Chats page — trimmed to its own new text, with the full mail one tap
+on the Conversations page — trimmed to its own new text, with the full mail one tap
 away (**Original**) — and writes back: it sends under the e-mail send policy
 and the mailbox follows what the user does in the chat. It is also **mail's
 delivery gate**: every mail that arrives is offered to the chat surface, a
@@ -548,7 +548,7 @@ what waited over it is then offered again at once.
 
 Three ways in, one policy:
 
-- **The composer** on a mail chat, and ＋ → *E-mail* on the Chats page: the web
+- **The composer** on a mail chat, and ＋ → *E-mail* on the Conversations page: the web
   gateway posts `/chats/<id>/send` or `/chats/compose` to the gateway with
   `author: "user"` and `user_approved: true`. A group thread offers *Reply all*
   or *Sender only*.
@@ -736,7 +736,7 @@ gateways, from `SEND_APPROVAL_BASE_URL` and the `/sends/<slug>/<id>` segment
 A queued send **shows in its chat as a pending bubble** with its approval link,
 whoever queued it (composer, companion, `mail-push.py`), until it is sent,
 rejected or retracted; a new mail that exists only as a queued send is listed
-on the Chats page. Allow, Deny and a retract update the chat on its next poll.
+on the Conversations page. Allow, Deny and a retract update the chat on its next poll.
 
 **What a send writes.** SMTP through `email_client.py`'s helpers, and a copy
 appended to the Sent folder (by the mirror loop, after the send has answered)

@@ -1,11 +1,11 @@
 # Mail threads as chats
 
 E-mail gets the surface the messengers have: a mail thread is a **chat** on the
-Chats page and the chat page, with the companion pane beside it. A **mail
+Conversations page and the chat page, with the companion pane beside it. A **mail
 gateway** mirrors the mailbox into the same ledger the messenger gateways
 write, e-mail triage and its whitelist retire in favour of instructions on
-contacts, and the Chats page sorts every channel's chats into **Unread · Read ·
-Archived**.
+contacts, and the Conversations page sorts every channel's chats into **Desk · Shelf ·
+Bin**.
 
 This document is the contract for that build. Read `docs/messenger-chats.md`
 first: a mail chat is a chat in every sense that document defines, and only
@@ -1247,12 +1247,12 @@ the chat, never the reverse").
   placeholder of its own in a chat of its own. The
   gateway never writes policy: sending to someone does not make them known to
   the gate.
-- **New mail.** ＋ on the Chats page offers *E-mail* (what
+- **New mail.** ＋ on the Conversations page offers *E-mail* (what
   `GET /chats/compose` lists: channels whose gateway takes a new
   conversation): recipients, Cc, subject, text. `POST /chats/compose` hands it
   to the gateway's `/send` without a `recipient`, which mints the `Message-ID`
   that becomes the new chat's key; a new mail that exists only as a queued send
-  is already listed on the Chats page.
+  is already listed on the Conversations page.
 - **Agents** send a mail they hold as a chat through the thin
   `scripts/mail-push.py` (the sibling of `sms-push.py`: `--to`/`--cc`/`--subject`,
   or `--chat <id>` with `--reply all|sender`, `--attach`, `--user-approved`,
@@ -1418,11 +1418,12 @@ count is the number of inbound messages later than
 on every chat so no client re-derives it (`group` stays what it was: the
 boolean that says a chat is a group chat).
 
-On the Chats page: three tabs, the *Unread* tab with the number of unread
-chats. **Swipe right marks as read; swipe left only opens the tray**, and
-Archive needs a deliberate tap on it. The tray (Star, Archive, Mute, and on
-Archived: Restore, Delete) also opens by right-click or the context-menu
-key. On the *Archived* tab swipe right restores and swipe left opens the
+On the Conversations page: three tabs (issue #505) — the *Desk* (unread, then
+read) with the number of unread chats, the *Shelf* (archived) and the
+*Bin*. **Swipe right marks as read; swipe left only opens the tray**, and
+Archive needs a deliberate tap on it. The tray (Star, Archive, Mute, Bin; on
+the Shelf: Restore, Bin; in the Bin: Restore, Shred) also opens by right-click or the context-menu
+key. On the *Shelf* swipe right restores and swipe left opens the
 tray, as before.
 
 ## The gate (phase 3)
@@ -1448,7 +1449,18 @@ The e-mail path of the delivery gate becomes the messengers' inbound flow
    `MAIL_INSTRUCTION_TIMEOUT` (600 seconds, read by the web gateway), where a
    messenger message's ring waits `CHAT_INSTRUCTION_TIMEOUT` (60): a mail is
    not a chat message, ten minutes is a ring in time, and a turn that files a
-   document needs them.
+   document needs them. An instruction timed `sweep` (docs/contacts.md, "The
+   instruction") has the turn wait for the next sweep: the rail accepts the
+   mail with no job, so the gateway marks it delivered at once, and the web
+   gateway keeps the turn owed until the sweep runs it
+   (docs/chat-triage.md, "When it runs").
+
+**The user's rules come first.** Between steps 3 and 4, the web gateway's
+rail checks the user's rules ([chat-rules.md](chat-rules.md)) by the gate
+sender and the subject. A mail a rule catches goes to the Shelf or the Bin at
+once, is accepted, and buys no push and no turn, a VIP's neither. The mail
+gateway decides none of that and needs no change: it offers the mail as
+always.
 
 **Who the sender is.** Every header of a mail is its sender's to write, the
 `From` address included; the one barrier before it is the mailbox provider's

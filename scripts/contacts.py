@@ -42,7 +42,10 @@ the ontology defaults (docs/ontology.md):
   interrupt (``kb:permit <urn:retinue:mode:<id>>``); whether they are a
   VIP (``kb:vip true``), whose messages a model works the moment they arrive;
   the user's standing **instruction** for them (``kb:instruction``, free
-  text), the brief a model works each of their messages by; and the e-mail
+  text), the brief a model works each of their messages by, and when
+  (``kb:instructionTiming``: ``arrival`` — a turn as each message lands, the
+  default where none is filed — or ``sweep`` — at the next sweep of the
+  Conversations page, batched); and the e-mail
   **domains** they write from (``kb:emailDomain``, see *Domains* below);
 - each messaging-service handle: a ``foaf:OnlineAccount`` linked by
   ``foaf:account``, with ``foaf:accountName``, ``foaf:accountServiceHomepage``
@@ -91,6 +94,7 @@ Command line (agents)::
     contacts.py update <id> --add-domain example.org --add-domain '*.example.org'
     contacts.py update <id> --vip --importance 4 --permit focused
     contacts.py update <id> <id> --instruction "Draft a reply; ring if it is about today."
+    contacts.py update <id> --instruction-timing sweep
 
 Writes are committed and pushed in the owning chamber (best effort, like the
 dashboard's project edits).
@@ -177,6 +181,13 @@ _HEADER = ("# Contact managed by scripts/contacts.py (docs/contacts.md).\n"
 # write that sets one is held to this. Literals a hand edit or a merge joined
 # past it are read whole and left as they are until the user changes them.
 INSTRUCTION_MAX = 2000
+
+# When an instruction is worked (kb:instructionTiming, docs/contacts.md):
+# "arrival" — a turn the moment a message lands, as always — or "sweep" —
+# the message waits for the next sweep of the Conversations page
+# (docs/chat-triage.md). None filed is "arrival", so no instruction written
+# before the field existed changes how it is worked.
+INSTRUCTION_TIMINGS = ("arrival", "sweep")
 
 
 class ContactError(ValueError):
@@ -475,6 +486,8 @@ def _person_triples(record: dict) -> set[tuple[str, str, str]]:
         out.add((s, _iri(KB + "vip"), _lit("true", XSD_BOOLEAN)))
     if record.get("instruction"):
         out.add((s, _iri(KB + "instruction"), _lit(record["instruction"])))
+    if record.get("instruction_timing") in INSTRUCTION_TIMINGS:
+        out.add((s, _iri(KB + "instructionTiming"), _lit(record["instruction_timing"])))
     for address in record.get("emails") or []:
         out.add((s, _iri(VCARD + "hasEmail"), _iri("mailto:" + address)))
     for spec in record.get("domains") or []:
@@ -504,6 +517,20 @@ def _vip_value(term: str) -> bool | None:
     """What a ``kb:vip`` literal says, or None for a spelling this module
     does not read (it then says nothing)."""
     return _VIP_SPELLINGS.get((_lit_value(term) or "").strip().lower())
+
+
+def _timing_value(term: str) -> str | None:
+    """What a ``kb:instructionTiming`` literal says, or None for a spelling
+    this module does not read (it then says nothing, and is kept)."""
+    value = (_lit_value(term) or "").strip().lower()
+    return value if value in INSTRUCTION_TIMINGS else None
+
+
+def instruction_timing(record: dict | None) -> str:
+    """When a person's instruction is worked: ``sweep`` only where that is
+    filed; ``arrival`` otherwise — also for a VIP, whose messages are always
+    worked as they land (the gateway decides that, not this)."""
+    return "sweep" if (record or {}).get("instruction_timing") == "sweep" else "arrival"
 
 
 def _instruction_texts(terms) -> list[str]:
@@ -559,6 +586,8 @@ def _read_spellings(record: dict, triples, new: dict | None = None) -> set[tuple
         elif pred == KB + "instruction":
             # The record holds every literal that says anything, joined.
             hit = bool(_instruction_texts([obj]))
+        elif pred == KB + "instructionTiming":
+            hit = _timing_value(obj) is not None
         elif pred == KB + "importance":
             try:
                 value = _importance(_lit_value(obj))
@@ -586,7 +615,8 @@ def _records_from(triples, path: Path, chamber: str, rel: str) -> list[dict]:
             continue
         record = {"iri": iri, "name": "", "sphere": None, "tags": [], "emails": [],
                   "phones": [], "accounts": [], "created": None, "importance": None,
-                  "permits": [], "vip": False, "instruction": None, "domains": []}
+                  "permits": [], "vip": False, "instruction": None, "domains": [],
+                  "instruction_timing": None}
         tels = []
         importances = []
         for p, o in sorted(props):
@@ -610,6 +640,12 @@ def _records_from(triples, path: Path, chamber: str, rel: str) -> list[dict]:
                 record["permits"].append(urllib.parse.unquote(_iri_value(o)[len(MODE_PREFIX):]))
             elif pred == KB + "vip":
                 record["vip"] = record["vip"] or bool(_vip_value(o))
+            elif pred == KB + "instructionTiming":
+                # Two literals that disagree (a hand edit, a merge): the
+                # message is worked as it lands — the side that loses nothing.
+                said = _timing_value(o)
+                if said is not None and record["instruction_timing"] != "arrival":
+                    record["instruction_timing"] = said
             elif pred == VCARD + "hasEmail" and (_iri_value(o) or "").lower().startswith("mailto:"):
                 record["emails"].append(_iri_value(o)[7:].lower())
             elif pred == KB + "emailDomain":
@@ -687,6 +723,18 @@ def _instruction(value, current: str | None = None) -> str | None:
     return text
 
 
+def _timing(value) -> str | None:
+    """An instruction timing as it is filed: ``arrival``, ``sweep``, or None
+    for none (which is read as ``arrival``)."""
+    if value is None or str(value).strip() == "":
+        return None
+    text = str(value).strip().lower()
+    if text not in INSTRUCTION_TIMINGS:
+        raise ContactError(f"an instruction's timing is {' or '.join(INSTRUCTION_TIMINGS)}, "
+                           f"not {value!r}")
+    return text
+
+
 def _modes(values) -> list[str]:
     out = set()
     for value in values or ():
@@ -713,6 +761,8 @@ def public(record: dict) -> dict:
             "domains": list(record.get("domains") or []),
             "importance": record.get("importance"), "permits": list(record.get("permits") or []),
             "vip": bool(record.get("vip")), "instruction": record.get("instruction") or None,
+            # As filed (null: none filed, which is "arrival").
+            "instruction_timing": record.get("instruction_timing") or None,
             "created": record.get("created")}
 
 
@@ -956,7 +1006,8 @@ class ContactBook:
 
     def create(self, chamber: str, name: str, handles=(), *, sphere: str | None = None,
                tags=(), created: str | None = None, importance=None, permits=(),
-               vip: bool = False, instruction: str | None = None, domains=()) -> dict:
+               vip: bool = False, instruction: str | None = None, domains=(),
+               instruction_timing: str | None = None) -> dict:
         name = " ".join(str(name or "").split())
         if not name:
             raise ContactError("a contact needs a name")
@@ -978,7 +1029,8 @@ class ContactBook:
             record = _blank(PERSON_PREFIX + uid, name, sphere, tags,
                             created or datetime.now(timezone.utc).replace(microsecond=0).isoformat())
             record.update(importance=_importance(importance), permits=_modes(permits), vip=bool(vip),
-                          instruction=_instruction(instruction), domains=specs)
+                          instruction=_instruction(instruction), domains=specs,
+                          instruction_timing=_timing(instruction_timing))
             for pair in pairs:
                 _add_pair(record, pair)
             path = loc["dir"] / f"{_slug(name)}-{uid[:8]}.nt"
@@ -988,10 +1040,11 @@ class ContactBook:
     def update(self, key: str, *, name: str | None = None, sphere: str | None | bool = False,
                tags=None, add=(), remove=(), importance=False, permits=None,
                vip: bool | None = None, instruction: str | None | bool = False,
-               domains=None, add_domains=(), remove_domains=()) -> dict:
+               domains=None, add_domains=(), remove_domains=(),
+               instruction_timing: str | None | bool = False) -> dict:
         """Change a person. ``sphere=False`` / ``importance=False`` /
-        ``instruction=False`` leave the field; None (or an empty instruction)
-        clears it. ``tags`` / ``permits`` / ``domains`` None leave them; a
+        ``instruction=False`` / ``instruction_timing=False`` leave the field;
+        None (or an empty instruction) clears it. ``tags`` / ``permits`` / ``domains`` None leave them; a
         list replaces them, and ``add_domains`` / ``remove_domains`` then
         change what stands."""
         with self._lock:
@@ -1020,6 +1073,8 @@ class ContactBook:
                 # left as it is — also one a hand edit or a merge joined
                 # past the limit: only a change is held to it.
                 new["instruction"] = _instruction(instruction, old.get("instruction"))
+            if instruction_timing is not False:
+                new["instruction_timing"] = _timing(instruction_timing)
             for channel, handle in (normalize_handle(c, h) for c, h in remove):
                 _remove_pair(new, (channel, handle))
             for channel, handle in (normalize_handle(c, h) for c, h in add):
@@ -1061,7 +1116,8 @@ def _blank(iri, name, sphere, tags, created) -> dict:
     return {"iri": iri, "name": name, "sphere": sphere,
             "tags": sorted({str(t).strip().lower() for t in tags if str(t).strip()} - {sphere}),
             "emails": [], "phones": [], "accounts": [], "created": created,
-            "importance": None, "permits": [], "vip": False, "instruction": None, "domains": []}
+            "importance": None, "permits": [], "vip": False, "instruction": None, "domains": [],
+            "instruction_timing": None}
 
 
 def _copy(record: dict) -> dict:
@@ -1225,6 +1281,12 @@ def _print(args, value) -> None:
         print(f"[{row['id']}] {row['name']} ({row['chamber']}){' — ' + spheres if spheres else ''}{note}\n    {handles}")
         if row.get("instruction"):
             print("    instruction: " + " ".join(row["instruction"].split()))
+            timing = row.get("instruction_timing")
+            print("    timing: " + (timing if timing else "arrival (none filed)")
+                  + (" — a VIP's messages are worked on arrival all the same"
+                     if timing == "sweep" and row.get("vip") else ""))
+        elif row.get("instruction_timing"):
+            print(f"    timing: {row['instruction_timing']} (no instruction)")
 
 
 def main(argv=None) -> int:
@@ -1258,6 +1320,11 @@ def main(argv=None) -> int:
                             "by it, and its verdict decides whether the message rings")
         p.add_argument("--instruction-from", metavar="ID",
                        help="copy the instruction another contact carries")
+        p.add_argument("--instruction-timing", choices=INSTRUCTION_TIMINGS + ("",),
+                       help="when their messages are worked by the instruction: 'arrival' "
+                            "(a turn as each one lands — the default where none is set) or "
+                            "'sweep' (at the next sweep of the Conversations page, batched); "
+                            "'' clears it. A VIP's messages are worked on arrival regardless")
     p_add.add_argument("--chamber", required=True, help="the chamber the contact is stored in")
     p_add.add_argument("--email", action="append", default=[])
     p_add.add_argument("--phone", action="append", default=[], help="a telephone (also reachable by SMS)")
@@ -1339,7 +1406,8 @@ def main(argv=None) -> int:
             record = book.create(args.chamber, args.name, pairs, sphere=args.sphere, tags=args.tag or (),
                                  importance=args.importance or None, permits=args.permit or (),
                                  vip=bool(args.vip), instruction=instruction or None,
-                                 domains=args.add_domain)
+                                 domains=args.add_domain,
+                                 instruction_timing=args.instruction_timing or None)
             sync_policy(book)
             commit(book.chambers_dir, record["path"], f"chore(contacts): add {record['name']}")
             _print(args, public(record))
@@ -1371,7 +1439,9 @@ def main(argv=None) -> int:
                                      importance=False if args.importance is None else (args.importance or None),
                                      permits=[] if args.no_permits else args.permit, vip=args.vip,
                                      instruction=instruction, add_domains=args.add_domain,
-                                     remove_domains=args.remove_domain)
+                                     remove_domains=args.remove_domain,
+                                     instruction_timing=(False if args.instruction_timing is None
+                                                         else args.instruction_timing or None))
                 records.append(record)
             sync_policy(book)
             for record in records:

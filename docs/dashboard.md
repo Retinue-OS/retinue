@@ -49,10 +49,12 @@ them is a dead end, and on them it starts with a back button (`<retinue-nav
 back>`). The row only reports the press (`retinue-back`); the page decides
 where it goes: back to where the drill-down was opened from inside the app,
 or, opened cold (a push, a bookmark), to the home; an open thread on the
-home or the Threads page closes in place. A project being edited goes back
+home closes in place, and one on `conversations.html` goes back to the
+Conversations page (a step back where it was opened from there, else in
+place). A project being edited goes back
 like any other page — the edit is kept on the device and the editor opens
 again with it on the next visit; only the editor's own × drops the changes
-(back used to cancel the edit). The page's own bar (title, Archive, minimize, model picker, menu)
+(back used to cancel the edit). The page's own bar (title, Desk · Shelf · Bin, minimize, model picker, menu)
 stays as a second row under it. A tab always goes, whatever the page
 holds: a typed message, an unsaved project edit or a dictation on its way is
 kept on the device and waits in its field for the user to come back to the
@@ -74,18 +76,21 @@ navigation); in the wide layout (`isWideFrame` in
 `webapp/components/base.js`) it fills a fixed frame and scrolls internally.
 The home carries no news: a feed there defeats the point of a
 distraction-free list of what wants attention, so the news lives only on its
-own page (`news.html`), one tap away in the navigation row. *Threads* is `conversations.html`, which lists
-every thread with an Active/Archived/Edits/Cowork filter — the last two being
-where the otherwise hidden kinds (project edit commands, and the Ask-Ara
-connector's cowork audit threads) are reachable. Its tiles swipe by the
-mechanism the Chats page's rows use (`components/swipe-rows.js`; what a
-swipe does there is in "Chats: unread, read, archived" below):
-a swipe right archives an active thread or restores an archived one at once,
-a swipe left (or a long press) opens a tray of Star · Archive · Mute, or
-Star · Restore · Mute/Unmute · Delete. A commit that takes a row out of view
-offers Undo for 15 s (the toast stays while a finger is on it). The open thread's bar keeps its Archive button
-and has a ☆/★ beside it. Archived threads drop off the active list but stay
-on that page; what each action means is in "Archived, muted, starred,
+own page (`news.html`), one tap away in the navigation row. *Conversations*
+is `chats.html`: one list of messenger chats, mail threads and threads with
+Ara (see "Conversations" below). A thread opens full page on
+`conversations.html#conversation-<id>`, which every link to a thread still
+uses; that page lists no threads of its own any more (without a thread in
+its address it goes to the Conversations page), except the otherwise hidden
+kinds, by address: `conversations.html?list=edits` (project edit commands)
+and `?list=cowork` (the Ask-Ara connector's audit threads), linked at the
+foot of the Conversations page, whose tiles swipe by the mechanism the
+Conversations page's rows use (`components/swipe-rows.js`): a swipe right
+archives an active thread or restores an archived one at once, a swipe left
+(or a long press) opens a tray of Star · Shelve · Mute, or Star · Restore ·
+Mute/Unmute · Delete. The open thread's bar carries the three place buttons
+(Desk · Shelf · Bin, "Desk · Shelf · Bin on every conversation" below) and
+a ☆/★ before its title; what each action means is in "Archived, muted, starred,
 deleted" below.
 
 Shell updates apply themselves: the service worker versions itself from a
@@ -130,7 +135,7 @@ origin. No image or medium is loaded from another origin: the chat page
 shows an attachment that is a web link as a link to open (see
 "Attachments"), and the session log shows an image an answer names (a web
 address or a `data:` URL) as a link to it, or as its alt text, never as an
-image, as the dashboard's Markdown renderer does. Every page but one plays
+image, as the dashboard's Markdown renderer does. Every page but two plays
 no audio or video, and every page but two frames nothing, so `media-src`
 and `frame-src` are `'none'`: markup that slipped into a page can then not
 frame another page of this origin either (an approval card, under a click
@@ -140,8 +145,10 @@ a source added to a directive that is `'none'` takes its place):
 the chat page (`/chat.html`) adds `blob:` to `img-src`, for its previews of
 the images about to be sent, which it makes itself as object URLs (no other
 page makes one), gets `media-src 'self'`, for the messenger media it
-plays — it is the only page that plays any — and gets `frame-src 'self'`,
-for the one thing it frames: a mail's HTML part (below). (The briefing card
+plays — and gets `frame-src 'self'`,
+for the one thing it frames: a mail's HTML part (below). The conversations
+page (`/conversations.html`) gets `media-src 'self'` for its in-place
+players of thread audio and video attachments. (The briefing card
 would play audio on the start page, but `index.html` leaves it out for now;
 bringing it back means giving `index.html` `media-src 'self'` there.) The
 file viewer (`/viewer.html`) gets `frame-src 'self'`, for the attachment it
@@ -463,11 +470,12 @@ next digest, rung at once where the sender holds a permit), a group is chatter
 dashboard, or from the phone on the channels that echo it — not SMS), *Mark
 handled*, *Mark as read* or archiving the chat settles it. Undoing a *Mark as
 read* reopens the item only where that mark settled it.
-The chat page carries **Archive** and **Mute** switches in its header's ⋮ menu
-— buttons in the header itself where it is wide enough, next to Spam and
-Delete; Star is the star before the chat's name —
-(`POST /chats/<id>/flags {archived?, muted?}`), with the thread flags'
-meaning: an archived chat leaves the chats list and comes back when a
+The chat page carries the **Desk · Shelf · Bin** buttons in its header
+("Desk · Shelf · Bin on every conversation") and a **Mute** switch in its ⋮
+menu — a button in the header itself where it is wide enough, next to Spam;
+Star is the star before the chat's name —
+(`POST /chats/<id>/flags {archived?, muted?, binned?}`), with the thread flags'
+meaning: a shelved (archived) chat leaves the Desk and comes back when a
 message arrives unless it is muted, and muted also silences its push;
 unarchiving reopens the item only where archiving settled it — for a chat as
 for a thread, so one the user had marked done stays done. A project's properties
@@ -491,10 +499,33 @@ the decision is *push* (`Urgency: high`); a held item badges the dashboard but
 stays quiet. The user's own threads with Ara are never gated — they asked.
 Such a thread is listed while Ara's reply lies unread; one the user opened
 about a project (from its page, or linked to it) stays listed for as long as
-that project is, read or not, until it is archived or marked done. Once read
-it takes the project's spheres (unless it declared its own), so a Focused
-scope shows or folds it exactly as it does the project
-(`attention_store.own_project_thread`, `fold_projects`).
+that project is, read or not, until it is archived or marked done.
+**A thread started on a project is in the project's spheres** — the user's
+from its page, an agent's with `--project` — unless a sphere was declared
+for the thread (`--sphere`) or the user corrected it (`you`):
+`attention_store.thread_item` takes them from the project as the home has
+it — its frontmatter, the default where it names none, the user's
+corrections (`_project_spheres`, built from the attention list's cached
+project rows, so the thread is shown or held exactly as its project is)
+— and says `sphere_from` `project`. Tags declared alone (`--tag` without
+`--sphere`) sit beside the project's main sphere, with the project's tags,
+as a chat's judged tags sit beside its sender's sphere. The block keeps
+the main sphere's own provenance (`sphere_declared`: set by `--sphere` and
+by the user's correction of the sphere, so a later tags-only declaration
+or a correction of the tags alone is not mistaken for one; declaring or
+correcting the sphere leaves the inherited tags behind), the tags as they stand
+(what a re-evaluation or a read with the store down works with) and the
+declared tags apart (`declared_tags`, complete even where one names the
+project's sphere), so a later read tells them from the inherited ones and
+follows the project when it moves (`sphere_inherits`, `block_for`). So a
+wake-up about a customer's project is judged on arrival, listed, and
+answered to the Conversations page's filter as that customer's. The
+projects are a store request: read once per list, before the attention
+lock on arrival, from the cached rows under it, and a failed read is
+remembered for `ATTENTION_PROJECTS_RETRY_SECONDS` (15), so an outage costs
+no list, arrival or action a store timeout of its own. With the store down
+the thread keeps what its block last said (`own_project_thread`,
+`fold_projects`).
 Breakpoints — the day plan's digest times (08:00, 12:00, 17:00, 21:00 on a
 shipped workday, 09:00 and 18:00 on a day off) and the scheduled mode changes
 (leaving *Rest* excepted: the morning digest opens the day) —
@@ -663,6 +694,15 @@ agent** when a decision is needed — e.g. an RSVP, an ambiguous e-mail:
 python3 /workspace/scripts/conversation-push.py --title "Party RSVP" \
   "You've got an invite to Mara's party. Confirm and add to your agenda, or decline?"
 ```
+
+**Renaming a thread.** A title is not fixed once a thread is opened: when
+the user asks, Ara renames it with `conversation-push.py --thread <id> --title
+"…"` and no message (`POST /internal/conversations/<id>/flags {title}`); the
+user's own door takes the same `title` (`POST /conversations/<id>/flags`).
+Either keeps it one line, at most 120 characters, and refuses a blank one.
+A rename is never done by editing the thread's JSON file under the gateway: it
+holds the conversations lock, and a write past it can be lost or clobber a
+turn's. The webapp has no rename field yet.
 
 The thread appears on the dashboard with an unread badge; when the user
 replies, Ara picks it up with full context and carries out what they approve.
@@ -1084,9 +1124,12 @@ kept with it go only into the download's `Content-Type`.
 A file row has two links: its name opens the file to view — in the
 dashboard's file viewer (below) or, for a PDF a frame would not show whole,
 as the bare file; either way the file is fetched with `?inline=1`, answered
-with `Content-Disposition: inline` for `_INLINE_SAFE_TYPES` — and ↓ saves a
+with `Content-Disposition: inline` for the inline-safe types — and ↓ saves a
 copy (`attachment`); a type the gateway does not serve inline gets the save
-link alone. Both attachment URLs end in the file's own name —
+link alone. **An audio or video attachment plays in place** above its name
+row, an `<audio>` or `<video>` element loaded from the `?inline=1` URL (the
+conversations page gets `media-src 'self'` for it, like the chat page), with
+↓ saving a copy; it has no view link. Both attachment URLs end in the file's own name —
 `…/attachments/<att-id>/<filename>`, which is also the viewer's `src` — a
 segment the route ignores (the header always carries the stored name). It is there for clients that name a
 saved file after the URL rather than the header: Android's
@@ -1111,6 +1154,13 @@ other spelling of a path step leads to another route of the origin — and only
 the inline types; its `frame-src 'self'` keeps a link inside a PDF from
 loading another site into the frame. The service worker serves the page from
 its cache whatever the query, so it opens offline too, ‹ and all.
+
+The inline-safe types (`_inline_safe_essence` in `web-gateway.py`:
+`_INLINE_SAFE_TYPES`, widened by `audio/*` and `video/*` — a player loads
+what it is handed and runs nothing; a `+xml` subtype is no medium a player
+loads and stays a download) decide what a row may show in place: the viewer
+accepts exactly those, and a row renders a player for audio and video rather
+than sending it to the viewer.
 
 Images and text open in the viewer everywhere. A PDF does only where a frame
 shows the whole document (`framesWholePdf` in `components/base.js`);
@@ -1275,16 +1325,172 @@ still work exactly as before. Set `VAPID_SUBJECT` to the operator's contact
 address; deleting the stored key invalidates every existing subscription, so
 devices would need to re-enable.
 
-## Chats: unread, read, archived
+## Conversations
 
-The Chats page (`chats.html`) sorts every messenger chat into three groups,
-**Unread · Read · Archived**, and the gateway says which: every chat in
+<a id="chats-unread-read-archived"></a>
+The **Conversations** page (`chats.html`, the navigation row's
+*Conversations* tab; issue #505) is the one list for messenger chats, mail
+threads and conversations with Ara. Every row is in one of three places —
+the **Desk** (in front of the user), the **Shelf** (put away, nothing lost)
+and the **Bin** (thrown out, shredded after `CHAT_BIN_DAYS`;
+[chat-triage.md](chat-triage.md), "The Bin") — and the page shows them as:
+
+- **One list with two checkboxes.** *Desk* is always on; *Shelf* (on or off,
+  remembered per device, `retinue.chats.shelf`) mixes the shelved rows in,
+  subdued: the sections that ask something of the user — Starred, Needs you,
+  Proposed for the Shelf, Proposed for the Bin — stay on top as they are,
+  and the rest of the Desk (New arrivals, With Ara) and the Shelf become one
+  section, **Desk and Shelf, newest first**, ordered by activity alone (an
+  unread Desk row is not lifted above a newer shelved one). Each Desk row in
+  it keeps its triage note; a shelved row is never marked *new*. With the
+  box off the Desk's sections are as below. The **Bin** is a view of its own
+  (the *Bin* button beside the checkboxes, *‹ Desk* back), with each row's
+  shred date and Restore / Shred.
+- **Search** (the field under the head, which takes dictation) covers the
+  Desk and the Shelf alike whatever the checkbox, and the Bin only with
+  *Search the Bin*; results are one list, newest first, shelved and binned
+  rows subdued.
+- **The Desk is always sorted**, by the stored sorting (`GET /chats/triage`,
+  asked with every refresh; opening the page starts nothing), into sections:
+
+  | Section | Holds |
+  |---|---|
+  | **Starred** | starred chats, outside the sorting (also one waiting on the other side): something new — an unread message, a passed answer-by — first, then by activity. Its heading collapses it (remembered per device); collapsed it keeps a count and a dot while something in it is new. No section action touches a starred row. |
+  | **Needs you** | the sorting's `action`; a chat whose `expect_by` passed with no answer (`no_answer`, its row saying so); an unread conversation with Ara |
+  | **Proposed for the Shelf** | `archive`, with **Shelve all** |
+  | **Proposed for the Bin** | `delete` (a person's chat never: it is shown as a Shelf proposal), with **Bin all** |
+  | **New arrivals** | a Desk chat with no fresh sorting: none yet, a failed one, a message since (`inbound_seq`), or the user wrote in it since |
+  | **With Ara** | a read conversation with Ara still on the Desk: never swept, never proposed, so it sits quietly after the sorted sections rather than among New arrivals |
+  | **Desk and Shelf, newest first** | only with the *Shelf* box on, in place of New arrivals and With Ara: their rows and the Shelf's, one list by activity, the shelved rows subdued |
+
+  Each section's heading closes and opens it (remembered per device,
+  `retinue.chats.triage.closed`). Rows carry the sorting's one-line note,
+  and where follow-ups write Ara's note on an action chat, that note, the
+  row opening the chat on Ara's pane. *Shelve all* and *Bin all* each have
+  one Undo; nothing a section offers erases. From the tap on, the section
+  shows *Shelving… n of N* / *Binning… n of N* in place of its button until
+  every request has answered. The **Triage** button runs a
+  sorting now (`POST /chats/triage`); the small **Sorting** disclosure says
+  how the last run went — or the scheduled sweep's `sweep.running`,
+  `last_at` and `next_at`, where the gateway states them — and holds *Sort
+  again* and the feedback on the sorting. There is no separate triage view:
+  a `#triage` link lands on the Desk.
+- **The list holds still while the user reads it.** A refresh changes rows in
+  place (a count, a preview) but inserts, removes and reorders nothing: new
+  arrivals and rows the sorting moved wait behind a pill at the top (*3 new
+  · show*); a row taken away elsewhere (shelved on another device, binned,
+  answered) greys out with a short reason; a row the sorting moved stays put,
+  saying where it now belongs. The pill, or leaving the page and coming back,
+  merges everything; merged rows carry a *new* mark until the next merge. What
+  the user does to a row from here shows at once, and moves that row alone.
+  Section actions act on the snapshot: they send the ids of the rows on
+  screen, never what the section holds by now, and while held-back rows
+  touch the section the button says so (*Bin 14 shown — 2 new not
+  included*). The same holds in the Bin view.
+- **＋** starts a new conversation: *New conversation with Ara* (the thread
+  composer, `conversations.html#new`) and what `GET /chats/compose` offers
+  (*New e-mail*).
+- **Rules** opens the user's standing rules ("bin everything from X") in a
+  panel: `<retinue-chat-rules>`, loaded on demand
+  (`components/chat-rules.js`); where it is not there the panel says *Rules
+  are not available*.
+
+<a id="place-buttons"></a>
+**Desk · Shelf · Bin on every conversation.** Every single conversation view
+carries the same three icon buttons — **Desk**, **Shelf**, **Bin**
+(`components/place-buttons.js`: inline icons, each named by `aria-label` and
+`title`) — whatever place it is in now. The button of the current place is
+marked (`aria-current="true"`, `aria-pressed="true"`) and disabled: it does
+nothing; the other two move it.
+
+| View | Desk | Shelf | Bin |
+|---|---|---|---|
+| A chat's page (`chat.html`), in its header — on a phone on the second row, beside the pane tabs, never in the ⋮ | `POST /chats/<id>/flags {binned: false, archived: false, muted: false}` | `… {archived: true, binned: false}` | `… {binned: true}`, then back to the list (the chat waits in the Bin view, one tap from Restore) |
+| A thread with Ara (the thread bar, in place of the old Archive pill) | `POST /conversations/<id>/flags {archived: false, muted: false, binned: false}` | `POST /conversations/<id>/archive` (`muted` untouched); from the Bin `…/flags {archived: true, binned: false}` | `…/flags {binned: true}`; the host returns to its list |
+| A project's page (under the title) | `POST /projects/place {action: desk}` | `{action: shelve}` | `{action: bin}`; in the Bin **Shred** stands beside them |
+
+What else to know:
+
+- **Binning a starred item unstars it** — a chat as a thread
+  (`chat_state.set_flags`, the thread flags handler): a star is never in the
+  Bin. The Bin button's title says so on a starred one; the list's tray and
+  multi-select still offer no Bin for a starred row, where a slip of the
+  finger would be easier.
+- **A chat waiting on the other side** (whose turn, below) is on the Shelf
+  without being archived. Its Desk button keeps it on the Desk while it
+  waits (`kept` on the chat, a stamp), its answer-by untouched. Shelf puts
+  it back where a waiting chat lives: the keeping ends (`{kept: false}`, and
+  the plain archive does the same on a kept chat), it is not archived, and it
+  comes back at that same answer-by. Only an answer ends the wait; a new
+  message of the user's (from any device) starts a new one; mute and Bin end
+  the keeping and put it away. A starred one stays on the Desk.
+- **A chat's companion thread** goes with its chat (its Bin answers 409):
+  it carries no place buttons, in the chat page's pane as on its own.
+- The chat page's ⋮ keeps *Attention details*, **Mute**, **Spam** (mail
+  only) and, in the Bin, **Shred**; the old Archive switch and the *Bin* /
+  *Restore from Bin* items are gone — the buttons are both. Its dot shows a
+  muted chat.
+- The Projects and Threads lists are unchanged: the Projects page's Shelf
+  rows still follow the Desk's (sorted by title), and the Threads page keeps
+  its Desk / Shelf tabs; neither shares the chat list's sections.
+
+**Whose turn** decides between Desk and Shelf for a read chat:
+one whose newest message is the user's own waits on the other side
+(`waiting`, with `waiting_since`) and is on the Shelf, its row saying since
+when. Under the composer, while the user's message is the newest, the chat
+page offers **Expect an answer within 1 · 4 · 7 days** (`POST
+/chats/<id>/expect {days|null}` sets the chat's `expect_by`; the user's act,
+same origin). An answer ends the wait — it is unread, on the Desk — and
+clears the date, and so does a new message of the user's; a date that passes
+with no answer brings the chat back to the Desk, under *Needs you*, the row
+saying none came (`no_answer`). Brought to the Desk by hand while it waits
+(its Desk button: `{archived: false, kept: true}`), a chat is `kept` there: `waiting` is false, `expect_by` stays,
+and Shelf (`{kept: false}`, or `{archived: true}` on a kept chat) sends it back
+to waiting — shelving never ends a wait.
+`waiting` is a word beside `list_group`, which
+stays `read`; the payload's `waiting` counts them. Not yet: such chats on the
+home list's *Waiting on others*.
+
+**Conversations with Ara are chats** (issue #505, step 4b, first part).
+`GET /chats` lists every dashboard thread of kind `chat` beside the
+messengers' chats: channel `ara` (the mark *A*), id `ara:<thread id>`, its
+title as the name, `href` to its page, and the same places — Desk (unread
+under *Needs you*, read under *With Ara*), Shelf (archived; and waiting
+while Ara's turn runs), Bin — with the same swipes and tray. Nothing moves: the thread stays a thread, and
+`POST /chats/ara:<id>/flags|read|delete` is the thread's own flags, read and
+delete. Edit, cowork and companion threads are hidden (edit and cowork threads are
+listed on `conversations.html?list=edits|cowork`). They are added in the GET handler only
+(`_chats_page_payload`): triage and the attention list, which has threads as
+items of its own, read the messengers' chats alone. The page's mode filter
+is answered per row as for a chat (`in_focus`, "The Chats filter" below):
+the thread as its attention item — its declared spheres, else its
+project's, else the default — against the home's admission rule
+(`_ara_thread_in_focus`), the user's own thread passing while Ara's reply
+lies unread as the home shows it; null where the mode or the item cannot be
+read, so the page then shows the row rather than hides it.
+
+**Conversations about a conversation** (step 4b, second part). A thread has
+companions too, as a chat has: side conversations with Ara about it — "why
+did you propose that?", "why did that take so long?". On a thread's own
+page (`conversations.html#conversation-<id>`) the thread bar's **About this** button shows or hides them beside the thread
+(a second column on a wide screen, the lower part of the page on a phone;
+remembered on the device). The panel is `<retinue-companions>`
+(`components/companions.js`) and works like the chat page's: one open
+conversation, the cross that closes it to its summary line, the list above.
+The thread holds them as a chat's state does (`companion`,
+`companions_closed`); a companion names its thread as `parent`, and its
+turns carry a note with that thread's newest messages and where its turns
+are logged. `GET /conversations/<id>/companion` reads the panel, `POST`
+mints the open one, `…/close` and `…/open {id}` work it (the user's act,
+same origin). One level only; deleting the thread, by hand or by the
+Shredder, deletes them. Underneath, every chat is in one of four groups,
+**Unread · Read · Archived · Bin**, and the gateway says which: every chat in
 `GET /chats` carries `list_group`, `unread` and `inbound_seq` (the count of
-arrivals the summary includes), and the payload `counts` — chats per group,
-for the tabs. (`group` on a chat is the boolean "a group chat", as before.)
+arrivals the summary includes), and the payload `counts` — chats per group
+(the Desk's unread count, the Bin's count). (`group` on a chat is the boolean "a group chat", as before.)
 
-Within each group (starred chats first) the list is ordered by **last
-activity**, newest first: the summary's `active`, the later of the chat's own
+Within each section the list is ordered by **last activity**, newest first
+(on the Desk unread rows first; on the dashboard card starred first): the summary's `active`, the later of the chat's own
 last message — inbound or outbound, the user's or a send of Ara's — and the
 user's exchange with Ara in its companion thread: the user's messages there
 and Ara's replies to them. Ara's unprompted companion turns (the note on an
@@ -1292,11 +1498,12 @@ arrival, a triage follow-up; marked `arrival`) and the thread's opening line
 do not count, so neither a Triage press nor opening the pane reorders the
 list. `last` still says what the row previews and when.
 
-Beside the tabs, **Triage** sorts the *Unread* tab on the user's press into
-action (see Ara), proposed archive and proposed delete, with *Archive all* /
-*Delete all* per section and, where follow-ups are switched on
-(`CHAT_TRIAGE_FOLLOWUPS`, off by default), Ara's note on each action chat
-from a follow-up in its companion — [chat-triage.md](chat-triage.md).
+The **Triage** button runs a sweep now: it sorts every Desk chat (read
+ones too, never a starred one) that has no fresh sorting into the Desk's
+sections. Sweeps also run by themselves — on `CHAT_SWEEP_SCHEDULE`, skipped
+when nothing is new, and after every urgent arrival turn — on the frontier
+tier. How the sorting runs, the follow-ups (`CHAT_TRIAGE_FOLLOWUPS`, off by
+default) and their notes: [chat-triage.md](chat-triage.md), "When it runs".
 
 - A chat is **unread** while its latest inbound message has neither been
   replied to nor marked read, and **read** once it has — by a reply from the
@@ -1319,30 +1526,32 @@ from a follow-up in its companion — [chat-triage.md](chat-triage.md).
   clock). A message is one arrival however often its channel delivers it,
   and one a fast clock stamped a little ahead of the mark that read it stays
   read. An agent's own outbound message changes nothing: it is no reply.
-- On the page's rows a **swipe right marks as read** (on *Unread*), a
-  **swipe left reveals the tray** (on *Unread* and *Read*; however far or
-  fast, a swipe left never archives — Archive is a tap on the tray); on the
-  *Archived* tab a swipe right restores and a swipe left reveals the tray.
-  The tray is the
-  same on every tab and every channel — Star, on *Unread* Mark read, Archive
-  and Mute (on *Archived* Restore and Mute or Unmute), Spam and Delete — with
-  one exception: **Spam** is for mail threads only (a messenger has no junk
-  folder; mute the chat instead). Right-click and the context-menu key open
-  the tray too, so a keyboard reaches what a swipe does.
-- **Delete** takes two taps (the armed button says what the second does:
-  "Delete for good?", "Move mails to Trash?" on mail) and has no Undo. Every
+- On the page's rows a **swipe right marks as read** (an unread row), a
+  **swipe left reveals the tray** (however far or fast, a swipe left never
+  shelves — Shelve is a tap on the tray); on a shelved row a swipe right
+  restores it to the Desk, in the Bin it takes the row out of the Bin. The
+  tray is the same on every row and every channel — Star, on an unread row
+  Mark read, Shelve and Mute (on a shelved row Restore and Mute or Unmute),
+  Spam and Bin; in the Bin Restore and Shred — with one exception: **Spam**
+  is for mail threads only (a messenger has no junk folder; mute the chat
+  instead). Right-click and the context-menu key open the tray too, so a
+  keyboard reaches what a swipe does.
+- **Shred** (the Bin's alone) takes two taps (the armed button says what the
+  second does: "Shred for good?"; on mail the mails move to the Trash) and
+  has no Undo. Every
   other action that takes a chat out of view offers **Undo for 15 s**; Spam
   is deferred — nothing is sent until the window ends, and a page hidden or
   left sends it at once (`keepalive`). A failed action brings the row back
   with the server's own reason.
 - **Multi-select**: a long press starts it (a tap then toggles a row, Space
   on a focused row, Shift-click a range on a wide screen); a bar offers the
-  tab's actions for every selected chat — Spam only when all are mail — with
+  rows' tray actions for every selected chat — Spam only when all are mail — with
   one request per chat, one Undo for the batch, failures counted and each
-  failed row saying why, and a bulk Delete in two taps. Esc, Cancel, the
-  back gesture or a tab switch end it. The triage view selects the same way
-  ([chat-triage.md](chat-triage.md)).
-- **The Chats filter**: under the tabs, one choice of four narrows the tab.
+  failed row saying why, and a bulk Shred in two taps. Esc, Cancel, the back
+  gesture, a switch of view, Shelf or filter end it. While selecting, each
+  Desk section offers *Select all* in place of its own action; a closed
+  section's rows are in no selection.
+- **The filter**: under the search, one choice of four narrows the list.
   **The mode in force** — the choice carries its name, "Chores" or "Focused
   on customers", and is changed on the home, never here — shows the chats
   that mode admits, by the home list's own rule (`attention.admitted`: the
@@ -1357,8 +1566,8 @@ from a follow-up in its companion — [chat-triage.md](chat-triage.md).
   is every chat. `GET /chats` says each per chat (`in_focus`,
   `participated`, `in_contacts`) and names the mode (`focus`); the page
   derives nothing. What to know about it:
-  - a filter never hides unsaid: the line under it counts the chats of the
-    tab it hides, with *Show all*; the tabs' own counts stay unfiltered;
+  - a filter never hides unsaid: the line under it counts the conversations
+    it hides, with *Show all*; the Desk's unread count stays unfiltered;
   - the mode choice is off while the mode admits everything (focus switched
     off on the instance) or is not known, and the list is then unfiltered;
     a mode that admits little (Rest) shows little, and when the schedule
@@ -1368,15 +1577,15 @@ from a follow-up in its companion — [chat-triage.md](chat-triage.md).
     customers* — file the contact, or correct the sphere on the home;
   - participation is what the ledger holds: a mailbox or messenger mirrored
     only from some day on knows nothing of what was written before;
-  - the choice is remembered per device; the dashboard card and the triage
-    view are not filtered.
+  - the choice is remembered per device; the dashboard card and a search
+    are not filtered.
 - **Spam** (`POST /chats/<id>/spam`, mail only) moves the thread's inbound
   mails to the mailbox's Junk folder (`MAIL_JUNK_FOLDER`), and only then mutes
   and archives the chat. Restore or Unmute bring it back like any muted
   chat; the mails stay in Junk — the mailbox follows the chat, never back
   (docs/mail-chats.md).
 - The badge on a row is the number of messages that have arrived since the
-  user last dealt with the chat; the *Unread* tab carries the number of
+  user last dealt with the chat; the *Desk* checkbox carries the number of
   unread chats.
 - *Mark as read* settles the chat's attention item as *Mark handled* does and
   offers **Undo** for a few seconds. The undo
@@ -1406,6 +1615,19 @@ from a follow-up in its companion — [chat-triage.md](chat-triage.md).
 The derivation, the endpoint's request and answer shapes, and what the store
 being away does to the counts are in
 [messenger-chats.md](messenger-chats.md), "Unread · Read · Archived".
+
+**Rules** (issue #505, [chat-rules.md](chat-rules.md)). The user's standing
+"everything from X / with this subject goes to the Shelf / the Bin" is
+`<retinue-chat-rules>` (`components/chat-rules.js`): the list of rules with
+Remove and *Restore what it moved*, and a form that previews (the count, a few
+examples, the conversations with people apart behind *Include them*) before
+it creates. The Conversations page mounts it behind a *Rules* entry, and a
+contact's editor shows the person's rules with *Shelve / Bin everything from
+them*. A rule moves with the user's own flags and notes the move as
+`placed_by_rule` on the chat state. On arrival the rail applies it before the
+delivery gate. `GET /chats/rules`, `POST /chats/rules[/preview]`, `POST
+/chats/rules/<id>/delete|restore` (the user's act: same-origin, through the
+reverse proxy), and `scripts/chat-rules.py` for Ara on the user's word.
 
 ## Mail threads as chats
 
@@ -1918,7 +2140,7 @@ adopts). What the web gateway does with the event, by who sent the mail:
   gate; **archiving the thread** with `scripts/chat-flags.py`; and, last,
   the verdict (`scripts/chat-verdict.py`). Nothing deletes or pays.
 - **`POST /internal/chats/<id>/flags`** — body `{archived?, muted?,
-  starred?}`, token-gated like the internal draft
+  starred?, binned?}`, token-gated like the internal draft
   (`X-Conversation-Backend-Token`) — is the user's `POST /chats/<id>/flags`
   by another door: one function sets the flags for both
   (`_set_chat_flags`), so muting archives, archiving settles the attention
@@ -1926,7 +2148,9 @@ adopts). What the web gateway does with the event, by who sent the mail:
   queue of owed calls. `scripts/chat-flags.py --chat <id> --archive |
   --unarchive | --mute | --unmute` is its CLI (`--star` / `--unstar` only on
   the user's word, as for a thread). There is no delete: erasing a chat is
-  the user's own act. A merged thread's id answers `410` here as everywhere
+  the user's own act. `binned: true` is taken only with a valid user-turn
+  proof (`X-User-Turn`, below) and refused `403` otherwise, whoever calls:
+  binning is the user's act, and the Shredder erases the Bin. A merged thread's id answers `410` here as everywhere
   — unless a running turn answers to it (below).
 - **Who is asking** is the web gateway's to decide, not the turn's
   cooperation. It hands each arrival turn's session a token of its own
@@ -2435,7 +2659,7 @@ asks for that" — with the gateway's sentence as one bounded line, and the
 thread is badged and woken as for a failure, since the user has not seen
 the end of it.
 
-**A new mail.** `GET /chats/compose` answers what the ＋ of the Chats page
+**A new mail.** `GET /chats/compose` answers what the ＋ of the Conversations page
 can offer: `{"channels": [{"channel": "email", "label": "E-mail",
 "accounts": ["me@example.org"]}]}` — a channel for each whose gateway takes a
 new conversation (today e-mail), with the mailboxes whose gateway is up; no
@@ -2531,7 +2755,7 @@ existed. The opt-out is the separate **`muted`** flag: a muted thread stays
 where it is, however much arrives. These are the chats' flags, with the
 chats' words:
 
-- **Archive** — the thread bar's button and the Threads page's swipe right
+- **Archive** — the thread bar's **Shelf** button and the Conversations page's tray
   (`POST /conversations/<id>/archive`, or `…/flags` `{archived: true}`): out of
   the list until something new is filed into it. `muted` is untouched.
 - **Mute** — the tray's (`…/flags` `{archived: true, muted: true}`): out of the
@@ -2540,16 +2764,43 @@ chats' words:
   tray sends both.
 - **Unmute** — the next message brings the thread back; until then it stays
   archived.
-- **Restore** — the swipe right on the Archived tab, the tray's, and the
-  thread bar's *Unarchive* alike: back in the list, and `muted` cleared, so
-  the ways back in never disagree.
+- **Restore** — the swipe right on a shelved row, the tray's, and the
+  thread bar's **Desk** button alike: back in the list, and `muted` cleared
+  (the Desk button also takes it out of the Bin), so the ways back in never
+  disagree.
 - **Star** (`starred`) — the user's mark: the thread sorts above the rest of
   whichever list it is in (Active, Archived, Edits, Cowork, the project
   page's), each group still newest first. It is independent of everything
   else — archive, mute, restore and a wake all leave it — and it is no
   attention signal: no importance, no delivery, nothing on the home. Chats
   carry the same flag (`POST /chats/<id>/flags`).
-- **Delete** — the Archived tab's tray, two taps, no Undo
+- **Bin** (`…/flags` `{binned: true}`; issue #505) — the tray's, on the
+  Desk and the Shelf, never for
+  a starred thread nor a chat's companion (409: it goes with its chat).
+  Binning archives and unstars and stamps `binned_at`; the thread is kept
+  whole under the **Bin** tab (`GET /conversations?bin=1`, each with its
+  `shred_at`), and off the Archived one. For `THREAD_BIN_OPEN_HOURS`
+  (default 6) an agent may still write into it — the reply to what the user
+  asked just before binning it ("cancel the subscription" — "done, mail
+  sent") — and the thread stays in the Bin. After that the thread is closed
+  to agents: an append, a flag change or a keyed open answers **409**
+  `{closed: true}` and writes nothing (`conversation-push.py` exits 4, the
+  monitors' notifier treats it as deleted), so news on the subject — the
+  mail saying the cancellation did not go through — arrives in a new thread
+  rather than unseen in the Bin. The user writing in it takes it out, onto
+  the Shelf. **Restore**
+  (`{binned: false, archived: false}`, the swipe right there) takes it back.
+  After `CHAT_BIN_DAYS` (default 30; `0` keeps it for good) the Shredder
+  (`_bin_shred_due`, on the attention tick) erases it as **Delete** does.
+  There is no agent path: the agent flags endpoint takes no `binned`, and
+  refuses to un-archive a binned thread (409 `closed`). Since the Bin ends in
+  an erase, `binned` (either way) takes the delete's gates: same origin, and
+  only through the reverse proxy (403 otherwise) — on `…/flags` and on the
+  thread's row on the Chats page (`/chats/ara:<id>/flags`) alike. Every write
+  to `/conversations/<id>/flags` is same-origin only. The Chats-page row speaks
+  the chats' flags: there a **Mute** sent alone archives too, as a messenger
+  chat's does.
+- **Delete** — the Bin's **Shred**, two taps, no Undo
   (`POST /conversations/<id>/delete`): the thread's messages, attachments,
   attention state and every Claude session it used are erased; a turn still
   running cannot write any of it back. Its idempotency-key bindings are the
@@ -2647,6 +2898,115 @@ visible thread whose engage prompt points Ara at the project file. The link
 runs both ways: such a thread carries an "About: <project>" chip back to the
 project page, and the project page lists the project's threads (open ones
 first, archived folded) so an ongoing discussion is picked up, not restarted.
+
+**A project in the Bin** (issue #505). The page's place line offers **Bin**: a
+project superseded by another, or otherwise of no use any more, would only
+confuse on the Shelf. `POST /projects/place` `{id, action: bin|unbin|shred}`
+— the user's act, same origin and through the reverse proxy only — writes
+`binned_at` into the frontmatter (`kb:binnedAt` in the store) or removes it,
+through the editor's own write and commit. A binned project is off the
+projects card and the attention list and out of both project sweeps
+(`agent-self-review`, `recurring-projects`); its page says since when and
+offers **Restore** and **Shred** (two taps). Shred deletes the file with a
+commit — its content stays in the chamber's git history — and the Shredder
+does the same after `CHAT_BIN_DAYS`. Only a project in the Bin is shredded,
+by the file's own `binned_at` (409 otherwise): the store lags a write by
+seconds, so the Shredder takes its binned projects from the store only as
+candidates, and one restored — or binned anew — since it last looked is
+left alone. Ara may propose binning a project; the press is the user's.
+
+### Desk, Shelf and Bin
+
+Projects have the places conversations have (issue #505), read from the
+frontmatter they already carry, so no project file is rewritten for them
+(`scripts/project_places.py`, `place_of`; the file is read, not the store,
+so a move shows at once and whatever a chamber's converter maps):
+
+| Frontmatter | Place | Shelf reason |
+|---|---|---|
+| `binned_at` | Bin | — |
+| `resolved: true` or `status: done` | Shelf | done (kept for reference) |
+| `paused: true` | Shelf | paused, until `next_due` / `expected_by` less `remind_before` |
+| `shelved_at` (the user's **Shelve**) | Shelf | shelved, until taken back or its date comes |
+| `current_actor` someone else | Shelf | waiting, until `expected_by` has passed |
+| `current_actor` the owner or an AI agent (or none) | Desk | — |
+
+The checks run in that order. **Shelved** is the user's own act: it holds a
+project that would otherwise be on the Desk until the user takes it back,
+or until its date comes — `next_due` for a cadence, else `expected_by` less
+`remind_before`, the dates `recurring-projects` wakes a paused project by
+(a date already past when the project was shelved waits for the due date
+itself, or with that gone too, for the user). On that date
+`recurring-projects` clears `shelved_at`; the dashboard reads the same
+rule meanwhile. `agent-self-review` leaves a shelved project alone while
+it is shelved, as it does a binned one: the user parked it. Agents never
+shelve or bin a project themselves.
+
+- `GET /projects` keeps the card's shape (`mine`, `waiting`) and adds to
+  each item `place` (`desk` | `shelf`), `shelf_reason` (`waiting` |
+  `paused` | `done` | `shelved`), `until` (the day it returns by itself,
+  or null), `actor_kind` (`owner` | `agent` | `other` | `none`) and an
+  agent's `bin_proposal`. The card ignores them: the home page and the
+  attention list look and behave as before. `?shelf=1` adds `shelf` (the
+  paused and done projects the card's query leaves out), `?bin=1` adds
+  `bin` (binned ones, with `binned_at` and `shred_at`).
+- `GET /projects/item` adds `place` (the same fields, and `waitingOn`).
+- `POST /projects/place` takes, besides `bin`, `unbin` and `shred`:
+  **`shelve`** (writes `shelved_at`, takes the project out of the Bin) and
+  **`desk`** — whatever holds the project on the Shelf ends: `shelved_at`
+  and `binned_at` go, a rest ends (`paused: false`), a done project reopens
+  (`resolved: false`, `status: active`), and one still waiting on someone
+  else becomes the owner's move (`current_actor` the owner's slug; 409 when
+  `RETINUE_OWNER_ACTOR` is not set). **`keep`** answers an agent's Bin
+  proposal by dropping it; binning settles it too. Every answer carries
+  the new place and `previous` — the values the change replaced — which
+  **`undo`** `{fields}` writes back (only place fields, one line each;
+  quoted where a plain YAML scalar would not read back as the same text,
+  `project_places.yaml_scalar`). The user's act like the rest: same origin,
+  through the reverse proxy only.
+
+**The Projects page** (`projects.html`, `projects.js` with `full`) is one
+list: the Desk always — the owner's move first, then an agent's — and a
+**Shelf** checkbox, remembered per device (`retinue.view.projects-shelf`),
+that mixes the Shelf in, subdued, each row with its reason (*Waiting on
+Anna until 3 Jan*, *Paused until 1 Feb*, *Done*, *Shelved*). The **Bin**
+button lists the Bin, each row with **Restore** and **Shred** (two taps; the
+armed button says the content stays in the chamber's git history). Rows
+swipe like the Conversations list (`swipe-rows.js`): right shelves a Desk
+row or takes a Shelf row back to the Desk, left bins it — all the way, or
+the tray — and in the Bin, right restores. Each move offers Undo.
+
+**The project page** says where the project is, under its title — *On the
+Desk*, *On the Shelf — waiting on Anna until 3 Jan*, *In the Bin since …* —
+with the three place buttons every conversation carries (Desk · Shelf · Bin,
+the current one marked and off; "Desk · Shelf · Bin on every conversation")
+and, in the Bin, Shred.
+
+**Bin proposals.** An agent that finds a project has lost its use —
+superseded by another project, or obsolete (its goal dropped or moot) —
+proposes the Bin by editing the project file's frontmatter, flat keys
+only:
+
+```yaml
+bin_proposed: superseded          # or: obsolete
+superseded_by: roof-repair-2027   # the successor, for a superseded one
+bin_proposed_note: Everything still open moved to the successor.
+bin_proposed_at: 2026-12-18
+bin_proposed_by: ara              # the proposing agent's basename
+```
+
+A superseded project's successor takes over whatever is still worth
+keeping first. A project that was simply done stays on the Shelf, not in
+the Bin: its record is the value. The project page shows the proposal with
+**Bin it** and **Keep it** (Keep removes the keys; `superseded_by` stays,
+it is a fact). The agent never bins.
+
+**Shredding a project others link to.** Before the file is deleted, every
+project that names it — `superseded_by`, or a wiki link `[[…]]` to its id,
+file name or (for `<dir>/overview.md`) directory — gets a dated line on its
+`## Log` (the section is added when missing), saying the project was
+shredded and where its content survives (the chamber's git history), and
+is committed with the shred. The answer lists them (`noted`).
 
 ## The life store page (`/sparql`)
 
@@ -2878,7 +3238,14 @@ fan, an engine), not a voice — a gain control can squeeze speech above the
 threshold with no dip, but a voice still swings: the floor jumps to it, and
 if it was all the take had heard, the take goes back to waiting. Only a take
 that ends on a pause after speech is transcribed and sent, on the same path
-as ➤; the loop waits for the answer, and repeats. Every other end goes to the
+as ➤ — without that pause: the recorder's slices that arrived more than
+`TAIL_KEEP_MS` (600 ms) after the last voiced frame are left out of the upload
+(`keepThrough`), since trailing silence is where Whisper makes text up (a
+subtitle-style line, or an echo of the last words). The cut is skipped (the take
+uploads whole) when the recorder delivered its slices irregularly — a gap
+over two timeslices before the cut — since a late slice holds older audio
+than its arrival time says, and cutting by it could clip the last word. Takes ended any other way
+upload whole; the loop waits for the answer, and repeats. Every other end goes to the
 draft for review, never out — and the two are told apart by ear: a soft
 low gong once a take's send went through (one whose send turns back, its
 transcript left in the box, gets the whistle instead), a
@@ -3208,6 +3575,42 @@ It is **one tool-less model call**, like the transcript cleanup: no thread,
 no session kept (`--no-session-persistence`), no tools or MCP servers, the
 allowlisted session environment, run away from `/workspace`; the dictation
 vocabulary rides along so names come out spelled right.
+
+**The field's text rides along.** The keyboard also sends what is already in
+the app's field — the selection there if there is one (`"field_scope":
+"selection"`), else the whole field (`"all"`), as `"field"` (at most 20 000
+characters; a field it cannot read in full is not sent). The draft can then be
+an instruction about that text: "delete the last two words", "fix the typos",
+"more formal". The model starts its reply with a line `[replace]` or
+`[insert]`, which the gateway strips and returns as `"mode"`: on `replace`
+the keyboard selects the text it sent (the whole field, or the selection kept
+as it was) so *Type it in* overwrites it; on `insert` — and whenever no field
+was sent or the line is missing — it types at the cursor as before. The field's
+text reaches the model only on Process, like the draft.
+
+**Where the text goes.** The keyboard also sends `"target"`: `{"app"`
+(the app's name as the phone shows it), `"package"`, `"field_hint"` (the
+field's label or placeholder, e.g. "Title"), `"field_kind"` (`text`,
+`email`, `message`, `search`, `url`, …)`}`, every member optional, each cut to
+200 characters. It is context for the model (a calendar title is short and
+has no greeting, a chat message reads like one), never an instruction; a
+target that is not an object of strings is refused (400).
+
+**What the model knows of the user**, beyond the draft, the field and the
+target — still no tools, so nothing it reads can make it act:
+
+- **Names.** The dictation vocabulary (`scripts/dictation_vocabulary.py`),
+  whose people come VIP first, then by their contact's importance prior, then
+  alphabetically, so a frequent correspondent is never cut off by the list's
+  cap. A word a letter off a listed name is that name.
+- **Standing writing rules.** Live memories of relevance 1.0 tagged one of
+  `KEYBOARD_STYLE_TAGS` (comma-separated, default `style`; empty for none),
+  read with `memory.py recall`, at most 20, cached five minutes. A failing
+  read costs only the rules.
+- **Corrections.** The prompt tells the model that a draft may correct its
+  previous result ("X is the name", "no, I meant …"): the correction is
+  applied to the text before it and dropped, never typed in. Process keeps no
+  history, so the user leaves the result in the draft and talks to it.
 
 **Its model** is chosen on Settings › Instance › *Ara keyboard*
 (`GET`/`POST /keyboard/settings`, `{"process_model"}`, stored in

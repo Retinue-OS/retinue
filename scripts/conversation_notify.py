@@ -61,6 +61,17 @@ class ConversationNotifier:
                 print(f"{self.log_prefix} the user deleted that thread; nothing written",
                       flush=True)
                 return {"deleted": True}
+            if exc.code == 409:
+                try:
+                    closed = json.loads(exc.read().decode("utf-8") or "{}").get("closed") is True
+                except (ValueError, OSError):
+                    closed = False
+                if closed:
+                    # The user binned the thread (issue #505): like a deleted
+                    # one, it takes no more news — the caller opens anew.
+                    print(f"{self.log_prefix} the user binned that thread; nothing written",
+                          flush=True)
+                    return {"deleted": True}
             if exc.code == 404 and missing is not None:
                 print(f"{self.log_prefix} that thread is gone; nothing written", flush=True)
                 return dict(missing)

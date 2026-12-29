@@ -515,6 +515,7 @@ _conn: dict = {
     "client_outdated": False,  # WhatsApp refused this bridge version (405)
     "error": None,
     "last_change": None,
+    "down_since": None,   # when `connected` last went False (None while up)
     "iq_ok": None,        # last IQ probe verdict (None until the first probe)
     "iq_error": None,
     "iq_fails": 0,        # consecutive failed probes
@@ -545,6 +546,16 @@ WHATSAPP_IQ_RECONNECT_BACKOFF = float(os.environ.get("WHATSAPP_IQ_RECONNECT_BACK
 # on the already-dead socket fires no event and connect() never returns, so the
 # outer loop in main() never reconnects — only a process restart recovers.
 WHATSAPP_IQ_EXIT_AFTER = int(os.environ.get("WHATSAPP_IQ_EXIT_AFTER", "") or "2")
+# Seconds a linked session may stay disconnected before the gateway exits so
+# the container restart policy starts a fresh process (0 disables). This covers
+# the case the IQ wedge logic cannot see: once the link is reported down the
+# probe loop stops probing, so if the link does not come back by itself (seen
+# after a DNS blip; the cause is still open, issue #378), the gateway stays down
+# until someone restarts it by hand. Not applied while pairing, after a logout,
+# or to a 405 (client outdated), where a restart cannot help.
+WHATSAPP_LINK_DOWN_EXIT = float(os.environ.get("WHATSAPP_LINK_DOWN_EXIT", "") or "900")
+# How often the link watchdog checks the connection state.
+WHATSAPP_LINK_WATCHDOG_SECONDS = float(os.environ.get("WHATSAPP_LINK_WATCHDOG_SECONDS", "") or "30")
 # Outbound usync/device-list failures (issue #120): how many extra attempts a
 # send gets after the candidate JIDs are exhausted, and the pause before each.
 WHATSAPP_SEND_USYNC_RETRIES = int(os.environ.get("WHATSAPP_SEND_USYNC_RETRIES", "") or "1")
@@ -557,8 +568,14 @@ WHATSAPP_RECIPIENT_LOOKUP_TTL = float(os.environ.get("WHATSAPP_RECIPIENT_LOOKUP_
 
 def _set_conn(**changes) -> None:
     with _CONN_LOCK:
+        now = time.time()
+        if "connected" in changes:
+            if changes["connected"]:
+                _conn["down_since"] = None
+            elif _conn["down_since"] is None:
+                _conn["down_since"] = now
         _conn.update(changes)
-        _conn["last_change"] = time.time()
+        _conn["last_change"] = now
 
 
 def _note_recipient_lookup(ok: bool, error: str | None = None) -> None:
@@ -1648,6 +1665,44 @@ def _maybe_iq_reconnect() -> None:
         client.disconnect()
     except Exception as exc:  # noqa: BLE001
         print(f"[whatsapp-gateway] disconnect for IQ recovery failed: {exc}", flush=True)
+
+
+def _link_overdue_locked(now: float | None = None) -> float | None:
+    """Seconds a once-linked session has been disconnected, if that is longer
+    than WHATSAPP_LINK_DOWN_EXIT and a restart can help; else None. The caller
+    holds _CONN_LOCK."""
+    if WHATSAPP_LINK_DOWN_EXIT <= 0:
+        return None
+    if (_conn["connected"] or _conn["linked"] is not True or _conn["logged_out"]
+            or _conn["pairing"] or _conn["client_outdated"]):
+        return None
+    since = _conn["down_since"]
+    if since is None:
+        return None
+    down_for = (now if now is not None else time.time()) - since
+    return down_for if down_for >= WHATSAPP_LINK_DOWN_EXIT else None
+
+
+def _link_down_too_long(now: float | None = None) -> bool:
+    """True when the link watchdog would exit the process."""
+    with _CONN_LOCK:
+        return _link_overdue_locked(now) is not None
+
+
+def _link_watchdog_loop() -> None:
+    while True:
+        time.sleep(WHATSAPP_LINK_WATCHDOG_SECONDS)
+        # Decide and exit under one lock: a reconnect recorded in between would
+        # clear down_since, and the process would exit on a link that is back.
+        with _CONN_LOCK:
+            down_for = _link_overdue_locked()
+            if down_for is None:
+                continue
+            print(f"[whatsapp-gateway] disconnected for {int(down_for)}s with no "
+                  f"reconnect ({_conn['error'] or 'no error recorded'}) — exiting so the "
+                  "container restarts with a fresh connection", flush=True)
+            _exit_process(1)
+            return
 
 
 def _iq_probe_loop() -> None:
@@ -3083,6 +3138,8 @@ def main() -> None:
     threading.Thread(target=_serve_http, name="push-http", daemon=True).start()
     if WHATSAPP_IQ_PROBE_SECONDS > 0:
         threading.Thread(target=_iq_probe_loop, name="iq-probe", daemon=True).start()
+    if WHATSAPP_LINK_DOWN_EXIT > 0:
+        threading.Thread(target=_link_watchdog_loop, name="link-watchdog", daemon=True).start()
     # The bridge owns the main thread (its event loop blocks). If it ever returns
     # or raises, exit non-zero so the container is restarted by Compose.
     while True:
