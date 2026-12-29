@@ -266,6 +266,13 @@ generate_chamber_instructions() {
 generate_chamber_instructions
 echo "[chamber] Generated chamber-instructions.md ($(grep -c '^<!-- from ' "$CHAMBER_INSTRUCTIONS" 2>/dev/null || echo 0) chamber instruction file(s))."
 
+# ── Install the project converter at the chambers root ──────────────
+# One project format for every chamber (docs/projects.md), one converter:
+# scripts/md2ttl.py, copied to chambers/.qlever/ so qlever-dir's nearest-config
+# lookup hands every chamber's Markdown to it. Write-if-changed.
+python3 /workspace/scripts/emit-project-converter.py || \
+  echo "[plugin] warning: project converter install failed (non-fatal)"
+
 # ── Emit the conversation-model list into the life store ────────────
 # The dashboard's per-conversation model picker reads its options from the
 # hand-editable JSON-LD at config/conversation-models.jsonld (the gateway loads

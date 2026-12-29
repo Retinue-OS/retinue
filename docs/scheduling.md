@@ -300,8 +300,9 @@ when the container was down on the day. When a project carries both a cadence
 and an `expected_by`, the cadence wins: the deadline is then the end of the
 whole standing arrangement, not the next occurrence.
 
-For the store to carry these, the chamber's Markdown→triples converter must map
-`recurring`/`next_due`/`expected_by` (in `md2ttl.py`'s scalar table);
+The store carries these through the project converter, which maps
+`recurring`/`next_due`/`expected_by` (in `md2ttl.py`'s scalar table,
+`docs/projects.md`);
 `remind_before` need not be mapped, since it is read from the file. `due_day`
 need not be mapped either: unlike `remind_before` it is never read back by any
 code, from the store or the file — it is a plain annotation in the frontmatter
@@ -333,8 +334,8 @@ the same as a paused one's — `next_due` for a cadence, else `expected_by` less
 `remind_before` (`project_places.shelf_return`) — and on it this job clears
 `shelved_at` and nothing else: no reminder thread, since a shelved project
 never left the attention list, where that date is its deadline already. The
-gate finds such projects through `kb:shelvedAt` (mapped by the reference
-`md2ttl.py`); a chamber whose converter does not map it has its shelved
+gate finds such projects through `kb:shelvedAt` (mapped by the project
+converter, `md2ttl.py`); a chamber whose own converter does not map it has its shelved
 projects come back by the dashboard's reading of the same rule, with
 `shelved_at` left in the file until the user moves it. Waking a paused project
 also ends a shelving made meanwhile. Dashboard places: `docs/dashboard.md`,
