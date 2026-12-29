@@ -172,6 +172,26 @@ def test_software_names_reach_the_decoder():
     assert "Quillbase" in names, names[-5:]
 
 
+def test_coined_names_keep_their_digits():
+    """Software names carry digits; a run that starts with a letter keeps them
+    (and they count toward its length), a bare number is still dropped."""
+    dv = _load_vocabulary()
+    assert dv._words("Log4j") == ["Log4j"]
+    assert dv._words("Neo4j Qwen3") == ["Neo4j", "Qwen3"]
+    assert dv._words("n8n k3s") == ["n8n", "k3s"]
+    assert dv._words("Room 101") == ["Room"]
+
+
+def test_absent_ranks_hand_their_share_on():
+    """A store holding only rank-4 names gets the whole window, not rank 4's
+    tenth: the shares of the absent ranks carry forward."""
+    dv = _load_vocabulary()
+    rows = [(4, f"Soft{a}{b}ware") for a in "abcdefghijklmnopqrstuvwxyz"
+            for b in "abcdefghijklmnopqrstuvwxyz"]
+    hot = dv.hotword_string(rows, 600)
+    assert len(hot) > 500, len(hot)
+
+
 def test_name_limit_caps_the_query_result():
     dv = _load_vocabulary({"DICTATION_NAME_LIMIT": "3"})
     dv._bindings = lambda q: _bindings(*[f"Name{i}" for i in range(50)])
@@ -454,6 +474,8 @@ def main():
     test_a_large_store_does_not_starve_the_lower_ranks()
     test_name_limit_hands_unused_rank_shares_to_the_rest()
     test_software_names_reach_the_decoder()
+    test_coined_names_keep_their_digits()
+    test_absent_ranks_hand_their_share_on()
     test_name_query_covers_foaf_contacts()
     test_endpoint_comes_from_the_environment()
     test_decode_uses_the_stores_hotwords_vad_and_no_conditioning()

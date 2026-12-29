@@ -122,6 +122,10 @@ def _words(name: str) -> list[str]:
     numbers, punctuation and honorific stops ("Dr.") left behind. Whisper
     matches hotwords as words, so word pieces are the right unit.
 
+    Digits inside a run that starts with a letter stay in it and count toward
+    its length, so coined names keep their shape ("Log4j", "Qwen3", "n8n",
+    "k3s"); a number on its own is still left behind.
+
     A run needs three letters, or two when it is Han, Kana or Hangul. Combining
     marks belong to the run but do not count as letters: the vowel signs of
     Devanagari or Thai (हिन्दी, สวัสดี) and a decomposed accent are marks, and
@@ -133,12 +137,14 @@ def _words(name: str) -> list[str]:
     def flush() -> None:
         word = "".join(run)
         run.clear()
-        letters = sum(unicodedata.category(c).startswith("L") for c in word)
+        letters = sum(unicodedata.category(c).startswith("L")
+                      or unicodedata.category(c) == "Nd" for c in word)
         if letters >= (2 if _IDEOGRAPHIC_RE.search(word) else 3):
             words.append(word)
 
     for char in name:
-        if unicodedata.category(char)[0] in "LM":
+        cat = unicodedata.category(char)
+        if cat[0] in "LM" or (cat == "Nd" and run):
             run.append(char)
         elif run:
             flush()
@@ -175,7 +181,10 @@ def hotword_string(ranked: list[tuple[int, str]], max_chars: int = HOTWORD_CHARS
     seen: set[str] = set()
     used = 0
     budget = 0
-    for rank in sorted({rank for rank, _ in ranked}):
+    # Every rank with a share counts, present or not: a share an absent rank
+    # leaves unused carries forward like any other (a store of software names
+    # alone must not be held to rank 4's tenth of the window).
+    for rank in sorted(set(HOTWORD_SHARES) | {rank for rank, _ in ranked}):
         share = HOTWORD_SHARES.get(rank, 0.0)
         budget = min(max_chars, budget + round(share * max_chars))
         for word in (w for r, name in ranked if r == rank
