@@ -56,6 +56,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -87,14 +88,28 @@ def log_section(log_text: str) -> str:
     lines = log_text.replace("\r\n", "\n").split("\n")
     while lines and not lines[0].strip():
         lines.pop(0)
-    if lines and re.match(r"^#\s", lines[0]):
+    # Only a title is dropped (`# Log`, `# Log — demo`); a first heading that
+    # is an entry (`# 2026-12-01`) is kept.
+    if lines and re.match(r"^#\s+log\b", lines[0], re.I):
         lines.pop(0)
+    # Demote so the highest remaining heading becomes `###`: an entry that
+    # came out as `##` would end the `## Log` section, and the dashboard's
+    # log writer would append above the old entries.
+    levels, fence = [], False
+    for line in lines:
+        if line.lstrip().startswith(("```", "~~~")):
+            fence = not fence
+        m = re.match(r"^(#{1,6})\s", line)
+        if not fence and m:
+            levels.append(len(m.group(1)))
+    shift = 3 - min(levels) if levels else 0
     out, fence = [], False
     for line in lines:
         if line.lstrip().startswith(("```", "~~~")):
             fence = not fence
-        if not fence and re.match(r"^#{1,5}\s", line):
-            line = "#" + line
+        m = re.match(r"^(#{1,6})(\s.*)$", line)
+        if not fence and m and shift > 0:
+            line = "#" * min(6, len(m.group(1)) + shift) + m.group(2)
         out.append(line)
     body = "\n".join(out).strip("\n")
     return "## Log\n\n" + body + "\n" if body else ""
@@ -110,38 +125,93 @@ def merge(overview: str, log_text: str | None) -> str:
     return out + ("\n" + section if section else "")
 
 
-def md_converter(qlever_dir: Path) -> Path | None:
-    """The script of the `md` converter declared in ``qlever_dir``, if any."""
+def _mapping(qlever_dir: Path) -> dict:
     try:
         mapping = json.loads((qlever_dir / "converters.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
-    cmd = mapping.get("md") or mapping.get(".md")
-    return qlever_dir / cmd.split()[0] if cmd else None
+        return {}
+    return mapping if isinstance(mapping, dict) else {}
 
 
-def converter_extra(qlever_dir: Path, scope: Path) -> list[Path]:
-    """The Markdown files under ``scope`` the chamber's `md` converter turns
-    into triples while the framework's converter does not — what would leave
-    the store if it were removed. Found by running both, not by reading the
-    script: a converter's kinds are whatever it emits."""
-    script = md_converter(qlever_dir)
-    if script is None:
-        return []
+def _md_command(qlever_dir: Path) -> list[str] | None:
+    cmd = _mapping(qlever_dir).get("md") or _mapping(qlever_dir).get(".md")
+    return shlex.split(cmd) if isinstance(cmd, str) and cmd.strip() else None
+
+
+def md_converter(qlever_dir: Path) -> Path | None:
+    """The script of the `md` converter declared in ``qlever_dir``, if any."""
+    cmd = _md_command(qlever_dir)
+    return qlever_dir / cmd[0] if cmd else None
+
+
+def _argv(qlever_dir: Path, cmd: list[str], path: Path) -> list[str]:
+    """The declared command with its arguments, run the way qlever-dir runs
+    it (`<converter> <input-file>`): an executable directly, a Python script
+    without the executable bit through this interpreter."""
+    script = qlever_dir / cmd[0]
+    head = [str(script)]
+    if not os.access(script, os.X_OK):
+        head = [sys.executable, str(script)] if script.suffix == ".py" else ["sh", str(script)]
+    return head + cmd[1:] + [str(path)]
+
+
+def _predicates(turtle: str, path: Path) -> set[str]:
+    import rdflib  # noqa: PLC0415 - only the migration's converter check needs it
+    g = rdflib.Graph()
+    g.parse(data=turtle, format="turtle", publicID=path.as_uri())
+    return {str(p) for p in g.predicates()}
+
+
+def converter_extra(qlever_dir: Path, scope: Path) -> tuple[list[Path], list[str]]:
+    """(the Markdown files under ``scope`` the chamber's `md` converter turns
+    into triples while the framework's converter does not, problems) — what
+    would leave the store if it were removed. Found by running both, not by
+    reading the script: a converter's kinds are whatever it emits. A file
+    both convert counts as extra when the chamber's converter states a
+    predicate the framework's does not (a `budget`, say). A run that fails, or
+    output that does not parse, is a problem: the converter is then kept,
+    never judged by an empty stdout."""
+    cmd = _md_command(qlever_dir)
+    if cmd is None:
+        return [], []
     ours = Path(__file__).resolve().parent / "md2ttl.py"
-    extra = []
+    extra: list[Path] = []
+    problems: list[str] = []
     for path in sorted(scope.rglob("*.md")):
         if _SKIP_DIRS & set(path.relative_to(scope).parts):
             continue
-        theirs = subprocess.run([sys.executable, str(script), str(path)],
-                                capture_output=True, text=True)
+        try:
+            theirs = subprocess.run(_argv(qlever_dir, cmd, path),
+                                    capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            problems.append(f"{path.name}: {exc}")
+            continue
+        if theirs.returncode != 0:
+            err = (theirs.stderr.strip().splitlines() or ["no message"])[-1]
+            problems.append(f"{path.name}: exit {theirs.returncode} ({err})")
+            continue
         if not theirs.stdout.strip():
             continue
         mine = subprocess.run([sys.executable, str(ours), str(path)],
-                              capture_output=True, text=True)
+                              capture_output=True, text=True, timeout=60)
         if not mine.stdout.strip():
             extra.append(path)
-    return extra
+            continue
+        try:
+            stated = _predicates(theirs.stdout, path)
+        except Exception:  # noqa: BLE001 - rapper rejects it the same way
+            continue  # never reached the store: nothing to lose
+        try:
+            lost = stated - _predicates(mine.stdout, path) - DELIBERATELY_DROPPED
+        except Exception as exc:  # noqa: BLE001 - ours must parse
+            problems.append(f"{path.name}: the framework's output does not parse ({exc})")
+            continue
+        if lost:
+            # Not something narrowing can fix: the file is one the
+            # framework's converter takes too, so it must decide by hand.
+            problems.append(f"{path.relative_to(scope)}: only the chamber's converter states "
+                            + ", ".join(sorted(lost)))
+    return extra, problems
 
 
 def dirty(chamber: Path, *paths: Path) -> list[str]:
@@ -151,6 +221,10 @@ def dirty(chamber: Path, *paths: Path) -> list[str]:
                          capture_output=True, text=True)
     return [x for x in out.stdout.splitlines() if x.strip()]
 
+
+# Predicates the framework's converter leaves out on purpose (md2ttl.py says
+# why); a chamber converter stating them is no reason to keep it.
+DELIBERATELY_DROPPED = {"https://w3id.org/retinue/kb#dueDay"}
 
 _LINK_RE = re.compile(r"(\]\()([^)\s]+)(\))")
 
@@ -186,6 +260,12 @@ def find_legacy(chamber: Path) -> tuple[list[Path], list[Path]]:
     for path in sorted(chamber.rglob("overview.md")):
         if _SKIP_DIRS & set(path.relative_to(chamber).parts):
             continue
+        if "projects" in path.relative_to(chamber).parts[:-2] and \
+                path.parent.parent.name != "projects":
+            if migrate_frontmatter(path.read_text(encoding="utf-8"), "project") is not None:
+                print(f"  NOTE {path.relative_to(chamber)}: a grouped legacy project — "
+                      "not migrated; move it by hand")
+            continue
         if path.parent.parent.name == "projects":
             text = path.read_text(encoding="utf-8")
             if migrate_frontmatter(text, "project") is not None:
@@ -218,6 +298,7 @@ def plan_and_apply(chamber: Path, apply: bool) -> int:
     #    move cleanly (target taken, a ## Log already there, uncommitted or
     #    untracked files a half-done git mv / git rm would strand).
     moves = []  # (dir, overview, target, log or None, new content, rest)
+    skipped: list[Path] = []
     for overview in projects:
         d = overview.parent
         target = d.parent / f"{d.name}.md"
@@ -236,8 +317,13 @@ def plan_and_apply(chamber: Path, apply: bool) -> int:
                 reason = str(exc)
         if reason:
             print(f"  SKIP {d.relative_to(chamber)}: {reason}")
+            skipped.append(d.resolve())
             problems += 1
             continue
+        slug = re.search(r"^id:\s*['\"]?([^'\"\n]+?)['\"]?\s*$", content, re.M)
+        if slug and slug.group(1) != d.name:
+            print(f"  NOTE {d.relative_to(chamber)}: its id is {slug.group(1)!r}; the file is "
+                  f"named after the folder — rename both by hand if that matters")
         rest = sorted(p.name for p in d.iterdir() if p.name not in ("overview.md", "log.md"))
         moves.append((d, overview, target, log if log.exists() else None, content, rest))
         keep = f"; keeps {d.name}/ for {', '.join(rest)}" if rest else ""
@@ -261,6 +347,8 @@ def plan_and_apply(chamber: Path, apply: bool) -> int:
     for path in sorted(chamber.rglob("*.md")):
         if _SKIP_DIRS & set(path.relative_to(chamber).parts) or path.resolve() in moved:
             continue
+        if any(path.resolve().is_relative_to(d) for d in skipped):
+            continue  # a skipped project is left whole
         text = path.read_text(encoding="utf-8", errors="replace")
         new = rewrite_links(text, path.parent, path.parent, moved)
         if new != text:
@@ -275,7 +363,12 @@ def plan_and_apply(chamber: Path, apply: bool) -> int:
         if ".git" in qlever_dir.parts or not qlever_dir.is_dir() or md_converter(qlever_dir) is None:
             continue
         rel = qlever_dir.relative_to(chamber)
-        extra = converter_extra(qlever_dir, qlever_dir.parent)
+        extra, errors = converter_extra(qlever_dir, qlever_dir.parent)
+        if errors:
+            print(f"  KEEP {rel}/: removing its md converter could lose data — "
+                  + "; ".join(errors[:3]) + (f" and {len(errors) - 3} more" if len(errors) > 3 else ""))
+            problems += 1
+            continue
         if extra:
             names = ", ".join(str(p.relative_to(chamber)) for p in extra[:3])
             more = f" and {len(extra) - 3} more" if len(extra) > 3 else ""
@@ -284,7 +377,13 @@ def plan_and_apply(chamber: Path, apply: bool) -> int:
             # converter then takes over.
             common = Path(os.path.commonpath([str(p.parent) for p in extra]))
             dest = common / ".qlever"
-            if common != qlever_dir.parent and not dest.exists():
+            others = sorted(k for k in _mapping(qlever_dir) if k not in ("md", ".md"))
+            if others:
+                # Moving the folder would take the converters for these
+                # extensions away from the data they index.
+                print(f"  KEEP {rel}/: its md converter also indexes {names}{more}, and it "
+                      f"converts {', '.join(others)} too — split it by hand")
+            elif common != qlever_dir.parent and not dest.exists():
                 print(f"  NARROW {rel}/ -> {dest.relative_to(chamber)}/: its md converter "
                       f"also indexes {names}{more}, which the framework's does not")
                 narrowings.append((qlever_dir, dest))

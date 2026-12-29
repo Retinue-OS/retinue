@@ -118,7 +118,8 @@ converter.
 
 **The legacy layout** — a folder per project with `overview.md` (`slug:`
 instead of `id:`, no `type:`, kind from the path) and a separate `log.md` —
-is still read, to the same subject IRI, until the chamber is migrated.
+is still read (only `overview.md` itself: another file with a `slug:` under
+`projects/`, a draft in a companion folder, is no project), to the same subject IRI, until the chamber is migrated.
 
 ## Migrating a chamber
 
@@ -128,15 +129,23 @@ python3 /workspace/scripts/migrate-projects.py /workspace/chambers/<name> --appl
 ```
 
 Per project it renames `slug` to `id`, adds `type: project`, appends
-`log.md` as `## Log` (headings one level down), moves `overview.md` to
+`log.md` as `## Log` (a `# Log` title dropped, headings shifted so the
+highest becomes `###`), moves `overview.md` to
 `projects/<slug>.md` with `git mv`, and leaves anything else in the folder,
 which becomes the companion folder. It re-points relative links
 to a moved `overview.md` or `log.md` (from anywhere in the chamber), and the
 moved file's own links. It removes the chamber's own `md` converter when that
 converter indexes nothing the framework's does not — found by running both
-over the chamber's Markdown — and otherwise moves it down into the one folder
-that still needs it (`NARROW`), or keeps it and says so. Before touching
-anything it skips (and reports) a project with uncommitted or untracked files,
-so a half-done move cannot happen; it exits 1 then. It does not commit: review with `git diff`, then
+over the chamber's Markdown, the chamber's as declared (arguments included),
+and comparing the predicates each states per file — and otherwise moves it
+down into the one folder that still needs it (`NARROW`, only when its
+`converters.json` maps `md` alone), or keeps it and says so (`KEEP`). A
+converter that fails on a file, or states a predicate the framework's does not
+for a file both convert, is kept and the run exits 1: removing it could lose
+data, and only a person can split it. Before touching anything it skips (and
+reports) a project with uncommitted or untracked files, and leaves it whole —
+its links are not rewritten either; it exits 1 then. A legacy project in a
+subfolder (`projects/<group>/<slug>/overview.md`) and an `id` that differs
+from its folder name are reported (`NOTE`) for a hand move. It does not commit: review with `git diff`, then
 commit per the chamber's branch policy (a folder reorganisation is Tier 3
 there, so a PR).

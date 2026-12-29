@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -99,6 +100,12 @@ current_next_action: >-
   Do it.
 ---
 """
+
+
+def triples_of(path: Path, text: str) -> set:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return triples(path)
 
 
 def main() -> int:
@@ -253,6 +260,55 @@ def main() -> int:
         check("an untracked one is left whole",
               ((g / "projects" / "new.md").exists(),
                (g / "projects" / "new" / "overview.md").exists()), (False, True))
+
+        print("\nthe review's cases (#543)")
+        check("a log starting with an entry keeps it",
+              mig.log_section("# 2026-12-01\n- a\n"), "## Log\n\n### 2026-12-01\n- a\n")
+        check("# Log over # entries: entries become ###",
+              mig.log_section("# Log\n\n# 2026-12-01\n- a\n## detail\n"),
+              "## Log\n\n### 2026-12-01\n- a\n#### detail\n")
+        check("a slug in a companion file is no project",
+              triples_of(tmp / "legacy" / "projects" / "demo-project" / "post.md",
+                         "---\nslug: my-post\n---\n"), set())
+
+        def chamber_with(conv_json, files):
+            c = Path(tempfile.mkdtemp(dir=tmp))
+            (c / ".qlever").mkdir()
+            (c / ".qlever" / "converters.json").write_text(json.dumps(conv_json))
+            for rel, text in files.items():
+                (c / rel).parent.mkdir(parents=True, exist_ok=True)
+                (c / rel).write_text(text)
+            return c
+
+        contact = {"contacts/mara.md": "---\ntype: contact\nid: mara\n---\n"}
+        # A converter that fails is kept, not removed.
+        c = chamber_with({"md": "conv.py"}, {".qlever/conv.py": "import nosuchmodule\n", **contact})
+        check("a failing converter: exit 1", mig.plan_and_apply(c, apply=True), 1)
+        check("a failing converter is kept", (c / ".qlever" / "conv.py").exists(), True)
+        # An executable shell converter runs as declared, arguments included.
+        c = chamber_with({"md": "conv.sh --flag"}, {
+            ".qlever/conv.sh": "#!/bin/sh\n[ \"$1\" = --flag ] || exit 3\n"
+                               "case \"$2\" in */contacts/*) echo '<urn:x:c> a <urn:x:C> .';; esac\n",
+            **contact})
+        os.chmod(c / ".qlever" / "conv.sh", 0o755)
+        mig.plan_and_apply(c, apply=True)
+        check("a shell converter with args is run as declared and narrowed",
+              (c / "contacts" / ".qlever" / "conv.sh").exists(), True)
+        # A mixed mapping is never narrowed.
+        c = chamber_with({"md": "conv.py", "csv": "s.py"}, {
+            ".qlever/conv.py": "import sys\nif '/contacts/' in sys.argv[1]: print('<urn:x:c> a <urn:x:C> .')\n",
+            ".qlever/s.py": "", **contact})
+        mig.plan_and_apply(c, apply=True)
+        check("a converter that also maps csv stays where it is",
+              ((c / ".qlever" / "s.py").exists(), (c / "contacts" / ".qlever").exists()),
+              (True, False))
+        # An extra predicate on a project file keeps the converter.
+        c = chamber_with({"md": "conv.py"}, {
+            ".qlever/conv.py": "import sys\nprint('<urn:retinue:project:x> <urn:x:budget> \"5\" .')\n",
+            "projects/x.md": "---\ntype: project\nid: x\n---\n"})
+        mig.plan_and_apply(c, apply=True)
+        check("a converter stating an extra predicate is not removed",
+              (c / ".qlever" / "conv.py").exists(), True)
 
     if failures:
         print(f"\n{len(failures)} check(s) FAILED")

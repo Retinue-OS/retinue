@@ -253,7 +253,10 @@ def kind_of(fm: dict, path: str) -> str | None:
     low = "/" + path.replace("\\", "/").lower()
     if "/goals/" in low:
         return "goal"
-    if "/projects/" in low:
+    # A legacy project is its folder's overview.md (docs/projects.md); any
+    # other file with a `slug:` under projects/ (a blog draft in a companion
+    # folder) is no project.
+    if "/projects/" in low and low.endswith("/overview.md"):
         return "project"
     return None
 
