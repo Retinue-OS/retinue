@@ -1127,7 +1127,7 @@ as the bare file; either way the file is fetched with `?inline=1`, answered
 with `Content-Disposition: inline` for the inline-safe types — and ↓ saves a
 copy (`attachment`); a type the gateway does not serve inline gets the save
 link alone. **An audio or video attachment plays in place** above its name
-row, an `<audio>` or `< video>` element loaded from the `?inline=1` URL (the
+row, an `<audio>` or `<video>` element loaded from the `?inline=1` URL (the
 conversations page gets `media-src 'self'` for it, like the chat page), with
 ↓ saving a copy; it has no view link. Both attachment URLs end in the file's own name —
 `…/attachments/<att-id>/<filename>`, which is also the viewer's `src` — a
