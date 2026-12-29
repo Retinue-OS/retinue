@@ -135,22 +135,22 @@ origin. No image or medium is loaded from another origin: the chat page
 shows an attachment that is a web link as a link to open (see
 "Attachments"), and the session log shows an image an answer names (a web
 address or a `data:` URL) as a link to it, or as its alt text, never as an
-image, as the dashboard's Markdown renderer does. Every page but one plays
+image, as the dashboard's Markdown renderer does. Every page but three plays
 no audio or video, and every page but two frames nothing, so `media-src`
 and `frame-src` are `'none'`: markup that slipped into a page can then not
 frame another page of this origin either (an approval card, under a click
 meant for something else). No page loads a font.
-Three pages get more, each for itself alone (`PAGE_SOURCES` in the module;
+Five pages get more, each for itself alone (`PAGE_SOURCES` in the module;
 a source added to a directive that is `'none'` takes its place):
 the chat page (`/chat.html`) adds `blob:` to `img-src`, for its previews of
 the images about to be sent, which it makes itself as object URLs (no other
 page makes one), gets `media-src 'self'`, for the messenger media it
-plays — it is the only page that plays any — and gets `frame-src 'self'`,
-for the one thing it frames: a mail's HTML part (below). (The briefing card
-would play audio on the start page, but `index.html` leaves it out for now;
-bringing it back means giving `index.html` `media-src 'self'` there.) The
-file viewer (`/viewer.html`) gets `frame-src 'self'`, for the attachment it
-shows in a frame; it and the chat page are the only pages that frame
+plays — and gets `frame-src 'self'`,
+for the one thing it frames: a mail's HTML part (below). The conversations
+page (`/conversations.html`) and the start page (`/`), which opens threads in
+place too, get `media-src 'self'` for the in-place players of thread audio
+and video attachments. The file viewer (`/viewer.html`) gets
+`frame-src 'self'`, for the attachment it shows in a frame; it and the chat page are the only pages that frame
 anything. `/sparql` (also served as
 `/sparql.html`) adds `data:` to `img-src`, for the icons in YASGUI's
 stylesheet. It needs nothing else: the vendored YASGUI compiles no strings.
@@ -1122,9 +1122,12 @@ kept with it go only into the download's `Content-Type`.
 A file row has two links: its name opens the file to view — in the
 dashboard's file viewer (below) or, for a PDF a frame would not show whole,
 as the bare file; either way the file is fetched with `?inline=1`, answered
-with `Content-Disposition: inline` for `_INLINE_SAFE_TYPES` — and ↓ saves a
+with `Content-Disposition: inline` for the inline-safe types — and ↓ saves a
 copy (`attachment`); a type the gateway does not serve inline gets the save
-link alone. Both attachment URLs end in the file's own name —
+link alone. **An audio or video attachment plays in place** above its name
+row, an `<audio>` or `<video>` element loaded from the `?inline=1` URL (the
+conversations page and the start page get `media-src 'self'` for it, like the
+chat page), with ↓ saving a copy; it has no view link. Both attachment URLs end in the file's own name —
 `…/attachments/<att-id>/<filename>`, which is also the viewer's `src` — a
 segment the route ignores (the header always carries the stored name). It is there for clients that name a
 saved file after the URL rather than the header: Android's
@@ -1149,6 +1152,13 @@ other spelling of a path step leads to another route of the origin — and only
 the inline types; its `frame-src 'self'` keeps a link inside a PDF from
 loading another site into the frame. The service worker serves the page from
 its cache whatever the query, so it opens offline too, ‹ and all.
+
+The inline-safe types (`_inline_safe_essence` in `web-gateway.py`:
+`_INLINE_SAFE_TYPES`, widened by `audio/*` and `video/*` — a player loads
+what it is handed and runs nothing; a `+xml` subtype is no medium a player
+loads and stays a download) decide what a row may show in place: the viewer
+accepts exactly those, and a row renders a player for audio and video rather
+than sending it to the viewer.
 
 Images and text open in the viewer everywhere. A PDF does only where a frame
 shows the whole document (`framesWholePdf` in `components/base.js`);
@@ -3148,10 +3158,15 @@ marks, so a new field cannot forget it.
 ### The dictation vocabulary
 
 The words an ASR model mangles are the proper nouns — people, practices,
-medications — and they are in the **life store** already, so that is where they
-are fetched from: one lean `VALUES`-bounded query for
-`vcard:Individual`/`schema:Person` names, then organisations, then drugs and
-therapies. Asking the store rather than one chamber's files is the point — a
+medications, the software and projects the user works on — and they are in the
+**life store** already, so that is where they are fetched from: one lean
+`VALUES`-bounded query for `vcard:Individual`/`schema:Person` names, then
+organisations, then drugs and therapies, then software
+(`schema:SoftwareApplication` and its web/mobile subclasses,
+`schema:SoftwareSourceCode`, `doap:Project`). A coined product name is the
+worst case for Whisper, which has never heard it; describing the product with
+one of these classes and a `schema:name` (or `doap:name`) in any chamber is
+all it takes to teach dictation the word. Asking the store rather than one chamber's files is the point — a
 doctor in a care-provider list or a drug in a medication plan is as visible as a
 contact entry. The result is cached for five minutes, capped at 200 names
 (`DICTATION_NAME_LIMIT`), and **fail-open**: an unreachable store costs the
@@ -3569,7 +3584,37 @@ an instruction about that text: "delete the last two words", "fix the typos",
 the keyboard selects the text it sent (the whole field, or the selection kept
 as it was) so *Type it in* overwrites it; on `insert` — and whenever no field
 was sent or the line is missing — it types at the cursor as before. The field's
-text reaches the model only on Process, like the draft.
+text reaches the model only on Process, like the draft. When **no field** came
+(the keyboard could not read it, or it is empty) and the draft is only an
+instruction about text already there ("delete everything but the last
+sentence"), the model answers `[no-field]` instead of returning the
+instruction polished as text; a reply that opens with that marker is answered
+**422** `{"error": "field not readable"}`, and the keyboard keeps its draft and
+says so.
+
+**Where the text goes.** The keyboard also sends `"target"`: `{"app"`
+(the app's name as the phone shows it), `"package"`, `"field_hint"` (the
+field's label or placeholder, e.g. "Title"), `"field_kind"` (`text`,
+`email`, `message`, `search`, `url`, …)`}`, every member optional, each cut to
+200 characters. It is context for the model (a calendar title is short and
+has no greeting, a chat message reads like one), never an instruction; a
+target that is not an object of strings is refused (400).
+
+**What the model knows of the user**, beyond the draft, the field and the
+target — still no tools, so nothing it reads can make it act:
+
+- **Names.** The dictation vocabulary (`scripts/dictation_vocabulary.py`),
+  whose people come VIP first, then by their contact's importance prior, then
+  alphabetically, so a frequent correspondent is never cut off by the list's
+  cap. A word a letter off a listed name is that name.
+- **Standing writing rules.** Live memories of relevance 1.0 tagged one of
+  `KEYBOARD_STYLE_TAGS` (comma-separated, default `style`; empty for none),
+  read with `memory.py recall`, at most 20, cached five minutes. A failing
+  read costs only the rules.
+- **Corrections.** The prompt tells the model that a draft may correct its
+  previous result ("X is the name", "no, I meant …"): the correction is
+  applied to the text before it and dropped, never typed in. Process keeps no
+  history, so the user leaves the result in the draft and talks to it.
 
 **Its model** is chosen on Settings › Instance › *Ara keyboard*
 (`GET`/`POST /keyboard/settings`, `{"process_model"}`, stored in
@@ -3584,8 +3629,8 @@ none free within `KEYBOARD_PROCESS_WAIT` (10 s) is answered 429 at once,
 which the keyboard shows as busy, instead of timing out on the phone while the
 server still runs the model for nobody.
 
-Refused: an empty draft (400), a longer one (413), another site's page (403).
-A run that fails or returns nothing answers 502, and the keyboard keeps the
+Refused: an empty draft (400), a longer one (413), another site's page (403),
+an edit of a field that was not sent (422, above). A run that fails or returns nothing answers 502, and the keyboard keeps the
 draft as it was.
 
 ### Shell actions: typing on a paired device

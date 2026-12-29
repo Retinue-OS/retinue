@@ -33,7 +33,8 @@ a Progressive Web App on the phone home screen.
   continuous conversation (see "Voice conversations"), `stamp="clock"` beside a
   clock-stamped timeline, `no-autofocus` where the host keeps it mounted
   whether or not it is on screen (taking focus scrolls the element into view,
-  which on the chat page's phone strip is a tab switch), and `create-url`
+  which on the chat page's phone strip is a tab switch; on a touch device the
+  composer never takes focus on opening — the keyboard comes on a tap), and `create-url`
   where the thread belongs to
   something else and is minted by that thing's endpoint rather than opened by
   the first message. It takes `fill(text)` (into the composer, for the user to

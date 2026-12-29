@@ -549,10 +549,10 @@ WHATSAPP_IQ_EXIT_AFTER = int(os.environ.get("WHATSAPP_IQ_EXIT_AFTER", "") or "2"
 # Seconds a linked session may stay disconnected before the gateway exits so
 # the container restart policy starts a fresh process (0 disables). This covers
 # the case the IQ wedge logic cannot see: once the link is reported down the
-# probe loop stops probing, so if whatsmeow's autoreconnect gives up (one failed
-# dial, e.g. a DNS blip), nothing ever retries and the gateway stays down until
-# someone restarts it by hand. Not applied while pairing, after a logout, or to
-# a 405 (client outdated), where a restart cannot help.
+# probe loop stops probing, so if the link does not come back by itself (seen
+# after a DNS blip; the cause is still open, issue #378), the gateway stays down
+# until someone restarts it by hand. Not applied while pairing, after a logout,
+# or to a 405 (client outdated), where a restart cannot help.
 WHATSAPP_LINK_DOWN_EXIT = float(os.environ.get("WHATSAPP_LINK_DOWN_EXIT", "") or "900")
 # How often the link watchdog checks the connection state.
 WHATSAPP_LINK_WATCHDOG_SECONDS = float(os.environ.get("WHATSAPP_LINK_WATCHDOG_SECONDS", "") or "30")
@@ -1667,30 +1667,40 @@ def _maybe_iq_reconnect() -> None:
         print(f"[whatsapp-gateway] disconnect for IQ recovery failed: {exc}", flush=True)
 
 
-def _link_down_too_long(now: float | None = None) -> bool:
-    """True when a once-linked session has been disconnected for longer than
-    WHATSAPP_LINK_DOWN_EXIT and a fresh process is the only way back."""
+def _link_overdue_locked(now: float | None = None) -> float | None:
+    """Seconds a once-linked session has been disconnected, if that is longer
+    than WHATSAPP_LINK_DOWN_EXIT and a restart can help; else None. The caller
+    holds _CONN_LOCK."""
     if WHATSAPP_LINK_DOWN_EXIT <= 0:
-        return False
-    with _CONN_LOCK:
-        if (_conn["connected"] or _conn["linked"] is not True or _conn["logged_out"]
-                or _conn["pairing"] or _conn["client_outdated"]):
-            return False
-        since = _conn["down_since"]
+        return None
+    if (_conn["connected"] or _conn["linked"] is not True or _conn["logged_out"]
+            or _conn["pairing"] or _conn["client_outdated"]):
+        return None
+    since = _conn["down_since"]
     if since is None:
-        return False
-    return (now if now is not None else time.time()) - since >= WHATSAPP_LINK_DOWN_EXIT
+        return None
+    down_for = (now if now is not None else time.time()) - since
+    return down_for if down_for >= WHATSAPP_LINK_DOWN_EXIT else None
+
+
+def _link_down_too_long(now: float | None = None) -> bool:
+    """True when the link watchdog would exit the process."""
+    with _CONN_LOCK:
+        return _link_overdue_locked(now) is not None
 
 
 def _link_watchdog_loop() -> None:
     while True:
         time.sleep(WHATSAPP_LINK_WATCHDOG_SECONDS)
-        if _link_down_too_long():
-            with _CONN_LOCK:
-                since, error = _conn["down_since"], _conn["error"]
-            print(f"[whatsapp-gateway] disconnected for {int(time.time() - since)}s with no "
-                  f"reconnect ({error or 'no error recorded'}) — exiting so the container "
-                  "restarts with a fresh connection", flush=True)
+        # Decide and exit under one lock: a reconnect recorded in between would
+        # clear down_since, and the process would exit on a link that is back.
+        with _CONN_LOCK:
+            down_for = _link_overdue_locked()
+            if down_for is None:
+                continue
+            print(f"[whatsapp-gateway] disconnected for {int(down_for)}s with no "
+                  f"reconnect ({_conn['error'] or 'no error recorded'}) — exiting so the "
+                  "container restarts with a fresh connection", flush=True)
             _exit_process(1)
             return
 

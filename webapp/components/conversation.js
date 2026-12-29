@@ -36,7 +36,9 @@
 //                     for a host that sits beside a clock-stamped timeline.
 //   placeholder       what the composer's box is called, where the host's own
 //                     framing names it better than "Reply".
-//   no-autofocus      do not take focus when connected. The default suits a
+//   no-autofocus      do not take focus when connected (on a touch device it
+//                     never does: the keyboard would cover the
+//                     conversation). The default suits a
 //                     host that mounts the element BECAUSE the user just asked
 //                     for this conversation (the card opening a thread), where
 //                     the composer is what they came for. A host that keeps it
@@ -127,7 +129,7 @@
 //   POST /conversations/transcribe      dictation audio → {text, lang}
 //   GET  /conversation-models           the offered models (once per page)
 
-import { esc, fmtAge, framesWholePdf, INLINE_SAFE_TYPES, softKeyboard, visibleHeight } from './base.js';
+import { esc, fmtAge, framesWholePdf, isInlineSafeType, softKeyboard, visibleHeight } from './base.js';
 import { renderMarkdown, MD_CSS, callOf, calledBefore, copyableMarkdown } from './markdown.js';
 import { canRecord, micErrorText, recordingRowHtml, statusRowHtml, Waveform, VOICE_CSS } from './voice.js';
 import { pastedFiles, pastedText } from './clipboard.js';
@@ -1041,10 +1043,32 @@ function onReaderProgress(ev) {
   }
 }
 
+// The engine's reason for a failed utterance (SpeechSynthesisErrorEvent.error,
+// or the Ara shell's native stand-in, which reports the same names), in words:
+// "Could not play" alone leaves no way to tell a broken engine from a missing
+// voice or a network voice offline.
+const SPEECH_ERRORS = {
+  'audio-busy': 'audio output busy',
+  'audio-hardware': 'no audio output',
+  'network': 'voice needs a network connection',
+  'synthesis-unavailable': 'speech engine unavailable',
+  'synthesis-failed': 'speech engine failed',
+  'language-unavailable': 'no voice for this language',
+  'voice-unavailable': 'voice unavailable',
+  'text-too-long': 'text too long',
+  'invalid-argument': 'invalid speech request',
+  'not-allowed': 'speech not allowed yet — tap once on the page',
+};
+
+export function speechErrorText(kind) {
+  const k = String(kind || 'error');
+  return SPEECH_ERRORS[k] || (k === 'error' ? 'speech engine error' : k.replace(/[^\w -]/g, '').slice(0, 40));
+}
+
 function positionLabel(pr, fraction, previewing) {
   const pct = `${Math.round(fraction * 100)}%`;
   if (previewing) return pct;
-  if (pr.error) return 'Could not play — tap ▶ to try again';
+  if (pr.error) return `Could not play (${speechErrorText(pr.error)}) — tap ▶ to try again`;
   if (pr.state === 'paused') return `Paused · ${pct}`;
   if (pr.starting) return 'Starting …';
   // Time left at the measured speaking rate: an estimate, hence the tilde.
@@ -1402,8 +1426,12 @@ class RetinueConversation extends HTMLElement {
   // the Ara tab nobody asked for. Both openings go through here, because the
   // one that does not is the one that gets missed: the attribute path fires
   // at upgrade too, before the element is ever "re-pointed" at anything.
+  // On a touch device opening never focuses: focus there pops the on-screen
+  // keyboard, which halves the room for reading the conversation and is in
+  // the way of the user who came to talk (the mic). The keyboard comes when
+  // they tap the field (see softKeyboard).
   _focusOnOpen() {
-    if (this.hasAttribute('no-autofocus')) return;
+    if (this.hasAttribute('no-autofocus') || softKeyboard()) return;
     this._focusNext = true;
   }
 
@@ -2282,7 +2310,7 @@ class RetinueConversation extends HTMLElement {
         `/${encodeURIComponent(seg)}`;
       const size = fmtSize(a.size);
       const type = String(a.content_type || '').split(';')[0].trim().toLowerCase();
-      const viewable = INLINE_SAFE_TYPES.has(type);
+      const viewable = isInlineSafeType(type);
       // Same-tab navigation, deliberately: in a standalone PWA a target="_blank"
       // link is handed to a browsing context outside the app window, with no
       // history behind it — the back gesture then leaves the PWA instead of
@@ -2292,13 +2320,23 @@ class RetinueConversation extends HTMLElement {
       // PDF or image view carries no navigation, so an installed PWA had no
       // button back to the thread. A PDF keeps the bare link where a frame
       // would not show it whole (viewerHref).
-      const view = viewable ? viewerHref(url, name, type) : '';
-      const open = viewable
+      // Audio and video play in place, as the chat page plays messenger
+      // media: an <audio>/<video> element under the name row, loaded from
+      // the bare inline URL, with the ↓ save link beside it. The viewer has
+      // no player of its own, and a PDF or image keeps its view link.
+      const player = viewable && (type.startsWith('audio/') || type.startsWith('video/'))
+        ? `<div class="attach-row">${type.startsWith('audio/')
+            ? `<audio class="a-player" controls preload="none" src="${esc(`${url}?inline=1`)}" ` +
+              `title="${esc(name)}"></audio>`
+            : `<video class="a-player" controls preload="metadata" playsinline ` +
+              `src="${esc(`${url}?inline=1`)}" title="${esc(name)}"></video>`}</div>` : '';
+      const view = viewable && !player ? viewerHref(url, name, type) : '';
+      const open = viewable && !player
         ? `<a class="attach" href="${esc(view)}">`
         : `<a class="attach" href="${esc(url)}" download="${esc(name)}">`;
       const preview = viewable && type.startsWith('image/')
         ? this._imagePreviewHtml(view, `${url}?inline=1`, name, a) : '';
-      return preview + `<div class="attach-row${preview ? ' a-caption' : ''}">` + open +
+      return player + preview + `<div class="attach-row${preview ? ' a-caption' : ''}">` + open +
         (preview ? '' : `<span class="a-icon" aria-hidden="true">\u{1F4CE}</span>`) +
         `<span class="a-name">${esc(name)}</span>` +
         (size ? `<span class="a-size">${esc(size)}</span>` : '') +
@@ -4391,6 +4429,10 @@ const CSS = `
   .msg.me .bubble .md a, .msg.me .bubble a { color: #0b0d12; }
   .msg.me .bubble .md code, .msg.me .bubble code { background: rgba(11, 13, 18, .15); }
   .attachments { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+  /* An audio or video attachment's in-place player, above its name row (the
+     chat page's .att-audio sizing, in this sheet's style). */
+  .a-player { display: block; width: 250px; max-width: 100%; height: 40px; }
+  video.a-player { height: auto; max-height: 280px; }
   /* A files-only message (e.g. a reply that is just a chart): no text above. */
   .md:empty + .attachments { margin-top: 0; }
   .attach-row { display: flex; align-items: stretch; gap: 6px; }
