@@ -112,6 +112,29 @@ def test_field_lets_the_draft_edit_it(wg):
     print("ok: with the field sent, the draft can edit it and the reply says replace")
 
 
+def test_an_edit_without_the_field_is_refused(wg):
+    """No field came (the keyboard could not read it): a draft that only
+    edits the field's text is answered 422, never handed back as the text."""
+    spawns = base._capture_spawns(wg, json.dumps({"result": " [no-field] "}))
+    server, url = _serve(wg)
+    try:
+        status, body = _http(url, "POST", "/keyboard/process",
+                             {"text": "Delete everything in the text field except the last sentence."})
+        assert status == 422 and body == {"error": "field not readable"}, (status, body)
+        assert "[no-field]" in spawns[-1][0][spawns[-1][0].index("--system-prompt") + 1]
+        # With a field the no-field rule is not in the prompt, and the marker is plain text.
+        spawns = base._capture_spawns(wg, json.dumps({"result": "[no-field]"}))
+        status, body = _http(url, "POST", "/keyboard/process", {"text": "hi", "field": "x"})
+        assert status == 200 and body == {"text": "[no-field]", "mode": "insert"}, (status, body)
+        assert "[no-field]" not in spawns[-1][0][spawns[-1][0].index("--system-prompt") + 1]
+        # Only the marker alone counts.
+        base._capture_spawns(wg, json.dumps({"result": "[no-field] but text"}))
+        assert _http(url, "POST", "/keyboard/process", {"text": "hi"})[0] == 200
+    finally:
+        server.shutdown()
+    print("ok: an edit of a field that was not sent is a 422")
+
+
 def test_refusals_and_failure(wg):
     spawns = base._capture_spawns(wg, json.dumps({"result": "x"}))
     server, url = _serve(wg)
@@ -220,6 +243,7 @@ def main():
                                 {"KEYBOARD_SETTINGS_FILE": str(Path(td) / "keyboard-settings.json")})
         test_process_returns_the_rewritten_draft(wg)
         test_field_lets_the_draft_edit_it(wg)
+        test_an_edit_without_the_field_is_refused(wg)
         test_refusals_and_failure(wg)
         test_busy_is_a_429_and_frees_nothing(wg)
         test_model_setting(wg)

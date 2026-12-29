@@ -186,7 +186,8 @@ Agent models (Settings › Agent models; see scripts/agent_models.py):
                                          Instance › Ara keyboard); "" = the default.
   POST /keyboard/settings             -> {process_model} ("" = back to the default).
   POST /keyboard/process              -> {text, field?, field_scope?} → {text, mode}: the keyboard's Process; 429
-                                         when busy (no slot within KEYBOARD_PROCESS_WAIT).
+                                         when busy (no slot within KEYBOARD_PROCESS_WAIT); 422
+                                         when the draft only edits a field that was not sent.
   POST /agent-models                  -> {agent, model} pins one subagent to a
                                          model ("" = built-in); {agent, reset:
                                          true} returns it to the deployment
@@ -8714,6 +8715,28 @@ _KEYBOARD_PROCESS_FIELD_PROMPT = (
 )
 
 
+# Added when no field came: the keyboard could not read it (an editor that
+# cannot say where its text sits, a web view's field), or it is empty. A
+# draft that only makes sense as an edit of that text ("delete everything but
+# the last sentence") must not come back polished as if it were the text to
+# type: the model answers with this marker alone, and the keyboard is told
+# the field could not be read (422) and keeps the draft.
+KEYBOARD_NO_FIELD = "[no-field]"
+_KEYBOARD_PROCESS_NO_FIELD_PROMPT = (
+    "\n\nYou are not given the text already in the app's field. When the "
+    "draft is only an instruction to edit text already there (\"delete "
+    "everything but the last sentence\", \"fix the typos above\", \"make "
+    "it more formal\") and holds no text of its own to work on, output only "
+    f"the line {KEYBOARD_NO_FIELD} and nothing else. Never return such an "
+    "instruction as the text."
+)
+
+
+def _keyboard_no_field(text: str) -> bool:
+    """Whether a reply to a request without a field is the no-field marker."""
+    return text.strip().lower() == KEYBOARD_NO_FIELD
+
+
 def _keyboard_split_mode(raw: str) -> tuple[str, str]:
     """(text, mode) from a reply to a request that carried the field: the
     first line names the mode. A reply without that line is taken as text to
@@ -8788,7 +8811,9 @@ def _keyboard_process(draft: str, field: str | None = None,
                       scope: str = "all") -> tuple[str, str] | None:
     """One-off rewrite of the keyboard's draft (POST /keyboard/process):
     (text, mode), mode "insert" or — only when `field`, the text in the app's
-    field (`scope` "all" or "selection"), was sent — "replace". None on any
+    field (`scope` "all" or "selection"), was sent — "replace"; without a
+    field, ("", "no-field") when the draft was only an instruction about the
+    field's text, which the model was not given. None on any
     failure: the keyboard then keeps the draft and says so. Raises
     KeyboardBusy when no slot frees up within KEYBOARD_PROCESS_WAIT."""
     model = _keyboard_process_model()
@@ -8797,7 +8822,9 @@ def _keyboard_process(draft: str, field: str | None = None,
     if names:
         parts.append("Names the user may mean (use the exact spelling):\n" + ", ".join(names))
     system = _KEYBOARD_PROCESS_SYSTEM_PROMPT
-    if field is not None:
+    if field is None:
+        system += _KEYBOARD_PROCESS_NO_FIELD_PROMPT
+    else:
         system += _KEYBOARD_PROCESS_FIELD_PROMPT
         label = ("The field (only the part the user selected):" if scope == "selection"
                  else "The field (all of its text):")
@@ -8838,7 +8865,10 @@ def _keyboard_process(draft: str, field: str | None = None,
     except (json.JSONDecodeError, AttributeError):
         return None
     mode = "insert"
-    if field is not None:
+    if field is None:
+        if _keyboard_no_field(text):
+            return ("", "no-field")
+    else:
         text, mode = _keyboard_split_mode(text)
     return (text, mode) if text else None
 
@@ -26437,7 +26467,9 @@ class Handler(BaseHTTPRequestHandler):
         about the field's text, so Type it in replaces that text. One tool-less model call (_keyboard_process): no
         thread, no session, nothing stored, no tool that could act on what the
         draft says. 502 when the model gave nothing; the keyboard then keeps
-        the draft. Same-origin guarded like the composer (a native caller
+        the draft; 422 {"error": "field not readable"} when no field came and
+        the draft was only an instruction about the field's text. Same-origin
+        guarded like the composer (a native caller
         sends no Sec-Fetch-Site and is not affected)."""
         if not self._claude_auth_same_origin():
             self._send_json(403, {"error": "cross-site request rejected"})
@@ -26473,6 +26505,11 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(502, {"error": "processing failed"})
             return
         out, mode = result
+        if mode == "no-field":
+            # An edit of the field's text, and the keyboard sent none: never
+            # the instruction back as text. The keyboard keeps its draft.
+            self._send_json(422, {"error": "field not readable"})
+            return
         self._send_json(200, {"text": out, "mode": mode})
 
     def _handle_project_place(self) -> None:
