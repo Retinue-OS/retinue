@@ -80,11 +80,25 @@ export function webLink(url) {
 }
 
 // ── Files ─────────────────────────────────────────────────────────────────────
-// Types the gateway will serve with `Content-Disposition: inline`, i.e. that the
-// browser shows in place instead of saving. Mirrors _INLINE_SAFE_TYPES in
-// web-gateway.py — offering "view" for anything else would just download it.
-// One list for a thread's file rows (conversation.js) and the file viewer
-// (viewer-page.js), so the viewer accepts every type a row sends it.
+// Whether the gateway will serve a type with `Content-Disposition: inline`,
+// i.e. that the browser shows in place instead of saving. Mirrors
+// _inline_safe_essence in web-gateway.py — offering "view" for anything else
+// would just download it. The exact inline-safe list, widened by audio and
+// video: a player loads what it is handed and runs nothing, the same way the
+// chat's media proxy treats them. A `+xml` subtype is no medium a player
+// loads, so it stays a download. Kept as one predicate for the thread's file
+// rows (conversation.js) and the file viewer (viewer-page.js), so the viewer
+// accepts every type a row sends it.
+export function isInlineSafeType(type) {
+  const essence = String(type || '').split(';')[0].trim().toLowerCase();
+  if (INLINE_SAFE_TYPES.has(essence)) return true;
+  const slash = essence.indexOf('/');
+  if (slash < 0) return false;
+  const major = essence.slice(0, slash);
+  const minor = essence.slice(slash + 1);
+  // `xml` itself as a subtype is the XML document type, not a medium.
+  return (major === 'audio' || major === 'video') && minor !== 'xml' && !minor.endsWith('+xml');
+}
 export const INLINE_SAFE_TYPES = new Set([
   'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif',
   'application/pdf', 'text/plain',

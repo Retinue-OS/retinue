@@ -3735,6 +3735,22 @@ _INLINE_SAFE_TYPES = frozenset({
 })
 
 
+def _inline_safe_essence(essence: str) -> bool:
+    """Whether a type may be served with ``Content-Disposition: inline``.
+
+    The exact list above, widened by audio and video: a player loads what it
+    is handed and runs nothing, the same way the chat's media proxy treats
+    them. As there, a ``+xml`` subtype (and ``xml`` itself) is no medium a
+    player loads — a browser may take any ``+xml`` type for an XML document —
+    so it stays a download.
+    """
+    if essence in _INLINE_SAFE_TYPES:
+        return True
+    major, _, minor = essence.partition("/")
+    # "xml" itself as a subtype is the XML document type, not a medium.
+    return major in ("audio", "video") and minor != "xml" and not minor.endswith("+xml")
+
+
 # What never belongs in a file name that is shown or sent: the C0 and C1
 # control characters, line breaks among them, and Unicode's own line and
 # paragraph separators.
@@ -3943,9 +3959,7 @@ def _chat_media_headers(stated) -> dict:
         # Never a script of this origin; a download, saved as bytes.
         parsed = None
     essence, params = parsed or ("application/octet-stream", {})
-    major, _, minor = essence.partition("/")
-    in_place = essence in _INLINE_SAFE_TYPES or (
-        major in ("audio", "video") and not minor.endswith("+xml"))
+    in_place = _inline_safe_essence(essence)
     headers = {
         "Content-Type": _media_type_header(essence, params),
         "X-Content-Type-Options": "nosniff",
@@ -21722,7 +21736,7 @@ class Handler(BaseHTTPRequestHandler):
         # a download. So is a script type: the file is the sender's, never a
         # script of this origin (_SCRIPT_MEDIA_TYPES).
         ctype = _served_media_type(meta.get("content_type"))
-        inline = inline and ctype.split(";", 1)[0] in _INLINE_SAFE_TYPES
+        inline = inline and _inline_safe_essence(ctype.split(";", 1)[0])
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
