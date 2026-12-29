@@ -141,6 +141,7 @@ NOT_PAGES = [
 # file of webapp/ that names their entry in content_policy.PAGE_SOURCES.
 PAGE_POLICY = {"/sparql": "sparql.html", "/sparql.html": "sparql.html",
                "/conversations.html": "conversations.html",
+               "/": "index.html", "/index.html": "index.html",
                "/chat.html": "chat.html", "/viewer.html": "viewer.html"}
 
 
@@ -180,8 +181,8 @@ def check_policy_text(cp) -> None:
     # Images, media and frames: what the pages load, and no more. No blob: on
     # any page but the chat page, no data: on any page but /sparql, and no
     # remote media: the chat page links a remote attachment rather than load
-    # it. Only the chat and conversations pages play media, and no page but
-    # the file viewer and the chat page frames anything, so markup that
+    # it. Only the chat, conversations and start pages play media, and no page
+    # but the file viewer and the chat page frames anything, so markup that
     # slipped into another page cannot frame a page of this origin (an
     # approval card) either.
     assert directives["img-src"] == ["'self'"], directives["img-src"]
@@ -196,8 +197,10 @@ def check_policy_text(cp) -> None:
         # HTML part, served by this origin as a sandboxed document.
         "chat.html": {"img-src": ["'self'", "blob:"], "media-src": ["'self'"],
                       "frame-src": ["'self'"]},
-        # A thread's audio or video attachment, in place.
+        # A thread's audio or video attachment, in place: both pages open
+        # threads (the start page in its embedded thread viewer).
         "conversations.html": {"media-src": ["'self'"]},
+        "index.html": {"media-src": ["'self'"]},
         # A thread attachment of this origin, in a frame.
         "viewer.html": {"frame-src": ["'self'"]},
         # YASGUI's stylesheet icons, data: images.
@@ -223,7 +226,7 @@ def check_policy_text(cp) -> None:
     for page in ("chat.html", "viewer.html"):
         assert _directives(cp.policy(page))["frame-src"] == ["'self'"], page
     print("ok: blob: images on the chat page and app pages alone, data: images on /sparql alone, "
-          "media on the chat and conversations pages and app pages alone, frames on the file "
+          "media on the chat, conversations and start pages and app pages alone, frames on the file "
           "viewer and the chat page alone, data: media and remote media nowhere")
 
 
