@@ -9,25 +9,36 @@
 // window, and offers it afresh: the Undo follows the user from the page to
 // the list.
 //
-//   offerMoveUndo({url, before, text, here = true})
+//   offerMoveUndo({url, before, text, row, here = true}) -> stored?
 //     url     where the flags are written (POST /conversations/<id>/flags or
 //             /chats/<id>/flags)
+//     row     the item's id in the Conversations list (a chat's id, or
+//             `ara:<thread id>`), so the list can bring the row back
 //     before  the flags that put the item back as it was
 //     text    what the toast says ("Moved to the Bin · Mara")
-//     here    false for a page that leaves at once (location.replace): only
-//             the list it lands on offers the Undo
-//   adoptMoveUndo(onDone)  on a list page: offers what a page left, if its
-//             window has not ended; onDone() after an Undo went through.
+//     here    true: offer it on this page, and keep nothing (the page
+//             stays); false: only keep it for the list the page is leaving
+//             for. Returns false when it could not be kept (storage
+//             blocked) — the caller then offers it here after all.
+//   adoptMoveUndo(onDone)  on a list page: offers what a page left for what
+//             is left of its window; onDone(ok, row) after the Undo.
+// A failed Undo says so (showNotice): the toast is gone by then.
 
-import { UNDO_MS, offerUndo } from './swipe-rows.js';
+import { UNDO_MS, offerUndo, showNotice } from './swipe-rows.js';
 
 export const MOVE_UNDO_KEY = 'retinue-move-undo';
 
 function store(doc) {
   try {
-    if (doc) sessionStorage.setItem(MOVE_UNDO_KEY, JSON.stringify(doc));
-    else sessionStorage.removeItem(MOVE_UNDO_KEY);
-  } catch (_e) { /* storage blocked: the toast here is all there is */ }
+    if (doc) {
+      sessionStorage.setItem(MOVE_UNDO_KEY, JSON.stringify(doc));
+      return sessionStorage.getItem(MOVE_UNDO_KEY) !== null;
+    }
+    sessionStorage.removeItem(MOVE_UNDO_KEY);
+    return true;
+  } catch (_e) {
+    return false; // storage blocked
+  }
 }
 
 function take() {
@@ -53,34 +64,34 @@ async function putBack(doc) {
   }
 }
 
-function offer(doc, onDone) {
-  offerUndo(doc.text, async () => {
-    store(null);
-    const ok = await putBack(doc);
-    if (typeof onDone === 'function') onDone(ok);
-  });
+// Never throws: the move it follows is done, whatever the toast does.
+function offer(doc, onDone, ms = UNDO_MS) {
+  try {
+    offerUndo(doc.text, async () => {
+      const ok = await putBack(doc);
+      if (!ok) showNotice('Not restored: the dashboard did not take it back. It is still in the Bin.');
+      if (typeof onDone === 'function') onDone(ok, doc.row || '');
+    }, { ms });
+  } catch (_e) { /* no toast: the move stands */ }
 }
 
-export function offerMoveUndo({ url, before, text, here = true }, onDone = null) {
-  if (!url || !before) return;
-  const doc = { url, before, text: String(text || ''), at: Date.now() };
-  store(doc);
-  if (!here) return;
-  offer(doc, onDone);
-  // The window ended here: nothing left for a list to take up.
-  setTimeout(() => {
-    try {
-      const raw = sessionStorage.getItem(MOVE_UNDO_KEY);
-      if (raw && JSON.parse(raw).at === doc.at) store(null);
-    } catch (_e) { /* nothing kept */ }
-  }, UNDO_MS);
+export function offerMoveUndo({ url, before, text, row = '', here = true }, onDone = null) {
+  if (!url || !before) return false;
+  const doc = { url, before, text: String(text || ''), row: String(row || ''), at: Date.now() };
+  if (here) {
+    offer(doc, onDone);
+    return true;
+  }
+  if (store(doc)) return true;
+  offer(doc, onDone); // nothing can be kept: the way back here, while it lasts
+  return false;
 }
 
 export function adoptMoveUndo(onDone = null) {
   const doc = take();
   if (!doc) return false;
-  const age = Date.now() - Number(doc.at || 0);
-  if (!(age >= 0 && age < UNDO_MS)) return false;
-  offer(doc, onDone);
+  const left = UNDO_MS - (Date.now() - Number(doc.at || 0));
+  if (!(left > 0 && left <= UNDO_MS)) return false;
+  offer(doc, onDone, left);
   return true;
 }

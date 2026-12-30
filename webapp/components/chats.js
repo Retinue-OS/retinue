@@ -1124,10 +1124,19 @@ class RetinueChats extends RetinueCard {
     if (this._full) this._adoptMoveUndo();
   }
 
-  // The Undo a conversation's page left for its list (move-undo.js); the
-  // list is fetched again once it has put the item back.
+  // The Undo a conversation's page left for its list (move-undo.js). Once
+  // it put the item back, the row joins the layout where it now belongs —
+  // as after the list's own Undo (_changed) — rather than waiting behind
+  // the "new" pill as an arrival would.
   _adoptMoveUndo() {
-    adoptMoveUndo(() => { this._sig = ''; this.load(); });
+    adoptMoveUndo((ok, row) => {
+      if (!ok) return;
+      if (row) this._mergeIds.add(row);
+      this._dirty = true;
+      this._sig = '';
+      this._epoch += 1;
+      this.load();
+    });
   }
 
   // Take up what a chat page left (handOffChatAction): the row is hidden at

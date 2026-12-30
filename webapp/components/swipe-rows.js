@@ -586,8 +586,9 @@ function armToast(ms) {
 // is made — commit(keepalive) — when the toast lapses, when a newer offer
 // takes its place, or at once (keepalive true) when the page is hidden or
 // left; Undo drops it unmade and calls `onUndo`. The toast stays while a
-// finger or the pointer is on it.
-export function offerUndo(text, onUndo, { commit = null } = {}) {
+// finger or the pointer is on it. `ms` shortens the window (an offer taken
+// up from another page: only what is left of it).
+export function offerUndo(text, onUndo, { commit = null, ms = UNDO_MS } = {}) {
   if (typeof document === 'undefined') return;
   // A newer offer replaces an older one: an older change simply stands, and
   // an older deferred one is made now.
@@ -603,5 +604,5 @@ export function offerUndo(text, onUndo, { commit = null } = {}) {
     dismissUndo();
     onUndo();
   });
-  armToast(UNDO_MS);
+  armToast(Math.max(1000, Math.min(UNDO_MS, Number(ms) || UNDO_MS)));
 }

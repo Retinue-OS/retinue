@@ -3574,7 +3574,7 @@ class RetinueChatPage extends HTMLElement {
         // list this page leaves for offers it.
         offerMoveUndo({
           url: `/chats/${encodeURIComponent(this._id)}/flags`,
-          before,
+          before, row: this._id,
           text: `Moved to the Bin · ${name0}`,
           here: false,
         });

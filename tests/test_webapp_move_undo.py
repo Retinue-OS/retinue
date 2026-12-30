@@ -3,9 +3,11 @@
 list (webapp/components/move-undo.js; docs/dashboard.md "Desk · Shelf · Bin
 on every conversation"). Pins, under Node with a scripted DOM:
 
-- offerMoveUndo shows the Undo toast at once and keeps the offer in
-  sessionStorage; its Undo POSTs exactly the flags it was given back to the
-  item's flags URL and forgets the offer;
+- offerMoveUndo on a page that stays shows the Undo toast and keeps
+  nothing; on a page that leaves (here: false) it keeps the offer in
+  sessionStorage and draws nothing — or, storage blocked, offers it there;
+  Undo POSTs exactly the flags it was given back and reports the list row;
+  a failed Undo shows a notice;
 - adoptMoveUndo (the list the page left for) offers a kept offer within its
   window, and only once; an offer older than UNDO_MS is dropped unoffered;
 - the thread page (conversation.js) and the chat page (chat-page.js) offer
@@ -68,43 +70,56 @@ const ok = async (name, fn) => { await fn(); n += 1; console.log('  ok ', name);
 
 const before = { archived: false, muted: false, binned: false, starred: true };
 
-await ok('the page offers Undo at once and keeps it for its list', async () => {
+await ok('a page that stays offers Undo at once and keeps nothing', async () => {
   offerMoveUndo({ url: '/conversations/abc/flags', before, text: 'Moved to the Bin · Plan' });
   assert.ok(root().html.includes('Moved to the Bin · Plan'));
   assert.ok(root().button, 'an Undo button');
-  assert.ok(mem.has(MOVE_UNDO_KEY));
+  assert.ok(!mem.has(MOVE_UNDO_KEY), 'no second offer for another page');
 });
 
-await ok('its Undo writes the flags back and forgets the offer', async () => {
+await ok('its Undo writes the flags back and reports the row', async () => {
   let done = null;
-  offerMoveUndo({ url: '/chats/x%40y/flags', before, text: 'Moved to the Bin · Mara' }, (r) => { done = r; });
+  offerMoveUndo({ url: '/chats/x%40y/flags', before, row: 'x@y', text: 'Moved to the Bin · Mara' }, (ok, row) => { done = [ok, row]; });
   root().button.click();
   await tick();
   assert.deepEqual(posts.pop(), { url: '/chats/x%40y/flags', body: before });
-  assert.equal(done, true);
-  assert.ok(!mem.has(MOVE_UNDO_KEY));
+  assert.deepEqual(done, [true, 'x@y']);
 });
 
-await ok('the list takes up a kept offer once, and its Undo puts it back', async () => {
-  offerMoveUndo({ url: '/conversations/abc/flags', before, text: 'Moved to the Bin · Plan' });
-  dismissUndo(); // the page left
-  let reloaded = 0;
-  assert.equal(adoptMoveUndo(() => { reloaded += 1; }), true);
-  assert.ok(root().html.includes('Moved to the Bin · Plan'));
+await ok('a page that leaves keeps it for its list, which offers it once', async () => {
+  dismissUndo();
+  const shown = root().html;
+  assert.equal(offerMoveUndo({ url: '/conversations/abc/flags', before, row: 'ara:abc', text: 'Moved to the Bin · Leaving', here: false }), true);
+  assert.equal(root().html, shown, 'no toast on the page that leaves');
+  let got = null;
+  assert.equal(adoptMoveUndo((ok, row) => { got = [ok, row]; }), true);
+  assert.ok(root().html.includes('Leaving'));
   assert.equal(adoptMoveUndo(), false, 'only once');
   root().button.click();
   await tick();
   assert.deepEqual(posts.pop(), { url: '/conversations/abc/flags', body: before });
-  assert.equal(reloaded, 1);
+  assert.deepEqual(got, [true, 'ara:abc']);
 });
 
-await ok('a page that leaves at once only keeps it for its list', async () => {
+await ok('a failed Undo says so', async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: false, status: 403 });
+  let got = null;
+  offerMoveUndo({ url: '/chats/m/flags', before, text: 'Moved to the Bin · M' }, (ok) => { got = ok; });
+  root().button.click();
+  await tick(); await tick();
+  globalThis.fetch = realFetch;
+  assert.equal(got, false);
+  assert.ok(/Not restored/.test(root().html), 'a notice');
   dismissUndo();
-  const shown = roots.length ? root().html : '';
-  offerMoveUndo({ url: '/chats/m/flags', before, text: 'Moved to the Bin · Leaving', here: false });
-  assert.equal(roots.length ? root().html : '', shown, 'no toast here');
-  assert.equal(adoptMoveUndo(), true);
-  assert.ok(root().html.includes('Leaving'));
+});
+
+await ok('storage blocked: the page that leaves offers it itself', async () => {
+  const real = globalThis.sessionStorage;
+  globalThis.sessionStorage = { getItem() { throw new Error('blocked'); }, setItem() { throw new Error('blocked'); }, removeItem() {} };
+  assert.equal(offerMoveUndo({ url: '/chats/m/flags', before, text: 'Moved to the Bin · Blocked', here: false }), false);
+  globalThis.sessionStorage = real;
+  assert.ok(root().html.includes('Blocked'));
   dismissUndo();
 });
 

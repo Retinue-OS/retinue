@@ -89,6 +89,6 @@ export const PLACE_CSS = `
      not need to be). */
   .place-btn.bin { position: relative; margin-left: 11px; }
   .place-btn.bin::before { content: ''; position: absolute; left: -7px; top: 7px; bottom: 7px;
-                           width: 1px; background: var(--line, rgba(231, 235, 242, .18)); }
+                           width: 1px; background: rgba(231, 235, 242, .28); }
   .place-btn.bin:hover:not(:disabled) { background: rgba(255, 138, 128, .16); color: #ff8a80; }
 `;
