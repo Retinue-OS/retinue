@@ -134,6 +134,7 @@ import {
 } from './base.js';
 import { shelf } from './shelf-store.js';
 import { SwipeRows, SWIPE_CSS, STAR_MARK, offerUndo, showNotice, starButtonHtml, UNDO_MS } from './swipe-rows.js';
+import { adoptMoveUndo } from './move-undo.js';
 import { openComposeSheet } from './compose-sheet.js';
 import { dictateButtonHtml, wireDictation, DICTATE_CSS } from './dictate-field.js';
 
@@ -1057,6 +1058,9 @@ class RetinueChats extends RetinueCard {
         // from the stamp, which would pull them back), skipping the opened
         // chat — reading it may move it down its section.
         if (e && e.type === 'pageshow') {
+          // Back from a thread's page (history.back(), no new load): the
+          // Undo of a Bin pressed there.
+          this._adoptMoveUndo();
           const at = this._savedScroll();
           this._restoreScroll = null;
           this._holdPlace = { skip: (at && at.opened) || this._opened || null };
@@ -1116,6 +1120,23 @@ class RetinueChats extends RetinueCard {
     this._timer = setInterval(() => this.load(), REFRESH_MS);
     // A Spam the chat page's menu handed over, with its Undo here.
     if (this._full) this._adoptHandoff();
+    // A Bin pressed on a chat's or a thread's own page: its Undo, here.
+    if (this._full) this._adoptMoveUndo();
+  }
+
+  // The Undo a conversation's page left for its list (move-undo.js). Once
+  // it put the item back, the row joins the layout where it now belongs —
+  // as after the list's own Undo (_changed) — rather than waiting behind
+  // the "new" pill as an arrival would.
+  _adoptMoveUndo() {
+    adoptMoveUndo((ok, row) => {
+      if (!ok) return;
+      if (row) this._mergeIds.add(row);
+      this._dirty = true;
+      this._sig = '';
+      this._epoch += 1;
+      this.load();
+    });
   }
 
   // Take up what a chat page left (handOffChatAction): the row is hidden at

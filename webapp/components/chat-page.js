@@ -150,6 +150,7 @@ import { openAttentionSheet, instructedSummary } from './attention-sheet.js';
 import { shelf, goLive, takeRestore, threadFacts } from './shelf-store.js';
 import { UNDO_MS, offerUndo } from './swipe-rows.js';
 import { placeButtonsHtml, bindPlaceButtons, PLACE_CSS } from './place-buttons.js';
+import { offerMoveUndo } from './move-undo.js';
 // Registers <retinue-conversation>, the companion pane (see _companionHtml).
 // The chat mirror renders no Markdown of its own — what other people sent is
 // shown as sent (linkify below) — so the Markdown renderer and its styles
@@ -3523,6 +3524,10 @@ class RetinueChatPage extends HTMLElement {
   async _moveTo(place) {
     if (!this._chat || this._acting || place === this._place()) return;
     const c0 = this._chat;
+    // What Undo puts back (this._chat takes the answer's flags below).
+    const before = { archived: !!c0.archived, muted: !!c0.muted, binned: false, starred: !!c0.starred,
+      ...(c0.kept ? { kept: true } : {}) };
+    const name0 = c0.name || 'Chat';
     const body = place === 'bin' ? { binned: true }
       : place === 'shelf' && c0.kept && !c0.archived && !c0.binned_at ? { kept: false }
       : place === 'shelf' ? { archived: true, binned: false }
@@ -3565,6 +3570,14 @@ class RetinueChatPage extends HTMLElement {
       }
       if (place === 'bin') {
         shelf.muted(this._shelfKey());
+        // The way back, as after a swipe in the list (move-undo.js): the
+        // list this page leaves for offers it.
+        offerMoveUndo({
+          url: `/chats/${encodeURIComponent(this._id)}/flags`,
+          before, row: this._id,
+          text: `Moved to the Bin · ${name0}`,
+          here: false,
+        });
         location.replace(CHATS_URL);
         return;
       }
@@ -6797,7 +6810,9 @@ const CSS = `
      Minimize and the ⋮, and the tabs and the places take a second row under
      it (tabs left, places right) — never hidden in the menu. */
   @media (max-width: 520px) {
-    .chat-head { flex-wrap: wrap; row-gap: 8px; }
+    /* row-gap: the places (the Bin at the right end) sit under Minimize
+       and the ⋮; a wider gap keeps a tap on one from landing on the other. */
+    .chat-head { flex-wrap: wrap; row-gap: 14px; }
     .chat-head > .head-txt { flex: 1 1 calc(100% - 150px); }
     .chat-head > [data-minimize] { order: 1; }
     .chat-head > .menu-wrap { order: 2; }

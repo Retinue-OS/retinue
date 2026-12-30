@@ -137,6 +137,7 @@ import { Reader, speechAvailable } from './speech.js';
 import { openAttentionSheet } from './attention-sheet.js';
 import { shelf, goLive, takeRestore, threadFacts } from './shelf-store.js';
 import { placeButtonsHtml, bindPlaceButtons, placeOfFlags, PLACE_CSS } from './place-buttons.js';
+import { offerMoveUndo } from './move-undo.js';
 import {
   isContinuous, setContinuous, touchContinuous, forgetContinuous, voiceTimeouts, Vad, VAD_DEFAULTS, LevelMeter,
   modeEntries, endedByAra, noteAraOff,
@@ -3731,6 +3732,9 @@ class RetinueConversation extends HTMLElement {
     if (this._busy || !this._id) return;
     const t0 = this._thread;
     if (!t0 || t0.kind === 'companion' || placeOfFlags(t0) === place) return;
+    // What the Bin's Undo puts back (the thread takes the answer's flags below).
+    const before = { archived: !!t0.archived, muted: !!t0.muted, binned: false, starred: !!t0.starred };
+    const title0 = t0.title || 'Conversation';
     const key = this._key();
     const id = encodeURIComponent(key);
     // Shelf from the Bin: …/archive would leave it binned, so the flags.
@@ -3776,8 +3780,23 @@ class RetinueConversation extends HTMLElement {
           if (out && 'starred' in out) target._thread.starred = !!out.starred;
           else if (place === 'bin') target._thread.starred = false;
         }
-        target._emit('retinue-archived', { id: key, archived, binned: !!binnedAt });
       }
+      // The Bin, like a swipe in the list, can be taken back for a while
+      // (move-undo.js). Offered before the host hears of it: a host with
+      // its list on another page (`list-href`) leaves at once, and the list
+      // there offers it; a host that stays (the home page) offers it here,
+      // and refreshes when it is taken back.
+      if (place === 'bin') {
+        const host = this.getRootNode && this.getRootNode().host;
+        const leaves = !!(host && typeof host._listHref === 'function' && host._listHref());
+        offerMoveUndo({
+          url: `/conversations/${id}/flags`, before, row: `ara:${key}`,
+          text: `Moved to the Bin · ${title0}`, here: !leaves,
+        }, (ok) => {
+          if (ok && host && typeof host._changed === 'function') host._changed();
+        });
+      }
+      if (target) target._emit('retinue-archived', { id: key, archived, binned: !!binnedAt });
     } catch (_err) {
       // keep the thread open; a later read reconciles state
     } finally {
@@ -4311,6 +4330,9 @@ const CSS = `
                  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
                  line-height: 1.3; }
     .thread-bar:not(.bar-slim) .bar-thread { order: 0; }
+    /* The Bin is the group's last button: keep the thread's other actions
+       (About, Minimize) a little further off it. */
+    .bar-thread [data-place-group] { margin-right: 4px; }
     .thread-bar:not(.bar-slim) .bar-actions { order: 1; flex: 1 0 100%; flex-wrap: wrap;
                  row-gap: 6px; }
     :host([back]) .thread-bar:not(.bar-slim) .bar-actions { padding-left: 44px; }
