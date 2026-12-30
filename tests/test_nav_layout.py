@@ -12,6 +12,8 @@ What these pin down:
 - the first visible tab is the default page;
 - a write is partial (a key left out stays), reset brings the default back,
   and a non-list is refused;
+- the gateway serves the home at `/zen` as at `/`, serves nav.js with the
+  layout in it, and refuses a cross-site POST /nav-layout (and /instance);
 - inject() writes the layout as JSON into nav.js's placeholder, only known
   ids, and the result is still a module nav.js's own arrangeTabs() reads
   (checked under Node when it is on PATH).
@@ -118,6 +120,72 @@ def test_inject():
             ["news", "contacts", "home", "conversations", "projects"], res.stdout
     _clear()
     print("ok: the layout reaches nav.js" + ("" if node else " (node not on PATH: module run skipped)"))
+
+
+def _load_gateway():
+    import importlib.util
+    import types
+    tmp = _TMP / "gw"
+    for name, sub in (("CONVERSATIONS_DIR", "convs"), ("CONVERSATION_DIR", "convlog"),
+                      ("CHAMBERS_DIR", "chambers"), ("WEB_GATEWAY_STATE", "state.json"),
+                      ("RETINUE_INSTANCE_FILE", "instance.json")):
+        os.environ[name] = str(tmp / sub)
+    os.environ["WEBAPP_DIR"] = str(REPO_ROOT / "webapp")
+    (tmp / "chambers").mkdir(parents=True, exist_ok=True)
+    if "markdown_it" not in sys.modules:
+        try:
+            import markdown_it  # noqa: F401
+        except ImportError:
+            stub = types.ModuleType("markdown_it")
+            stub.MarkdownIt = object
+            sys.modules["markdown_it"] = stub
+    spec = importlib.util.spec_from_file_location("web_gateway_nav_layout_under_test",
+                                                  REPO_ROOT / "scripts" / "web-gateway.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _handler(gw, path, method="GET", headers=None, body=b""):
+    import io
+    out = {"status": None, "headers": {}}
+    h = object.__new__(gw.Handler)
+    h.path, h.command = path, method
+    h.headers = {"Content-Length": str(len(body)), **(headers or {})}
+    h.rfile, h.wfile = io.BytesIO(body), io.BytesIO()
+    h.send_response = lambda code, message=None: out.__setitem__("status", code)
+    h.send_header = lambda name, value: out["headers"].__setitem__(name, value)
+    h.end_headers = lambda: None
+    return h, out
+
+
+def test_gateway():
+    _clear()
+    gw = _load_gateway()
+    pages = {}
+    for path in ("/", "/zen"):
+        h, out = _handler(gw, path)
+        assert h._maybe_serve_dashboard(), f"{path} not served"
+        assert out["status"] == 200
+        pages[path] = h.wfile.getvalue()
+    assert pages["/"] == pages["/zen"], "/zen is the home page"
+    nl.write_setting(order=FULL, hidden=["apps"])
+    h, out = _handler(gw, "/components/nav.js")
+    assert h._maybe_serve_dashboard()
+    assert b'const LAYOUT = {"order": ["news"' in h.wfile.getvalue()
+    _clear()
+    for path, handle in (("/nav-layout", "_handle_nav_layout_write"), ("/instance", "_handle_instance_write")):
+        body = json.dumps({"order": FULL} if path == "/nav-layout" else {"name": "Evil"}).encode()
+        h, out = _handler(gw, path, "POST", {"Sec-Fetch-Site": "cross-site"}, body)
+        getattr(h, handle)()
+        assert out["status"] == 403, f"{path}: cross-site POST answered {out['status']}"
+    assert nl.status()["customized"] is False and not (_TMP / "gw" / "instance.json").exists()
+    h, out = _handler(gw, "/nav-layout", "POST", {"Sec-Fetch-Site": "same-origin"},
+                      json.dumps({"order": FULL}).encode())
+    h._handle_nav_layout_write()
+    assert out["status"] == 200 and nl.status()["order"] == FULL
+    _clear()
+    print("ok: the gateway serves /zen, injects the layout, and refuses cross-site writes")
 
 
 if __name__ == "__main__":

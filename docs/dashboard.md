@@ -3425,7 +3425,8 @@ Settings › This instance › **Navigation** orders the row's tabs (↑/↓) an
 hides the ones the user does not want (a switch per tab); *Default order*
 brings the stock row back. It is an instance setting, the same on every
 device and in the Android app's embedded settings: `GET/POST /nav-layout`
-(`{order?, hidden?}` as lists of tab ids, or `{reset: true}`), stored in
+(`{order?, hidden?}` as lists of tab ids, or `{reset: true}`; same-origin
+only, like `POST /instance`), stored in
 `RETINUE_NAV_FILE` (default `/root/.retinue/nav.json`;
 `scripts/nav_layout.py`). The stored layout is completed on every read —
 unknown ids dropped, a tab it does not name kept after its default
@@ -3433,11 +3434,16 @@ predecessor — and never hides every tab. The outbox and the gear are not
 tabs and always stay, so a choice can always be undone. A hidden tab's page
 is still served; hiding takes it out of the row only.
 
-**The first visible tab is the default page.** The bare start address `/`
-(the installed app's `start_url`, the Android shell's Home press, a
-notification without a target) opens it when it is not the home; the home
-tab then links to `/?home`, which stays. Deep links (`?item=`, `?wake=1`, a
-`#conversation-…` hash) are never redirected.
+**The first visible tab is the default page.** The home — the attention
+list, the tab labelled *Zen* (id `home`) — has a fixed address of its own,
+**`/zen`**. **`/`** means "home" in the other sense: the first visible tab.
+The installed app's `start_url`, the Android shell's Home press and every
+back link to `/` therefore land on the tab the user put first; while that is
+not Zen, `nav.js` sends a bare `/` there. An address of `/` carrying a deep
+link (`?item=`, `?digest=`, `?wake=1`, a `#conversation-…` hash —
+notifications and the shell's wake use them) belongs to the home and goes to
+`/zen` with the link intact, so no notification needs to know the layout.
+With Zen first (the default) nothing moves: `/` is the home, as before.
 
 The row needs no request for it: the gateway writes the layout in force into
 `nav.js`'s `LAYOUT` placeholder as it serves the file, on the response only,

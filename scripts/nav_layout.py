@@ -11,11 +11,11 @@ its own settings page (settings-instance.html).
     RETINUE_NAV_FILE (default /root/.retinue/nav.json, the persistent volume)
         {"order": ["conversations", "home", …], "hidden": ["apps"]}
 
-The **first visible tab is the default page**: the dashboard's start address
-(`/`, the installed app's start_url, the Android shell's Home press) opens it
-when it is not the home (nav.js does the going, on the client, so it works
-offline from the service worker's cache too). The home itself stays reachable
-under `/?home` while another tab is first.
+The **first visible tab is the default page**: `/` — the installed app's
+start_url, the Android shell's Home press, every back link to the home —
+opens it (nav.js does the going, on the client, so it works offline from the
+service worker's cache too). The attention list itself, the tab labelled Zen
+(id `home`), always has the address `/zen`.
 
 The outbox and the gear at the row's right end are not tabs and are always
 there: the settings must stay reachable to undo a choice. A hidden tab's page

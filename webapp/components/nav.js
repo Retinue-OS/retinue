@@ -36,9 +36,16 @@
 // instance › Navigation; scripts/nav_layout.py). The gateway writes the
 // layout in force into LAYOUT below as it serves this file, so the row needs
 // no request of its own and works offline from the service worker's cache;
-// served as baked (or opened off disk) it is the default. The first visible
-// tab is the default page: the start address `/` opens it when it is not the
-// home, and the home tab then links to `/?home`, which stays.
+// served as baked (or opened off disk) it is the default.
+//
+// The home — the attention list, the tab labelled Zen — has a fixed address
+// of its own, `/zen`. `/` is "home" in the other sense: the first visible
+// tab, whichever it is. The start address, the Android shell's Home press and
+// every back link that goes to `/` therefore land on the tab the user put
+// first; when that is not Zen, `/` sends them on (below). An address of `/`
+// that carries a deep link (a #conversation-… hash, ?item=, ?digest=,
+// ?wake=1 — notifications and the shell's wake use them) is the home's, and
+// goes to `/zen` with it intact.
 //
 // Contacts and the sends queue used to sit in an app dock at the foot of the
 // home, beside the phone's own dialer, SMS, mail and map buttons. Those four
@@ -60,7 +67,7 @@ import { esc } from './base.js';
 import { hasShellSettingsPage, openShellSettings } from './shell.js';
 
 const PAGES = [
-  { id: 'home', href: '/', label: 'Zen', paths: ['/', '/index.html'] },
+  { id: 'home', href: '/zen', label: 'Zen', paths: ['/zen', '/', '/index.html'] },
   // One list for messenger chats, mail threads and conversations with Ara
   // (issue #505): a chat's page and a thread's are its drill-downs. `chats`
   // and `threads` are the names `current` had before, still understood.
@@ -96,25 +103,29 @@ export function arrangeTabs(layout = LAYOUT) {
   const hidden = new Set(layout && Array.isArray(layout.hidden) ? layout.hidden : []);
   let shown = order.filter((id) => !hidden.has(id));
   if (!shown.length) shown = order.slice(0, 1);
-  const home = shown[0] !== 'home';
-  return shown.map((id) => {
-    const p = byId.get(id);
-    // With another tab first, `/` opens that one: the home is `/?home`.
-    return id === 'home' && home ? { ...p, href: '/?home' } : p;
-  });
+  return shown.map((id) => byId.get(id));
 }
 
 // The page the start address opens: the first visible tab.
 export function defaultPage(layout = LAYOUT) { return arrangeTabs(layout)[0]; }
 
-// The start address, bare — no deep link (?item=, ?wake=1, a #conversation-…
-// hash), no `?home` — opens the default page when that is not the home. The
-// Android shell's Home press and an installed app's start_url arrive here.
-if (typeof location !== 'undefined' && (location.pathname === '/' || location.pathname === '/index.html')
-    && !location.search && !location.hash) {
-  const first = defaultPage();
-  if (first.id !== 'home') location.replace(first.href);
+// Where an address of `/` goes, or null to stay: nowhere while Zen is the
+// first tab (`/` is then the home itself); otherwise a bare `/` to the first
+// tab and one carrying a deep link to `/zen`, with the link. Exported for the
+// tests.
+export function rootTarget(loc, layout = LAYOUT) {
+  if (!loc || (loc.pathname !== '/' && loc.pathname !== '/index.html')) return null;
+  const first = defaultPage(layout);
+  if (first.id === 'home') return null;
+  const rest = `${loc.search || ''}${loc.hash || ''}`;
+  return rest ? `/zen${rest}` : first.href;
 }
+
+if (typeof location !== 'undefined') {
+  const target = rootTarget(location);
+  if (target) location.replace(target);
+}
+
 // The icons at the right end: the outbox, then the gear.
 const SENDS = { id: 'sends', href: '/sends', label: 'Pending sends', paths: ['/sends'] };
 const SETTINGS = { id: 'settings', href: '/settings.html', label: 'Settings', paths: ['/settings.html'] };

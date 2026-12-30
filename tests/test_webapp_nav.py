@@ -20,7 +20,9 @@ These checks pin that contract under Node with a scripted DOM:
   place, and closing a thread there goes back to it;
 - the tabs come in the instance's order (scripts/nav_layout.py), Contacts
   before News and Apps by default; hidden ones are left out, never all, and
-  with another tab first that one is the default page and the home `/?home`;
+  with another tab first that one is the default page; Zen (the home) is
+  always `/zen`, a bare `/` goes to the first tab and a deep link at `/` to
+  `/zen`, intact;
 - a tab press is a plain link and always goes — on a page holding unsent
   input too: that input is kept on the device and waits in its field, so
   nothing is held and no note pops up at the bottom of the screen; the
@@ -143,7 +145,7 @@ globalThis.setInterval = () => 0;
 globalThis.clearInterval = () => {};
 
 const shell = await import('./shell.js');
-const nav = await import('./nav.js');
+const navMod = await import('./nav.js');
 await import('./conversations.js');
 const Nav = registry.get('retinue-nav');
 const Card = registry.get('retinue-conversations');
@@ -174,7 +176,7 @@ await ok('a top-level page has no back button', () => {
 await ok('one Conversations tab where Chats and Threads were', () => {
   const nav = mountNav({ current: 'home' });
   const tabs = [...html(nav).matchAll(/<a class="tab" href="([^"]+)"[^>]*>([^<]+)<\/a>/g)].map((m) => [m[1], m[2]]);
-  assert.deepEqual(tabs, [['/', 'Zen'], ['/chats.html', 'Conversations'], ['/projects.html', 'Projects'],
+  assert.deepEqual(tabs, [['/zen', 'Zen'], ['/chats.html', 'Conversations'], ['/projects.html', 'Projects'],
     ['/contacts.html', 'Contacts'], ['/news.html', 'News'], ['/apps.html', 'Apps']]);
   assert.ok(!/>Chats<|>Threads</.test(html(nav)));
   for (const old of ['chats', 'threads']) {
@@ -183,7 +185,6 @@ await ok('one Conversations tab where Chats and Threads were', () => {
 });
 
 await ok('the instance layout orders and hides the tabs; the first shown is the default page', () => {
-  const navMod = nav;
   const ids = (lay) => navMod.arrangeTabs(lay).map((p) => p.id);
   assert.deepEqual(ids(null), ['home', 'conversations', 'projects', 'contacts', 'news', 'apps'], 'default');
   assert.deepEqual(ids({ order: ['news', 'home'], hidden: ['apps'] }),
@@ -192,11 +193,38 @@ await ok('the instance layout orders and hides the tabs; the first shown is the 
     ['home', 'conversations', 'projects', 'contacts', 'news', 'apps'], 'unknown ids and repeats dropped');
   const all = ['home', 'conversations', 'projects', 'contacts', 'news', 'apps'];
   assert.deepEqual(ids({ order: all, hidden: all }), ['home'], 'never no tab at all');
-  // With another tab first, it is the default page and the home is /?home.
+  // With another tab first, it is the default page; Zen keeps /zen either way.
   const lay = { order: ['conversations', 'home'], hidden: [] };
   assert.equal(navMod.defaultPage(lay).id, 'conversations');
-  assert.equal(navMod.arrangeTabs(lay).find((p) => p.id === 'home').href, '/?home');
-  assert.equal(navMod.arrangeTabs(null).find((p) => p.id === 'home').href, '/', 'home first: plain /');
+  assert.equal(navMod.arrangeTabs(lay).find((p) => p.id === 'home').href, '/zen');
+  assert.equal(navMod.arrangeTabs(null).find((p) => p.id === 'home').href, '/zen');
+});
+
+await ok('/ is the first tab: a bare / goes there, a deep link to /zen with it', () => {
+  const at = (pathname, search = '', hash = '') => ({ pathname, search, hash });
+  const conv = { order: ['conversations', 'home'], hidden: [] };
+  // Zen first (the default): / is the home itself, nothing moves.
+  assert.equal(navMod.rootTarget(at('/'), null), null);
+  assert.equal(navMod.rootTarget(at('/', '', '#conversation-x'), null), null);
+  // Another tab first: a bare / (start_url, the Home press, a back link) goes there.
+  assert.equal(navMod.rootTarget(at('/'), conv), '/chats.html');
+  assert.equal(navMod.rootTarget(at('/index.html'), conv), '/chats.html');
+  // A deep link at / is the home's: to /zen, intact.
+  assert.equal(navMod.rootTarget(at('/', '', '#conversation-abc'), conv), '/zen#conversation-abc');
+  assert.equal(navMod.rootTarget(at('/', '?item=t1'), conv), '/zen?item=t1');
+  assert.equal(navMod.rootTarget(at('/', '?wake=1'), conv), '/zen?wake=1');
+  // Zen hidden: a deep link still reaches the home's page.
+  assert.equal(navMod.rootTarget(at('/', '?digest=x'), { order: ['news'], hidden: ['home'] }), '/zen?digest=x');
+  // /zen and every other page stay where they are.
+  assert.equal(navMod.rootTarget(at('/zen'), conv), null);
+  assert.equal(navMod.rootTarget(at('/projects.html'), conv), null);
+});
+
+await ok('/zen underlines the Zen tab', () => {
+  const before = location.pathname;
+  location.pathname = '/zen';
+  assert.match(html(mountNav({})), /href="\/zen" aria-current="page">Zen</);
+  location.pathname = before;
 });
 
 await ok('`back` renders the button first in the row, and it comes and goes', () => {

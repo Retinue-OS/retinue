@@ -328,7 +328,7 @@ class RetinueAttentionSheet extends HTMLElement {
       case 'open':
         if (this._opts.here) { this.close(); break; }
         if (item && item.href) {
-          if (item.kind === 'thread' && location.pathname === '/') {
+          if (item.kind === 'thread' && (location.pathname === '/' || location.pathname === '/zen')) {
             this.close();
             location.hash = item.href.replace(/^\/?#?/, '#');
           } else {

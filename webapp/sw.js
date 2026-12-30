@@ -23,6 +23,7 @@ const SHELL = 'retinue-shell-__SHELL_HASH__';
 const DATA = 'retinue-data-v1';
 const SHELL_ASSETS = [
   '/',
+  '/zen',
   '/conversations.html',
   '/projects.html',
   '/project.html',
@@ -596,7 +597,7 @@ self.addEventListener('fetch', (e) => {
   // cannot load.
   if (url.pathname === '/project.html' || url.pathname === '/chat.html' ||
       url.pathname === '/contacts.html' ||
-      url.pathname === '/viewer.html' || url.pathname === '/') {
+      url.pathname === '/viewer.html' || url.pathname === '/' || url.pathname === '/zen') {
     e.respondWith(caches.match(url.pathname).then((res) => res || fetch(e.request)));
     return;
   }

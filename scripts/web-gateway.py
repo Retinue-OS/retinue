@@ -21924,7 +21924,10 @@ class Handler(BaseHTTPRequestHandler):
 
         Curated data lives under DASHBOARD_DATA_DIR and is served at /data/."""
         path = self.path.split("?", 1)[0]
-        if path in ("/", "/index.html"):
+        # The home under its own address too: `/zen` is always the attention
+        # list, while `/` opens the first tab of the navigation row
+        # (webapp/components/nav.js, scripts/nav_layout.py).
+        if path in ("/", "/index.html", "/zen", "/zen/"):
             return self._serve_static_file(WEBAPP_DIR / "index.html", WEBAPP_DIR,
                                            transform=instance_branding.brand_html)
         if path == "/sw.js":
@@ -26507,7 +26510,10 @@ class Handler(BaseHTTPRequestHandler):
         device: the manifest, the page titles, the icons and the dashboard
         accent follow on the next response (scripts/instance_branding.py), the
         service worker's shell hash moves with them, and the Android shell
-        reads the new name from the manifest for its endpoint menu."""
+        reads the new name from the manifest for its endpoint menu. Same-origin
+        only, like the other settings the user makes for the instance."""
+        if not self._user_act_same_origin():
+            return
         payload = self._read_json_body()
         if payload is None:
             self._send_json(400, {"error": "invalid JSON"})
@@ -26542,6 +26548,10 @@ class Handler(BaseHTTPRequestHandler):
         visible (scripts/nav_layout.py). Shared by every device: nav.js carries
         the layout from the next response on, and the shell hash moves with
         it, so installed clients pick it up like any changed shell file."""
+        # The layout decides what every device opens with: another site's
+        # page must not set it with the user's ambient credential.
+        if not self._user_act_same_origin():
+            return
         payload = self._read_json_body()
         if not isinstance(payload, dict):
             self._send_json(400, {"error": "invalid JSON"})
