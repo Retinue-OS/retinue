@@ -220,7 +220,7 @@ splitters — double-click resets one, dragging news fully down closes it — an
 each card's header toggles between list and card view. Both preferences
 persist per device (`components/device-store.js`: `localStorage` in a browser,
 the app inside the Android shell). Every page opens with the
-navigation row (`components/nav.js`: by default Home · Conversations · Projects · Contacts · News
+navigation row (`components/nav.js`: by default Zen · Conversations · Projects · Contacts · News
 · Apps — order and visible tabs set in Settings › Navigation — then the pending-sends outbox icon and the settings gear), pinned
 while a list page scrolls. On a drill-down (a chat, a project, an open
 thread) it starts with the back button: `<retinue-nav back>` dispatches

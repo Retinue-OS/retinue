@@ -47,7 +47,7 @@ DEFAULT_SETTINGS_FILE = "/root/.retinue/nav.json"
 # book comes before News and Apps: it is browsed as often as the chats.
 DEFAULT_ORDER = ["home", "conversations", "projects", "contacts", "news", "apps"]
 LABELS = {
-    "home": "Home",
+    "home": "Zen",
     "conversations": "Conversations",
     "projects": "Projects",
     "contacts": "Contacts",

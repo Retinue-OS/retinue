@@ -60,7 +60,7 @@ import { esc } from './base.js';
 import { hasShellSettingsPage, openShellSettings } from './shell.js';
 
 const PAGES = [
-  { id: 'home', href: '/', label: 'Home', paths: ['/', '/index.html'] },
+  { id: 'home', href: '/', label: 'Zen', paths: ['/', '/index.html'] },
   // One list for messenger chats, mail threads and conversations with Ara
   // (issue #505): a chat's page and a thread's are its drill-downs. `chats`
   // and `threads` are the names `current` had before, still understood.

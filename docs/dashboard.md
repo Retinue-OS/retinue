@@ -36,7 +36,7 @@ lives in `webapp/` (baked into the image):
   connectivity.
 
 **Navigation is one row at the top of every page**
-(`webapp/components/nav.js`): by default *Home · Conversations · Projects ·
+(`webapp/components/nav.js`): by default *Zen* (the home, the attention list) *· Conversations · Projects ·
 Contacts · News · Apps* (*Apps*: the chambers' own apps,
 `docs/chamber-apps.md`; the order and which tabs are shown are configurable,
 see "The navigation row's layout" below), then an outbox icon for the pending sends (`/sends`, the approval

@@ -174,7 +174,7 @@ await ok('a top-level page has no back button', () => {
 await ok('one Conversations tab where Chats and Threads were', () => {
   const nav = mountNav({ current: 'home' });
   const tabs = [...html(nav).matchAll(/<a class="tab" href="([^"]+)"[^>]*>([^<]+)<\/a>/g)].map((m) => [m[1], m[2]]);
-  assert.deepEqual(tabs, [['/', 'Home'], ['/chats.html', 'Conversations'], ['/projects.html', 'Projects'],
+  assert.deepEqual(tabs, [['/', 'Zen'], ['/chats.html', 'Conversations'], ['/projects.html', 'Projects'],
     ['/contacts.html', 'Contacts'], ['/news.html', 'News'], ['/apps.html', 'Apps']]);
   assert.ok(!/>Chats<|>Threads</.test(html(nav)));
   for (const old of ['chats', 'threads']) {
