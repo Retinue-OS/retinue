@@ -1,6 +1,7 @@
 // <retinue-instance-settings> — the settings of this instance, the same for
 // every device: how it presents itself (name and accent colour, GET/POST
-// /instance), whether it follows focus modes (GET /attention/profile, POST
+// /instance), the navigation row's tab order and hidden tabs (GET/POST
+// /nav-layout), whether it follows focus modes (GET /attention/profile, POST
 // /attention/modes {enabled}), which model each subagent runs on (GET/POST
 // /agent-models), and the system pages (gateways, Claude sign-in, pending sends, the life store).
 //
@@ -31,6 +32,19 @@ const TEMPLATE = `
       <button type="button" class="setting-btn" data-instance-stock-color>Stock colour</button>
     </div>
     <p class="hint" data-instance-note hidden></p>
+  </section>
+
+  <section class="scard" data-nav-layout hidden>
+    <h2>Navigation</h2>
+    <p class="hint">The tabs of the row at the top of every page, on every
+      device: move them up or down, and switch off the ones you do not use.
+      The first tab shown is the page the dashboard opens with. Settings and
+      the pending sends always stay at the row's end.</p>
+    <ol class="nav-layout-rows" data-nav-layout-rows></ol>
+    <div class="shell-actions">
+      <button type="button" class="setting-btn" data-nav-layout-reset>Default order</button>
+    </div>
+    <p class="hint" data-nav-layout-note hidden></p>
   </section>
 
   <section class="scard" data-focus hidden>
@@ -89,6 +103,7 @@ class RetinueInstanceSettings extends HTMLElement {
     this._wired = true;
     this.innerHTML = TEMPLATE;
     this._wireInstance();
+    this._wireNavLayout();
     this._wireFocus();
     this._wireAgentModels();
     this._wireKeyboard();
@@ -201,6 +216,109 @@ class RetinueInstanceSettings extends HTMLElement {
     (async () => {
       try {
         const res = await fetch('/instance', { cache: 'no-store' });
+        if (!res.ok) return;
+        render(await res.json());
+      } catch (_err) { /* card stays hidden */ }
+    })();
+  }
+
+  // The navigation row (GET/POST /nav-layout, scripts/nav_layout.py): one
+  // row per tab in its order, with ↑/↓ to move it and a switch to show it.
+  // Every press saves the whole layout and the card re-renders from the
+  // server's answer, which also says which tab is the default page. The
+  // switch of the last tab shown is disabled: one always stays.
+  _wireNavLayout() {
+    const card = this.querySelector('[data-nav-layout]');
+    const list = this.querySelector('[data-nav-layout-rows]');
+    const reset = this.querySelector('[data-nav-layout-reset]');
+    const note = this.querySelector('[data-nav-layout-note]');
+    let tabs = [];
+    let customized = false;
+    let busy = false;
+    const setBusy = (on) => {
+      busy = on;
+      for (const el of card.querySelectorAll('button, input')) el.disabled = on;
+    };
+    const save = async (body) => {
+      if (busy) return;
+      setBusy(true);
+      try {
+        const res = await fetch('/nav-layout', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        note.textContent = 'Saved. Other pages pick it up when they next load.';
+        note.hidden = false;
+        render(data);
+      } catch (err) {
+        note.textContent = `Could not save: ${err.message}`;
+        note.hidden = false;
+        render({ tabs, customized });
+      } finally {
+        busy = false;
+      }
+    };
+    const layoutOf = (rows) => ({
+      order: rows.map((t) => t.id), hidden: rows.filter((t) => t.hidden).map((t) => t.id),
+    });
+    const render = (data) => {
+      tabs = Array.isArray(data.tabs) ? data.tabs.map((t) => ({ ...t })) : [];
+      if (!tabs.length) { card.hidden = true; this._changed(); return; }
+      card.hidden = false;
+      const shown = tabs.filter((t) => !t.hidden).length;
+      const first = tabs.find((t) => !t.hidden);
+      list.replaceChildren();
+      tabs.forEach((t, i) => {
+        const li = document.createElement('li');
+        li.className = 'nav-layout-row' + (t.hidden ? ' is-hidden' : '');
+        const label = document.createElement('label');
+        label.className = 'nav-layout-label';
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.checked = !t.hidden;
+        box.disabled = !t.hidden && shown === 1;
+        box.setAttribute('aria-label', `Show ${t.label}`);
+        box.addEventListener('change', () => {
+          const rows = tabs.map((r) => (r.id === t.id ? { ...r, hidden: !box.checked } : r));
+          save(layoutOf(rows));
+        });
+        const name = document.createElement('span');
+        name.textContent = t.label;
+        label.append(box, name);
+        if (first && t.id === first.id) {
+          const tag = document.createElement('span');
+          tag.className = 'nav-layout-default';
+          tag.textContent = 'opens first';
+          label.appendChild(tag);
+        }
+        const move = (delta) => {
+          const rows = tabs.slice();
+          const [row] = rows.splice(i, 1);
+          rows.splice(i + delta, 0, row);
+          save(layoutOf(rows));
+        };
+        const up = document.createElement('button');
+        up.type = 'button'; up.className = 'nav-layout-move'; up.textContent = '\u2191';
+        up.setAttribute('aria-label', `Move ${t.label} up`);
+        up.disabled = i === 0;
+        up.addEventListener('click', () => move(-1));
+        const down = document.createElement('button');
+        down.type = 'button'; down.className = 'nav-layout-move'; down.textContent = '\u2193';
+        down.setAttribute('aria-label', `Move ${t.label} down`);
+        down.disabled = i === tabs.length - 1;
+        down.addEventListener('click', () => move(1));
+        li.append(label, up, down);
+        list.appendChild(li);
+      });
+      customized = !!data.customized;
+      reset.disabled = !customized;
+      this._changed();
+    };
+    reset.addEventListener('click', () => save({ reset: true }));
+    (async () => {
+      try {
+        const res = await fetch('/nav-layout', { cache: 'no-store' });
         if (!res.ok) return;
         render(await res.json());
       } catch (_err) { /* card stays hidden */ }

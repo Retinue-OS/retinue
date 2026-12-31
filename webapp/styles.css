@@ -181,6 +181,18 @@ retinue-sparql-workbench .yasgui .controlbar { display: none; }
                     font: inherit; }
 /* One subagent's model dropdown on the Agent models card. */
 .agent-model + .agent-model { margin-top: 8px; }
+.nav-layout-rows { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.nav-layout-row { display: flex; align-items: center; gap: 6px; padding: 4px 4px 4px 10px;
+                  border-radius: 10px; background: var(--card-2); }
+.nav-layout-row.is-hidden .nav-layout-label span:first-of-type { color: var(--muted); text-decoration: line-through; }
+.nav-layout-label { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; min-height: 40px; cursor: pointer; }
+.nav-layout-label input { width: 20px; height: 20px; accent-color: var(--accent); }
+.nav-layout-default { font-size: .75rem; color: var(--accent); border: 1px solid var(--accent);
+                      border-radius: 999px; padding: 1px 8px; }
+.nav-layout-move { flex: none; width: 40px; height: 40px; border-radius: 10px; border: 1px solid var(--line);
+                   background: transparent; color: var(--fg); font-size: 1.05rem; cursor: pointer; }
+.nav-layout-move:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.nav-layout-move:disabled { opacity: .3; cursor: default; }
 .agent-model select { max-width: 60%; min-height: 40px; padding: 0 10px; border-radius: 10px;
                       border: 1px solid var(--line); background: var(--card-2); color: var(--fg);
                       font: inherit; }

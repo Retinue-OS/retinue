@@ -21,7 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WEBAPP = os.path.normpath(os.path.join(HERE, "..", "webapp"))
 
 # Paths the gateway serves from another file than the path says.
-ALIASES = {"/": "/index.html", "/sync-health": "/sync-health.html"}
+ALIASES = {"/": "/index.html", "/zen": "/index.html", "/sync-health": "/sync-health.html"}
 
 STATIC_IMPORT = re.compile(r"""^\s*(?:import|export)\s[^'"]*?\bfrom\s*['"]([^'"]+)['"]|^\s*import\s*['"]([^'"]+)['"]""", re.M)
 SCRIPT_SRC = re.compile(r"""<script\b[^>]*\bsrc=["']([^"']+)["']""", re.I)

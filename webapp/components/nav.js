@@ -22,8 +22,8 @@
 //   <retinue-nav current="conversations"></retinue-nav>
 //   <retinue-nav back current="conversations"></retinue-nav>   (a drill-down)
 //
-// `current` names the page (home · conversations · projects · news · apps ·
-// contacts · sends · settings; `chats` and `threads` are old names of
+// `current` names the page (home · conversations · projects · contacts ·
+// news · apps · sends · settings; `chats` and `threads` are old names of
 // conversations); without it the page is recognised by its
 // path. `back` may come and go (the thread viewer on the home sets it while a
 // thread is open). Plain links, so the row works offline from the service
@@ -31,6 +31,23 @@
 // network). One exception: inside the Android app with a settings page of its
 // own (RetinueShell/4), a plain press on the gear opens that page, which has
 // the phone's settings and this instance's (components/shell.js).
+//
+// The tabs' order, and which are shown, are this instance's (Settings › This
+// instance › Navigation; scripts/nav_layout.py). The gateway writes the
+// layout in force into LAYOUT below as it serves this file, so the row needs
+// no request of its own and works offline from the service worker's cache;
+// served as baked (or opened off disk) it is the default.
+//
+// The home — the attention list, the tab labelled Zen — has a fixed address
+// of its own, `/zen`. `/` is "home" in the other sense: the first visible
+// tab, whichever it is. The start address, the Android shell's Home press and
+// every back link that goes to `/` therefore land on the tab the user put
+// first; when that is not Zen, `/` sends them on (root.js, which runs before
+// the home's modules). While Zen is first its tab links to `/`, so links to
+// a thread (/#conversation-…) stay a change of the hash there. An address of `/`
+// that carries a deep link (a #conversation-… hash, ?item=, ?digest=,
+// ?wake=1 — notifications and the shell's wake use them) is the home's, and
+// goes to `/zen` with it intact.
 //
 // Contacts and the sends queue used to sit in an app dock at the foot of the
 // home, beside the phone's own dialer, SMS, mail and map buttons. Those four
@@ -52,19 +69,68 @@ import { esc } from './base.js';
 import { hasShellSettingsPage, openShellSettings } from './shell.js';
 
 const PAGES = [
-  { id: 'home', href: '/', label: 'Home', paths: ['/', '/index.html'] },
+  { id: 'home', href: '/zen', label: 'Zen', paths: ['/zen', '/', '/index.html'] },
   // One list for messenger chats, mail threads and conversations with Ara
   // (issue #505): a chat's page and a thread's are its drill-downs. `chats`
   // and `threads` are the names `current` had before, still understood.
   { id: 'conversations', href: '/chats.html', label: 'Conversations',
     paths: ['/chats.html', '/chat.html', '/conversations.html'], aliases: ['chats', 'threads'] },
   { id: 'projects', href: '/projects.html', label: 'Projects', paths: ['/projects.html', '/project.html'] },
+  // The address book before News and Apps: it is browsed like the chats.
+  { id: 'contacts', href: '/contacts.html', label: 'Contacts', paths: ['/contacts.html'] },
   { id: 'news', href: '/news.html', label: 'News', paths: ['/news.html'] },
   // The chambers' own apps (docs/chamber-apps.md): the list is a page of
   // the dashboard; an app opens on its own page, /apps/<chamber>/<app>/.
   { id: 'apps', href: '/apps.html', label: 'Apps', paths: ['/apps.html'] },
-  { id: 'contacts', href: '/contacts.html', label: 'Contacts', paths: ['/contacts.html'] },
 ];
+
+// The instance's layout, {order, hidden} — filled in by the gateway
+// (scripts/nav_layout.py, inject()); null is the default.
+const LAYOUT = /*__NAV_LAYOUT__*/null;
+
+// The tabs as the layout puts them: in its order (a tab it does not name
+// keeps its default place after its default predecessor, as the server
+// completes it), without the hidden ones, never none. Exported for the tests.
+export function arrangeTabs(layout = LAYOUT) {
+  const byId = new Map(PAGES.map((p) => [p.id, p]));
+  const order = [];
+  for (const id of (layout && Array.isArray(layout.order) ? layout.order : [])) {
+    if (byId.has(id) && !order.includes(id)) order.push(id);
+  }
+  PAGES.forEach((p, i) => {
+    if (order.includes(p.id)) return;
+    const before = PAGES.slice(0, i).map((q) => q.id).filter((id) => order.includes(id));
+    order.splice(before.length ? order.indexOf(before[before.length - 1]) + 1 : 0, 0, p.id);
+  });
+  const hidden = new Set(layout && Array.isArray(layout.hidden) ? layout.hidden : []);
+  let shown = order.filter((id) => !hidden.has(id));
+  if (!shown.length) shown = order.slice(0, 1);
+  // While Zen is first, `/` is the home itself, and its tab links there: the
+  // threads' links (/#conversation-…, from notifications, the attention list
+  // and Ara's messages) then stay a change of the hash on the home, not a
+  // load of another page. With another tab first, Zen is `/zen`.
+  return shown.map((id) => {
+    const p = byId.get(id);
+    return id === 'home' && shown[0] === 'home' ? { ...p, href: '/' } : p;
+  });
+}
+
+// The page the start address opens: the first visible tab.
+export function defaultPage(layout = LAYOUT) { return arrangeTabs(layout)[0]; }
+
+// Where an address of `/` goes, or null to stay: nowhere while Zen is the
+// first tab (`/` is then the home itself); otherwise a bare `/` to the first
+// tab and one carrying a deep link to `/zen`, with the link. The going is
+// root.js's, which runs before the home's modules; this is the same rule,
+// for the tests and for anyone asking.
+export function rootTarget(loc, layout = LAYOUT) {
+  if (!loc || (loc.pathname !== '/' && loc.pathname !== '/index.html')) return null;
+  const first = defaultPage(layout);
+  if (first.id === 'home') return null;
+  const rest = `${loc.search || ''}${loc.hash || ''}`;
+  return rest ? `/zen${rest}` : first.href;
+}
+
 // The icons at the right end: the outbox, then the gear.
 const SENDS = { id: 'sends', href: '/sends', label: 'Pending sends', paths: ['/sends'] };
 const SETTINGS = { id: 'settings', href: '/settings.html', label: 'Settings', paths: ['/settings.html'] };
@@ -142,7 +208,7 @@ class RetinueNav extends HTMLElement {
       ? '<a class="back" href="/" data-back title="Back" aria-label="Back">&#8249;</a>' : '';
     this.shadowRoot.innerHTML = `<style>${CSS}</style>` +
       `<nav aria-label="Dashboard">${back}<div class="tabs">` +
-      PAGES.map((p) => link(p, 'tab', esc(p.label))).join('') +
+      arrangeTabs().map((p) => link(p, 'tab', esc(p.label))).join('') +
       `</div>${link(SENDS, 'icon', OUTBOX_SVG)}${link(SETTINGS, 'icon', '&#9881;')}</nav>`;
     const btn = this.shadowRoot.querySelector('[data-back]');
     if (btn) btn.addEventListener('click', (e) => this._onBack(e));

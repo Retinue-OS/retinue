@@ -77,6 +77,7 @@ import { shelf } from './shelf-store.js';
 import { SwipeRows, SWIPE_CSS, STAR_MARK, offerUndo, starButtonHtml } from './swipe-rows.js';
 import { modeEntries, pickWakeThread, setContinuous } from './continuous.js';
 import { claimShellEvents, inShell } from './shell.js';
+import { defaultPage } from './nav.js';
 import './companions.js';
 
 const LIST_URL = '/conversations';
@@ -149,6 +150,8 @@ class RetinueConversations extends HTMLElement {
 
   connectedCallback() {
     if (!this.shadowRoot) this.attachShadow({ mode: 'open' });
+    // A page root.js is replacing (another tab is first): act on nothing here.
+    if (typeof window !== 'undefined' && window.RETINUE_LEAVING) return;
     this._full = this.hasAttribute('full');
     // conversations.html lists nothing any more (issue #505): the list of
     // conversations is the Conversations page, chats.html (`list-href`).
@@ -241,7 +244,10 @@ class RetinueConversations extends HTMLElement {
         // its composer (kept on the device), a recording under way is
         // finished for review in its own thread as the thread is left.
         if (type === 'wake') this._wake(true);
-        else if (type === 'home') this._rest();
+        // Home is the first tab: in place when that is this page, else there.
+        else if (type === 'home') {
+          if (defaultPage().id === 'home') this._rest(); else location.assign('/');
+        }
       };
       window.addEventListener('retinue-shell', this._onShell);
     }
