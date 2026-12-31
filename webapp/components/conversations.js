@@ -150,6 +150,8 @@ class RetinueConversations extends HTMLElement {
 
   connectedCallback() {
     if (!this.shadowRoot) this.attachShadow({ mode: 'open' });
+    // A page root.js is replacing (another tab is first): act on nothing here.
+    if (typeof window !== 'undefined' && window.RETINUE_LEAVING) return;
     this._full = this.hasAttribute('full');
     // conversations.html lists nothing any more (issue #505): the list of
     // conversations is the Conversations page, chats.html (`list-href`).

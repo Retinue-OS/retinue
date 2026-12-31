@@ -3439,11 +3439,20 @@ list, the tab labelled *Zen* (id `home`) — has a fixed address of its own,
 **`/zen`**. **`/`** means "home" in the other sense: the first visible tab.
 The installed app's `start_url`, the Android shell's Home press and every
 back link to `/` therefore land on the tab the user put first; while that is
-not Zen, `nav.js` sends a bare `/` there. An address of `/` carrying a deep
+not Zen, a bare `/` goes there. While Zen is first, its tab links to `/`
+itself, so a link to a thread (`/#conversation-…`, from a notification, the
+attention list or a message) stays a change of the hash on the home rather
+than a load of another page; with another tab first, Zen links to `/zen`. An address of `/` carrying a deep
 link (`?item=`, `?digest=`, `?wake=1`, a `#conversation-…` hash —
 notifications and the shell's wake use them) belongs to the home and goes to
 `/zen` with the link intact, so no notification needs to know the layout.
 With Zen first (the default) nothing moves: `/` is the home, as before.
+The going is `webapp/root.js`, a classic script first in `index.html`'s
+head, so it runs before any of the home's modules; the gateway writes the
+first tab's address into it (served as baked, it moves nothing). It marks
+the page as being left (`window.RETINUE_LEAVING`), and the home's cards then
+act on nothing — no thread opened, no microphone started for a wake — on a
+page about to be replaced.
 
 The row needs no request for it: the gateway writes the layout in force into
 `nav.js`'s `LAYOUT` placeholder as it serves the file, on the response only,

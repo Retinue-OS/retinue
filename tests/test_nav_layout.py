@@ -14,6 +14,10 @@ What these pin down:
   and a non-list is refused;
 - the gateway serves the home at `/zen` as at `/`, serves nav.js with the
   layout in it, and refuses a cross-site POST /nav-layout (and /instance);
+- root.js, before any module of the home: as baked (Zen first) it moves
+  nothing; with another tab first the gateway writes that tab into it, a
+  bare `/` goes there, a deep link to `/zen` intact, and the page is marked
+  as being left so the home's modules act on nothing (run under Node);
 - inject() writes the layout as JSON into nav.js's placeholder, only known
   ids, and the result is still a module nav.js's own arrangeTabs() reads
   (checked under Node when it is on PATH).
@@ -173,6 +177,9 @@ def test_gateway():
     h, out = _handler(gw, "/components/nav.js")
     assert h._maybe_serve_dashboard()
     assert b'const LAYOUT = {"order": ["news"' in h.wfile.getvalue()
+    h, out = _handler(gw, "/root.js")
+    assert h._maybe_serve_dashboard()
+    assert b'var FIRST = "/news.html";' in h.wfile.getvalue()
     _clear()
     for path, handle in (("/nav-layout", "_handle_nav_layout_write"), ("/instance", "_handle_instance_write")):
         body = json.dumps({"order": FULL} if path == "/nav-layout" else {"name": "Evil"}).encode()
@@ -186,6 +193,45 @@ def test_gateway():
     assert out["status"] == 200 and nl.status()["order"] == FULL
     _clear()
     print("ok: the gateway serves /zen, injects the layout, and refuses cross-site writes")
+
+
+def test_root_js():
+    _clear()
+    raw = (REPO_ROOT / "webapp" / "root.js").read_bytes()
+    assert nl.inject_root(raw) == raw, "Zen first: root.js as baked"
+    nl.write_setting(order=FULL, hidden=["news"])
+    assert nl.default_page() == "contacts"
+    filled = nl.inject_root(raw)
+    assert b'var FIRST = "/contacts.html";' in filled
+    node = shutil.which("node")
+    if node:
+        script = _TMP / "root-run.mjs"
+        cases = [
+            (raw, "/", "", "", None),
+            (filled, "/", "", "", "/contacts.html"),
+            (filled, "/index.html", "", "", "/contacts.html"),
+            (filled, "/", "?wake=1", "", "/zen?wake=1"),
+            (filled, "/", "", "#conversation-a", "/zen#conversation-a"),
+            (filled, "/zen", "?item=x", "", None),
+            (filled, "/projects.html", "", "", None),
+        ]
+        runner = [
+            "import vm from 'node:vm';",
+            f"const cases = {json.dumps([[c[0].decode(), c[1], c[2], c[3], c[4]] for c in cases])};",
+            "for (const [src, pathname, search, hash, want] of cases) {",
+            "  let got = null;",
+            "  const win = { location: { pathname, search, hash, replace: (u) => { got = u; } } };",
+            "  win.window = win;",
+            "  vm.runInNewContext(src, win);",
+            "  if (got !== want) { console.error(JSON.stringify({pathname, search, hash, got, want})); process.exit(1); }",
+            "  if (!!win.RETINUE_LEAVING !== (want !== null)) { console.error('leaving flag', pathname); process.exit(1); }",
+            "}",
+        ]
+        script.write_text("\n".join(runner))
+        res = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=30)
+        assert res.returncode == 0, res.stderr
+    _clear()
+    print("ok: root.js sends / on before the home runs" + ("" if node else " (node not on PATH: run skipped)"))
 
 
 if __name__ == "__main__":

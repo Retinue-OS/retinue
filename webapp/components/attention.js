@@ -211,6 +211,8 @@ const CSS = `
 
 class RetinueAttention extends HTMLElement {
   connectedCallback() {
+    // A page root.js is replacing (another tab is first): act on nothing here.
+    if (typeof window !== 'undefined' && window.RETINUE_LEAVING) return;
     if (!this.shadowRoot) this.attachShadow({ mode: 'open' });
     this._data = null;
     this._state = 'loading';

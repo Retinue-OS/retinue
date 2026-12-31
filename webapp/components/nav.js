@@ -42,7 +42,9 @@
 // of its own, `/zen`. `/` is "home" in the other sense: the first visible
 // tab, whichever it is. The start address, the Android shell's Home press and
 // every back link that goes to `/` therefore land on the tab the user put
-// first; when that is not Zen, `/` sends them on (below). An address of `/`
+// first; when that is not Zen, `/` sends them on (root.js, which runs before
+// the home's modules). While Zen is first its tab links to `/`, so links to
+// a thread (/#conversation-…) stay a change of the hash there. An address of `/`
 // that carries a deep link (a #conversation-… hash, ?item=, ?digest=,
 // ?wake=1 — notifications and the shell's wake use them) is the home's, and
 // goes to `/zen` with it intact.
@@ -103,7 +105,14 @@ export function arrangeTabs(layout = LAYOUT) {
   const hidden = new Set(layout && Array.isArray(layout.hidden) ? layout.hidden : []);
   let shown = order.filter((id) => !hidden.has(id));
   if (!shown.length) shown = order.slice(0, 1);
-  return shown.map((id) => byId.get(id));
+  // While Zen is first, `/` is the home itself, and its tab links there: the
+  // threads' links (/#conversation-…, from notifications, the attention list
+  // and Ara's messages) then stay a change of the hash on the home, not a
+  // load of another page. With another tab first, Zen is `/zen`.
+  return shown.map((id) => {
+    const p = byId.get(id);
+    return id === 'home' && shown[0] === 'home' ? { ...p, href: '/' } : p;
+  });
 }
 
 // The page the start address opens: the first visible tab.
@@ -111,19 +120,15 @@ export function defaultPage(layout = LAYOUT) { return arrangeTabs(layout)[0]; }
 
 // Where an address of `/` goes, or null to stay: nowhere while Zen is the
 // first tab (`/` is then the home itself); otherwise a bare `/` to the first
-// tab and one carrying a deep link to `/zen`, with the link. Exported for the
-// tests.
+// tab and one carrying a deep link to `/zen`, with the link. The going is
+// root.js's, which runs before the home's modules; this is the same rule,
+// for the tests and for anyone asking.
 export function rootTarget(loc, layout = LAYOUT) {
   if (!loc || (loc.pathname !== '/' && loc.pathname !== '/index.html')) return null;
   const first = defaultPage(layout);
   if (first.id === 'home') return null;
   const rest = `${loc.search || ''}${loc.hash || ''}`;
   return rest ? `/zen${rest}` : first.href;
-}
-
-if (typeof location !== 'undefined') {
-  const target = rootTarget(location);
-  if (target) location.replace(target);
 }
 
 // The icons at the right end: the outbox, then the gear.

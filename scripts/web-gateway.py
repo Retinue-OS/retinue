@@ -1989,8 +1989,11 @@ APP_SETTINGS_ORIGIN = "https://appassets.androidplatform.net"
 
 def _shell_transform(rel: str):
     """The response-only rewrite for a shell file, or None: the navigation row's
-    layout (scripts/nav_layout.py) on nav.js, then the instance branding."""
+    layout (scripts/nav_layout.py) on nav.js, then the instance branding; the
+    first tab's address on root.js."""
     branding = _branding_transform(rel)
+    if rel == "root.js":
+        return nav_layout.inject_root
     if rel != "components/nav.js":
         return branding
     if branding is None:

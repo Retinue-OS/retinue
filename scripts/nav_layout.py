@@ -55,8 +55,19 @@ LABELS = {
     "apps": "Apps",
 }
 
-# The placeholder in webapp/components/nav.js that inject() fills.
+# The pages the tabs open (nav.js's PAGES); the home's is its own address.
+HREFS = {
+    "home": "/zen",
+    "conversations": "/chats.html",
+    "projects": "/projects.html",
+    "contacts": "/contacts.html",
+    "news": "/news.html",
+    "apps": "/apps.html",
+}
+
+# The placeholders inject() fills: nav.js's layout, root.js's first tab.
 _MARKER_RE = re.compile(r"/\*__NAV_LAYOUT__\*/null")
+_FIRST_RE = re.compile(r"/\*__NAV_FIRST__\*/null")
 
 _STORED_CACHE: list = [(None, {})]
 _WRITE_LOCK = threading.Lock()
@@ -200,6 +211,16 @@ def signature() -> str:
         return ""
     lay = layout()
     return ",".join(lay["order"]) + "|" + ",".join(lay["hidden"])
+
+
+def inject_root(raw: bytes) -> bytes:
+    """Return root.js with the first visible tab's address in place of its
+    placeholder — only while that tab is not Zen; otherwise as baked."""
+    page = default_page()
+    if page == "home":
+        return raw
+    value = json.dumps(HREFS[page])
+    return _FIRST_RE.sub(lambda _m: value, raw.decode("utf-8"), count=1).encode("utf-8")
 
 
 def inject(raw: bytes) -> bytes:

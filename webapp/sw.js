@@ -39,6 +39,7 @@ const SHELL_ASSETS = [
   '/layout.js',
   '/viewport.js',
   '/sw-register.js',
+  '/root.js',
   '/manifest.webmanifest',
   '/components/base.js',
   '/components/attention.js',

@@ -20,9 +20,10 @@ These checks pin that contract under Node with a scripted DOM:
   place, and closing a thread there goes back to it;
 - the tabs come in the instance's order (scripts/nav_layout.py), Contacts
   before News and Apps by default; hidden ones are left out, never all, and
-  with another tab first that one is the default page; Zen (the home) is
-  always `/zen`, a bare `/` goes to the first tab and a deep link at `/` to
-  `/zen`, intact;
+  with another tab first that one is the default page and Zen (the home)
+  links to `/zen`; while Zen is first it links to `/`, so links to a thread
+  stay a hash change; a bare `/` goes to the first tab and a deep link at
+  `/` to `/zen`, intact (root.js, checked in tests/test_nav_layout.py);
 - a tab press is a plain link and always goes — on a page holding unsent
   input too: that input is kept on the device and waits in its field, so
   nothing is held and no note pops up at the bottom of the screen; the
@@ -176,7 +177,7 @@ await ok('a top-level page has no back button', () => {
 await ok('one Conversations tab where Chats and Threads were', () => {
   const nav = mountNav({ current: 'home' });
   const tabs = [...html(nav).matchAll(/<a class="tab" href="([^"]+)"[^>]*>([^<]+)<\/a>/g)].map((m) => [m[1], m[2]]);
-  assert.deepEqual(tabs, [['/zen', 'Zen'], ['/chats.html', 'Conversations'], ['/projects.html', 'Projects'],
+  assert.deepEqual(tabs, [['/', 'Zen'], ['/chats.html', 'Conversations'], ['/projects.html', 'Projects'],
     ['/contacts.html', 'Contacts'], ['/news.html', 'News'], ['/apps.html', 'Apps']]);
   assert.ok(!/>Chats<|>Threads</.test(html(nav)));
   for (const old of ['chats', 'threads']) {
@@ -193,11 +194,12 @@ await ok('the instance layout orders and hides the tabs; the first shown is the 
     ['home', 'conversations', 'projects', 'contacts', 'news', 'apps'], 'unknown ids and repeats dropped');
   const all = ['home', 'conversations', 'projects', 'contacts', 'news', 'apps'];
   assert.deepEqual(ids({ order: all, hidden: all }), ['home'], 'never no tab at all');
-  // With another tab first, it is the default page; Zen keeps /zen either way.
+  // With another tab first, it is the default page and Zen is /zen; while Zen
+  // is first it links to /, so thread links (/#conversation-…) stay in place.
   const lay = { order: ['conversations', 'home'], hidden: [] };
   assert.equal(navMod.defaultPage(lay).id, 'conversations');
   assert.equal(navMod.arrangeTabs(lay).find((p) => p.id === 'home').href, '/zen');
-  assert.equal(navMod.arrangeTabs(null).find((p) => p.id === 'home').href, '/zen');
+  assert.equal(navMod.arrangeTabs(null).find((p) => p.id === 'home').href, '/');
 });
 
 await ok('/ is the first tab: a bare / goes there, a deep link to /zen with it', () => {
@@ -223,7 +225,7 @@ await ok('/ is the first tab: a bare / goes there, a deep link to /zen with it',
 await ok('/zen underlines the Zen tab', () => {
   const before = location.pathname;
   location.pathname = '/zen';
-  assert.match(html(mountNav({})), /href="\/zen" aria-current="page">Zen</);
+  assert.match(html(mountNav({})), /href="\/" aria-current="page">Zen</);
   location.pathname = before;
 });
 
