@@ -273,9 +273,10 @@ MAIL_ACCOUNT_NAME = os.environ.get("MAIL_ACCOUNT_NAME", "").strip()
 # verified, and document intake files nothing without the user's tap
 # (docs/doc-intake.md). A named account reads MAIL_AUTHSERV_ID_<NAME>.
 MAIL_AUTHSERV_IDS = frozenset(
-    v.strip().lower().rstrip(".") for v in os.environ.get(
-        f"MAIL_AUTHSERV_ID_{MAIL_ACCOUNT_NAME.upper()}" if MAIL_ACCOUNT_NAME
-        else "MAIL_AUTHSERV_ID", "").split(",") if v.strip())
+    v.strip().lower().rstrip(".") for v in (
+        os.environ.get(f"MAIL_AUTHSERV_ID_{MAIL_ACCOUNT_NAME.upper()}", "")
+        if MAIL_ACCOUNT_NAME else os.environ.get("MAIL_AUTHSERV_ID", "")).split(",")
+    if v.strip())
 
 
 def _config(name: str | None, suffix: str):
