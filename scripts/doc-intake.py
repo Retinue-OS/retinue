@@ -2,21 +2,21 @@
 """Carry out the user's chip on a mailed document that waits
 (docs/doc-intake.md).
 
-When the sorting pass finds an invoice or a receipt on a mail from a sender
-the user has not approved — or an approved sender's document names an IBAN
-their earlier ones never did — the chat's companion gets Ara's note with
-chips. The user's tap starts a dashboard turn, which runs this:
+When the sorting pass finds an invoice or a receipt the intake may not file
+on its own, the chat's companion gets Ara's note with chips, each bound to
+one mail. The user's tap starts a dashboard turn, which runs:
 
-    doc-intake.py --chat "email:~me@example.org:<root-id>" file
-    doc-intake.py --chat "email:~me@example.org:<root-id>" file --approve [--chamber <chamber>]
-    doc-intake.py --chat "email:~me@example.org:<root-id>" ignore
+    doc-intake.py --chat <chat id> --mail <Message-ID> file      # this one
+    doc-intake.py --chat <chat id> --mail <Message-ID> approve   # and future ones
+    doc-intake.py --chat <chat id> --mail <Message-ID> ignore
 
-`file` drops the waiting documents into the letterbox (the Archivist files
-them, through its read-only reader); `--approve` also marks the sender's
-contact (`kb:fileDocuments`), creating one in `--chamber` where there is
-none, so their next documents are filed directly. The gateway takes the call
-only with the proof of a turn the user started (RETINUE_USER_TURN): never from
-an arrival turn, a scheduled job or any other session.
+`file` drops the mail's documents into the letterbox (the Archivist files
+them, through its read-only reader); `approve` also approves the sender's
+exact address, so their next verified documents are filed directly. The
+gateway takes the call only with the proof of the turn the user started by
+tapping that very chip (RETINUE_USER_TURN): it checks the turn runs in this
+chat's companion and answers the chip's exact text — never an arrival turn,
+a scheduled job, another session, or a user message that merely quotes one.
 
 Configuration (environment): CHAT_DRAFT_BACKEND_URL,
 CONVERSATION_BACKEND_TOKEN, RETINUE_USER_TURN, RETINUE_ARRIVAL_TURN — as
@@ -41,22 +41,14 @@ TIMEOUT = float(os.environ.get("CONVERSATION_BACKEND_TIMEOUT", "60"))
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="File or ignore a mailed document that waits.")
     ap.add_argument("--chat", required=True, metavar="ID", help="the mail chat's id")
+    ap.add_argument("--mail", required=True, metavar="MESSAGE_ID", help="the mail's Message-ID")
     ap.add_argument("--url", default=DEFAULT_URL)
-    sub = ap.add_subparsers(dest="action", required=True)
-    f = sub.add_parser("file", help="drop the waiting documents into the letterbox")
-    f.add_argument("--approve", action="store_true",
-                   help="and file this sender's documents directly from now on")
-    f.add_argument("--chamber", help="where to file a new contact for the sender (with --approve)")
-    sub.add_parser("ignore", help="file nothing")
+    ap.add_argument("action", choices=("file", "approve", "ignore"))
     args = ap.parse_args(argv)
     if not TOKEN:
         print("error: CONVERSATION_BACKEND_TOKEN is not set", file=sys.stderr)
         return 2
-    body = {"action": args.action}
-    if args.action == "file":
-        body["approve"] = bool(args.approve)
-        if args.chamber:
-            body["chamber"] = args.chamber
+    body = {"action": args.action, "mail": args.mail}
     headers = {"Content-Type": "application/json", "X-Conversation-Backend-Token": TOKEN}
     if USER_TURN:
         headers["X-User-Turn"] = USER_TURN

@@ -315,14 +315,6 @@ edit made outside the gateway (the CLI, a hand edit) reaches the gate within
 seconds; VIPs set by hand for an unfiled handle (`triage_policy.py vip-add`)
 are left alone.
 
-### Approved for document intake
-
-`kb:fileDocuments true` (`contacts.py update <id> --file-documents`, taken
-back with `--no-file-documents`): invoices and receipts this person mails go
-to the letterbox directly, without asking — unless a document names an IBAN
-their earlier ones never did. Set only on the user's word, normally by the
-*File this one and future ones* chip: [doc-intake.md](doc-intake.md).
-
 ### The instruction
 
 VIP is one switch for "this person matters", and it is coarse: every message

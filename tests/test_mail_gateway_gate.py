@@ -1374,6 +1374,70 @@ def raw(headers: str, mid: str = "m@x.org", body: str = "Hello.\n") -> bytes:
             f"\r\n{body}").encode("utf-8")
 
 
+_AR_OK = ("mx.provider.example; dkim=pass header.i=@corp.example; spf=pass "
+          "(provider: domain of bounce@mailer.corp.example designates 192.0.2.1) "
+          "smtp.mailfrom=bounce@mailer.corp.example; arc=pass (i=1 dmarc=pass "
+          "fromdomain=corp.example); dmarc=pass (p=QUARANTINE dis=NONE) header.from=corp.example")
+
+
+def test_gate_verified_only_by_the_providers_topmost_dmarc_pass():
+    # docs/doc-intake.md, "Verified": the provider's own Authentication-Results
+    # header — the topmost, with MAIL_AUTHSERV_ID — saying dmarc=pass for the
+    # gate sender's domain; nothing else.
+    frm = "From: Billing <billing@corp.example>\r\n"
+
+    def ar(*values):
+        return "".join(f"Authentication-Results: {v}\r\n" for v in values)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = t.load(tmp, MAIL_AUTHSERV_ID="mx.provider.example, MX.Other.example.")
+        cases = {
+            ar(_AR_OK) + frm: True,
+            ar(_AR_OK.replace("mx.provider", "MX.OTHER", 1)) + frm: True,
+            frm: False,                                                # no header
+            ar(_AR_OK.replace("dmarc=pass (p", "dmarc=fail (p")) + frm: False,
+            ar(_AR_OK.replace("dmarc=pass (p", "dmarc=none (p")) + frm: False,
+            # Another domain's pass, a subdomain's, a look-alike's.
+            ar(_AR_OK) + "From: billing@evil.example\r\n": False,
+            ar(_AR_OK) + "From: billing@mail.corp.example\r\n": False,
+            ar(_AR_OK.replace("header.from=corp.example", "header.from=corp.example.evil")) + frm:
+                False,
+            # A forged header the mail brought sits below the provider's own.
+            ar("mx.provider.example; dmarc=fail header.from=corp.example", _AR_OK) + frm: False,
+            # A header from anyone else on top, even above a real one.
+            ar("mx.evil.example; dmarc=pass header.from=corp.example", _AR_OK) + frm: False,
+            # Only the ARC summary says pass: a comment, not the result.
+            ar("mx.provider.example; arc=pass (i=1 dmarc=pass fromdomain=corp.example); "
+               "dmarc=fail header.from=corp.example") + frm: False,
+            # Two results, or none for header.from.
+            ar(_AR_OK + "; dmarc=pass header.from=corp.example") + frm: False,
+            ar("mx.provider.example; dmarc=pass") + frm: False,
+            # No gate sender: nothing to verify.
+            ar(_AR_OK) + "From: billing@corp.example, x@corp.example\r\n": False,
+        }
+        for headers, expected in cases.items():
+            mail = gw.parse_mail(raw(headers))
+            assert mail.gate_verified is expected, (headers, mail.gate_verified)
+    # Unset: nothing is verified.
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = t.load(tmp)
+        assert gw.parse_mail(raw(ar(_AR_OK) + frm)).gate_verified is False
+
+
+def test_gate_verified_reaches_the_record():
+    import inbound_store as ibs
+    with tempfile.TemporaryDirectory() as tmp:
+        _urn, path = ibs.write_message(tmp, channel="email", sender="a@corp.example",
+                                       text="x", message_id="m1", gate_sender="a@corp.example",
+                                       gate_verified=True)
+        assert ibs.read_record(path)["gate_verified"] == "true"
+        assert ibs.P_GATE_VERIFIED in path.read_text()
+        _urn, path = ibs.write_message(tmp, channel="email", sender="a@corp.example",
+                                       text="x", message_id="m2", gate_sender=None,
+                                       gate_verified=True)
+        assert not ibs.read_record(path)["gate_verified"]
+
+
 def test_the_gate_sender_is_the_one_address_of_the_one_from():
     with tempfile.TemporaryDirectory() as tmp:
         gw = t.load(tmp)

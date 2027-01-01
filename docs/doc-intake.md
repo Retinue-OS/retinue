@@ -23,90 +23,163 @@ with `doc`:
   the mail carries none;
 - `bill`: the mail carries an invoice or a receipt as an attachment.
 
-The mark says what the mail is. What follows is fixed, in the gateway, with
-no model (`_intake_on_doc`, called by `TriageRunner` through `on_doc`):
+The mark says what the chat is. What follows is fixed, in the gateway, with
+no model (`_intake_on_doc`, called by `TriageRunner` through `on_doc`). A
+`bill` mark is worked **per mail**: every inbound mail of the chat that
+carries attachments (the newest five) is claimed by its Message-ID and
+worked once, on its own — a second mail in the chat is never taken for the
+first, and no mail is worked twice.
 
-| Mark | Sender | What happens | Bucket |
+| Mark | The mail | What happens | Bucket |
 |---|---|---|---|
-| `notice` | anyone | one line on the notice board (`notices.add`, `ref` = chat id and message count) | proposed for the Bin |
-| `bill` | a contact with `kb:fileDocuments` (approved) | the document attachments go to the letterbox as `mail-<date>-<sender>-<name>`; the IBANs they name are learned | proposed for the Shelf, note "Filed to the letterbox: …" |
-| `bill` | approved, but a document names an IBAN their filed documents never did | nothing filed; Ara's note in the companion: check the IBAN, *File this one* / *Ignore* | Needs you |
-| `bill` | anyone else | nothing filed; Ara's note: *File this one* / *File this one and future ones* / *Ignore* | Needs you |
-| `bill` | no gate sender (the mail's `From` could not be vouched for) | as anyone else's, but no *future ones* chip | Needs you |
+| `notice` | any | one line on the notice board (`ref` = chat id and message count), once per message count | proposed for the Bin |
+| `bill` | verified, from an approved address, passes the IBAN check | its documents go to the letterbox as `mail-<date>-<domain>-<name>.<kind>`; their IBANs are learned | proposed for the Shelf |
+| `bill` | verified, approved, but held by the IBAN check | nothing filed; Ara's note says why: *File this one* / *Ignore* | Needs you |
+| `bill` | verified, not approved | nothing filed; *File this one* / *File this one and future ones* / *Ignore* | Needs you |
+| `bill` | not verified | nothing filed, even from an approved address; *File this one* / *Ignore* | Needs you |
 
-- **Only mail.** A messenger chat's mark is ignored.
-- **The sender is the gate sender** (`kb:gateSender`, [mail-chats.md](mail-chats.md),
-  "Who the sender is"), never the shown `From`: only a sender the mailbox
-  provider's DMARC check stood behind can be approved.
-- **Once per message.** The intake claims each chat's message count
-  (`doc-intake.json`); *Sort again* and feedback get the first decision back
-  and file nothing twice.
-- **Nothing rings.** A notice filed here never opens a thread: an urgent
-  notice needs a frontier session quoting a deadline and a consequence
-  (notices.md). A waiting bill is *Needs you*, at the chat's own importance.
-- **Which attachments.** PDF, JPEG, PNG, TIFF, HEIC and XML, at most ten of
-  20 MB each (`doc_intake.is_document`); a logo or an `.ics` is not filed.
-- **No follow-up turn.** The companion note is written by the gateway with
-  its chips; a chat the intake left waiting gets no triage follow-up.
-- A failure anywhere (the gateway does not serve the attachment, the notice
-  board cannot be written) leaves the sorting's own entry: the user sees the
-  chat as sorted, nothing is filed.
+The chat needs the user while any of its mails waits.
+
+### Verified: the provider's DMARC pass
+
+Every header of a mail is its sender's to write, the `From` included. What a
+sender cannot write is the header the user's own mailbox provider **prepends**
+on receipt: `Authentication-Results`, which states whether the `From` domain
+passed DMARC. The mail gateway (`_gate_verified`) believes exactly that:
+
+- the **topmost** `Authentication-Results` header (a forged one the mail
+  brought sits below the provider's);
+- carrying one of `MAIL_AUTHSERV_ID` (the provider's authserv-id, e.g.
+  `mx.zohomail.eu`) — a header with another id on top is not the provider's;
+- with exactly one `dmarc=` result, `pass`, for a `header.from` equal to the
+  gate sender's domain (comments such as an ARC summary are dropped first).
+
+Then the record carries `kb:gateVerified "true"`. Anything else — no header,
+a `fail`, `none` (a domain that publishes no DMARC policy), another domain, a
+header block cut at its bound, an unreadable mail — is not verified. With
+`MAIL_AUTHSERV_ID` unset, no mail is; intake then never files on its own.
+
+A domain whose DMARC record is `p=none` still passes when the mail aligns:
+DMARC *pass* means SPF or DKIM authenticated the `From` domain, whatever the
+policy says to do with failures. A spoof of that domain fails and is not
+verified.
+
+### Approved: one exact address, in the gateway's state
+
+Approval lives in `doc-intake.json`, keyed by the **exact** gate sender
+address — not on a contact. So a contact matched by a domain (`--add-domain`)
+never approves its domain's other addresses, and no session can approve
+anyone with `contacts.py`: the only way in is the *future ones* chip
+(below). A contact's name is still shown in the note where the exact address
+is filed.
+
+### The IBAN check
+
+A forged invoice from a real sender (a hacked mailbox) changes the account.
+It only matters where a document asks for a payment, so:
+
+- **No IBAN** in a document's text: nothing to redirect — a receipt, a card
+  payment, a paid invoice. Not held.
+- **IBANs present:** every one is found and checked against the IBANs this
+  address's filed documents named. **Any** new one holds the mail — a
+  sender's very first IBAN included: an address approved on a plain receipt
+  does not get its first IBAN through unseen. Filing it (the chip) teaches
+  it.
+- **No text to check:** an image, or a PDF whose text layer is thinner than
+  40 letters and digits a page (a scan, a photo) — held (`scan`). A PDF
+  `pdftotext` cannot read — held (`uncheckable`). An approved sender
+  normally sends PDFs with text, so this is rare.
+
+The reader (`doc_intake.ibans_in`) NFKC-folds the text (fullwidth digits),
+maps Cyrillic and Greek capitals that print like Latin ones, and drops every
+character that is not a Latin letter or digit — so no kind of space
+(no-break, thin, zero-width), dash, dot or line break between the groups
+hides an IBAN. A candidate starts where a registered country code and two
+digits follow a separator, the letters `IBAN`, or the end of an IBAN just
+read (so one printed straight after another is found); it is cut to its
+country's length (ISO 13616 registry) and must pass the mod-97 sum. A chance
+hit (one candidate in 97 passes by luck) only ever holds a document — the
+safe side. IBANs in a QR-bill's code, not printed as text, are not read;
+Swiss QR-bills print the IBAN beside the code.
+
+### Which attachments
+
+An attachment is fetched when the mail calls it a PDF, an image or XML (so a
+logo GIF or an `.ics` costs nothing), at most ten of 20 MB a mail. What it
+*is* is decided by its **bytes** (`doc_intake.sniff`): PDF, JPEG, PNG, TIFF,
+HEIC or XML — anything else is not filed, whatever it was called. A filed
+document gets the extension of the kind it is, never the sender's, so no
+`.csv`, `.html` or `.json` from a mail reaches the letterbox — nor a name a
+chamber's `accepts` glob would route to a watcher with no model.
 
 ## The chips
 
-The note carries, for the session that answers the tap, the exact command as
-agent-only context. The tap is a user turn, and the gateway takes
-`POST /internal/chats/<id>/intake` (`doc-intake.py`) **only with that turn's
-proof** (`X-User-Turn`) and no arrival turn's token — never from a scheduled
-job, an arrival turn or a triage follow-up:
+Ara's note is written by the gateway (no model turn), in the chat's
+companion. Every attachment name and address in it is reduced to letters,
+digits, spaces, dots, dashes and underscores (`shown_name`) and set in a
+code span, so a mail cannot put a chip or a link into it.
 
-    doc-intake.py --chat <id> file                       # this one
-    doc-intake.py --chat <id> file --approve [--chamber C]   # and future ones
-    doc-intake.py --chat <id> ignore
+Each chip's prefill names its action and the mail (`chip_text`: e.g.
+"File this document (ref 3fa91c)."). The tap sends that text as the user's
+message, which starts a user turn; the note's agent-only context gives that
+turn the command:
 
-`--approve` sets `kb:fileDocuments` on the sender's contact
-(`contacts.py update <id> --file-documents`), creating one in `--chamber`
-where the address has none. It is refused for a mail without a gate sender
-and for the IBAN case: a new IBAN is approved by filing that one document,
-and the IBAN is then learned. `--no-file-documents` takes the approval back.
+    doc-intake.py --chat <id> --mail <Message-ID> file
+    doc-intake.py --chat <id> --mail <Message-ID> approve
+    doc-intake.py --chat <id> --mail <Message-ID> ignore
 
-## The IBAN check
+`POST /internal/chats/<id>/intake` takes it only when **all** hold:
 
-A forged invoice from a known sender changes the account. The gateway reads
-each filed document's text with `pdftotext` (a parser; an image has no text,
-so it is never checked), takes the IBANs it names by country length and
-mod-97 sum, and keeps per sender the IBANs their filed documents named. A
-new document is held when it names an IBAN not on that list. A sender's first
-document teaches the list; a document naming none is not held.
+- the turn's proof (`X-User-Turn`) is valid, and no arrival turn's token is
+  sent — never a scheduled job, an arrival turn or a triage follow-up;
+- the turn runs in **this chat's companion** (the proof carries its thread);
+- the user's message the turn answers is **exactly** the chip text for this
+  mail and this action — so a message that quotes a mail, another mail's
+  chip, or the *file* chip used to *approve*, does nothing;
+- the mail waits, and the action is one its note offered (*approve* only for
+  a verified, not yet approved sender).
+
+The state moves atomically (`waiting` → `filing`), so a second tap files
+nothing twice. `approve` files the documents and approves the address;
+filing teaches the documents' IBANs.
 
 ## Safety
 
 - The sorting pass stays tool-less: a crafted mail can at worst mark itself
-  wrongly. Marked `notice`, it writes one line on the board. Marked `bill`
-  from a stranger, it asks the user.
+  wrongly. Marked `notice`, it writes one line on the board. Marked `bill`,
+  it asks the user — unless it is verified from an approved address and
+  passes the IBAN check, in which case it is that sender's document anyway.
 - Filing puts a file in the letterbox, the same place the user's own drops
-  go; the Archivist files it by its chamber's rules. A `mail-` file is read
-  only through the Archivist's read-only reader, whatever its length
-  (`.claude/agents/archivist.md`): the Archivist, which can run commands and
-  write files, never opens a mailed document itself, so a document that
-  tries to instruct its reader reaches one with nothing to act with. This is
-  a rule the Archivist follows, not a sandbox: a file a chamber declares by
-  type (`accepts`) is filed by the watcher and read by no model at all.
+  go. A `mail-` file is read only through the Archivist's read-only reader,
+  whatever its length (`.claude/agents/archivist.md`). This is a rule the
+  Archivist follows, not a sandbox.
+- **Nothing rings.** A notice filed here never opens a thread (notices.md).
+  A waiting bill is *Needs you*, at the chat's own importance.
 - Nothing pays anything. A booked invoice is an open bill the user pays
   themselves.
+- A failure anywhere (the gateway does not serve an attachment, the notice
+  board cannot be written) leaves the sorting's own entry: nothing is filed.
 
 ## Configuration
 
-| Variable | Default | |
-|---|---|---|
-| `DOC_INTAKE` | `1` | `0` leaves the sorting's marks unacted on |
+| Variable | Where | Default | |
+|---|---|---|---|
+| `DOC_INTAKE` | retinue | `1` | `0` leaves the sorting's marks unacted on |
+| `MAIL_AUTHSERV_ID` | mail-gateway | *(unset)* | the provider's authserv-id ([messaging.md](messaging.md)); unset, nothing is verified |
 
-State: `<CHAT_STATE_DIR>/doc-intake.json` — per chat the message count worked
-and the decision, per sender the IBANs learned.
+State: `<CHAT_STATE_DIR>/doc-intake.json` — per mail its state, reason and
+files; per chat its mails; per address the approval and the IBANs learned.
+An approval is taken back by deleting the address's `approved` there (no CLI
+yet).
 
 ## Tests
 
-`tests/test_doc_intake.py` (IBANs, the check, names, the note, the store, the
-answer's mark, the runner's hook), `tests/test_doc_intake_gateway.py` (notice
-once, a stranger's bill waits, the endpoint's user-turn gate, approval and a
-new contact, direct filing, a new IBAN held, switched off).
+`tests/test_doc_intake.py` (IBANs and hostile spellings, the check, sniffing,
+names, the note's chips and escaping, the store, the answer's mark, the
+runner's hook, the Archivist rule); `tests/test_doc_intake_gateway.py` (real
+PDFs through real `pdftotext`: notice once; stranger waits; the endpoint's
+binding to proof, thread and chip text; a second tap; direct filing; a
+receipt with no IBAN; new, hidden and glued IBANs held; scans held; non-
+documents by their bytes; unverified never filed; markup in a name; each mail
+once; switched off); `tests/test_mail_gateway_gate.py`
+(`test_gate_verified_*`: the DMARC reading).

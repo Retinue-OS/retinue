@@ -265,6 +265,17 @@ def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
 # IMAP_HOST, …); a named account reads the _<NAME>-suffixed set and never
 # falls back to the unsuffixed one. They live ONLY in this container.
 MAIL_ACCOUNT_NAME = os.environ.get("MAIL_ACCOUNT_NAME", "").strip()
+# The authserv-id the mailbox provider's inbound servers stamp on the
+# Authentication-Results header they add (RFC 8601), e.g. "mx.zohomail.eu";
+# comma-separated where there are several. Only such a header — the topmost,
+# which a sender cannot place above the provider's own — is believed when it
+# says the From domain passed DMARC (_gate_verified). Unset: no mail is
+# verified, and document intake files nothing without the user's tap
+# (docs/doc-intake.md). A named account reads MAIL_AUTHSERV_ID_<NAME>.
+MAIL_AUTHSERV_IDS = frozenset(
+    v.strip().lower().rstrip(".") for v in os.environ.get(
+        f"MAIL_AUTHSERV_ID_{MAIL_ACCOUNT_NAME.upper()}" if MAIL_ACCOUNT_NAME
+        else "MAIL_AUTHSERV_ID", "").split(",") if v.strip())
 
 
 def _config(name: str | None, suffix: str):
@@ -994,6 +1005,7 @@ class Mail:
     sender: str = ""                        # what it shows as from: From, else Sender; "" if none
     sender_name: str | None = None
     gate_sender: str = ""                   # whom the gate takes it to be from (_gate_sender)
+    gate_verified: bool = False             # the provider vouched for it: DMARC pass (_gate_verified)
     to: list = field(default_factory=list)  # [(address, display name | None)]
     cc: list = field(default_factory=list)
     reply_to: list = field(default_factory=list)   # likewise; whom an answer goes to
@@ -1631,6 +1643,51 @@ def _gate_sender(msg) -> str:
     return address if _ADDRESS_RE.fullmatch(address) else ""
 
 
+# One method result of an Authentication-Results header: "dmarc=pass" and
+# its properties up to the next ";" (RFC 8601, section 2.2).
+_AR_COMMENT_RE = re.compile(r"\([^()]*\)")
+
+
+def _gate_verified(msg, gate_sender: str) -> bool:
+    """Whether the mailbox provider vouched for the gate sender: the topmost
+    Authentication-Results header carries one of MAIL_AUTHSERV_IDS, and says
+    ``dmarc=pass`` for ``header.from`` equal to the gate sender's domain.
+
+    Only the topmost header counts: the provider's server prepends its own
+    above whatever the mail brought, so a header a sender forged sits below
+    it — and one with the provider's id below the top is such a forgery.
+    Anything not exactly that (no id configured, another id on top, two
+    dmarc results, a result for another domain, a header that does not
+    read) is not verified. It decides nothing but whether document intake
+    may file without asking (docs/doc-intake.md)."""
+    if not MAIL_AUTHSERV_IDS or not gate_sender or msg is None:
+        return False
+    try:
+        headers = msg.get_all("Authentication-Results") or []
+        if not headers:
+            return False
+        top = _UNFOLD_RE.sub("", str(headers[0]))
+        if len(top) > MAX_FIELD_BYTES:
+            return False
+        top = _AR_COMMENT_RE.sub(" ", _AR_COMMENT_RE.sub(" ", top))
+        parts = [p.strip() for p in top.split(";")]
+        authserv = (parts[0].split() or [""])[0].lower().rstrip(".")
+        if authserv not in MAIL_AUTHSERV_IDS:
+            return False
+        dmarc = [p for p in parts[1:] if re.match(r"(?i)dmarc\s*=", p)]
+        if len(dmarc) != 1:
+            return False
+        result = re.match(r"(?i)dmarc\s*=\s*([a-z]+)", dmarc[0])
+        froms = re.findall(r"(?i)\bheader\.from\s*=\s*([^\s;]+)", dmarc[0])
+        if not result or result.group(1).lower() != "pass" or len(froms) != 1:
+            return False
+        domain = froms[0].strip().strip('"').translate(_ASCII_LOWER).rstrip(".")
+        domain = domain.rsplit("@", 1)[-1]
+        return domain == gate_sender.rsplit("@", 1)[-1]
+    except Exception:  # noqa: BLE001 - a header that cannot be read vouches for nothing
+        return False
+
+
 def parse_mail(raw: bytes, internal_date: float | None = None) -> Mail:
     """Read one raw mail into what the mirror records.
 
@@ -1660,6 +1717,7 @@ def parse_mail(raw: bytes, internal_date: float | None = None) -> Mail:
     if sender:
         mail.sender, mail.sender_name = sender[0]
     mail.gate_sender = "" if cut else _gate_sender(msg)
+    mail.gate_verified = _gate_verified(msg, mail.gate_sender)
     mail.to = _addresses(msg, "To")
     mail.cc = _addresses(msg, "Cc")
     mail.reply_to = _addresses(msg, "Reply-To")
@@ -2392,6 +2450,7 @@ def read_stub(raw: bytes, internal_date: float | None, reason: str, *,
         end = _HEADER_END_RE.search(raw)
         if (end.start() if end else len(raw)) > MAX_HEADER_BYTES:
             mail.gate_sender = ""
+            mail.gate_verified = False
         return mail
     except (UnreadableMail, NotRead) as exc:
         if isinstance(exc, NotRead) and not go_on:
@@ -5813,6 +5872,7 @@ class Mirror:
             # on past that: the From headers after the cut are not known, so
             # the mail is from nobody the gate can name (_gate_sender).
             mail.gate_sender = ""
+            mail.gate_verified = False
         # On record under another id than it reads under now: the id was one
         # of its bytes, made when its header block did not read (_bare_stub),
         # or the block reads differently than it did. The mail is the same —
@@ -6645,6 +6705,8 @@ class Mirror:
                 else:
                     _urn, path = _ibstore.write_message(
                         INBOUND_STORE_DIR, sender=mail.sender, gate_sender=gate_sender or None,
+                        gate_verified=bool(gate_sender) and mail.gate_verified
+                        and mail.unreadable is None,
                         delivered=not offer, replace=old, sent_as=known_as, **common)
         except Exception:
             for media_id in stored:

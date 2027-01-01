@@ -344,8 +344,9 @@ that accepts the exposure opts in with a number.
 
 Besides the bucket, the pass may mark a mail as a portal notice (`doc:
 notice`, with the board line) or as carrying an invoice or receipt (`doc:
-bill`). The gateway then files the notice on the board, or the document into
-the letterbox from an approved sender, and otherwise asks the user in the
+bill`). The gateway then files the notice on the board, or — for a mail the
+provider verified (DMARC) from an address the user approved, past the IBAN
+check — the document into the letterbox, and otherwise asks the user in the
 companion — fixed steps, no model: [doc-intake.md](doc-intake.md).
 
 ### Protected chats: never proposed for deletion

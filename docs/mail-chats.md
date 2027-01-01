@@ -609,6 +609,7 @@ channels:
 | `kb:subject` | the mail's own subject, decoded |
 | `kb:senderName` | the display name on `From` |
 | `kb:gateSender` | inbound: the address the gate takes the mail to be from (*The gate*, "Who the sender is") — absent when it has none, a header block cut at its bound included, and on a placeholder but one whose block names a VIP or an instructed sender (*The gate*, "As built") |
+| `kb:gateVerified` | inbound, beside `kb:gateSender`: `"true"` where the provider's own `Authentication-Results` header — the topmost, carrying `MAIL_AUTHSERV_ID` — says the From domain passed DMARC for exactly the gate sender's domain; absent otherwise. The gate itself does not read it; document intake files without asking only on it ([doc-intake.md](doc-intake.md)) |
 | `kb:recipient` (multi) | `To` addresses |
 | `kb:cc` (multi) | `Cc` addresses |
 | `kb:inReplyTo` | the parent's id |

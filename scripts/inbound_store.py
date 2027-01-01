@@ -186,6 +186,12 @@ P_SENDER_NAME = KB + "senderName"
 # mail buys a model turn, and nothing else may stand in for it: a record
 # without it is from nobody the gate knows.
 P_GATE_SENDER = KB + "gateSender"
+# On an inbound mail with a gate sender: "true" where the mailbox provider's
+# own Authentication-Results header (the topmost, with its configured
+# authserv-id) says the From domain passed DMARC — the mail gateway's
+# _gate_verified. Absent otherwise. Document intake files a mail's documents
+# without asking only when it is present (docs/doc-intake.md).
+P_GATE_VERIFIED = KB + "gateVerified"
 # To and Cc addresses, one triple each. A set: the record is sorted, so header
 # order is not kept — which is why kb:references, whose order is its meaning,
 # is one literal instead.
@@ -249,7 +255,7 @@ TRIMS = ("deterministic", "wanting", "model")
 # the renderer, the parser and the writers alike, so a field cannot be written
 # by one of them and forgotten by another.
 _MAIL_LITERALS = (("subject_line", P_SUBJECT), ("sender_name", P_SENDER_NAME),
-                  ("gate_sender", P_GATE_SENDER),
+                  ("gate_sender", P_GATE_SENDER), ("gate_verified", P_GATE_VERIFIED),
                   ("in_reply_to", P_IN_REPLY_TO), ("references", P_REFERENCES),
                   ("list_id", P_LIST_ID), ("trim", P_TRIM))
 _MAIL_LISTS = (("recipients", P_RECIPIENT), ("cc", P_CC), ("reply_to", P_REPLY_TO),
@@ -741,7 +747,8 @@ def _check_trim(trim) -> str | None:
 def _mail_fields(*, subject=None, sender_name=None, recipients=None, cc=None,
                  in_reply_to=None, references=None, list_id=None, body_part=None,
                  html_part=None, header_part=None, trim=None, arrived_at=None,
-                 reply_to=None, refused=None, gate_sender=None) -> dict:
+                 reply_to=None, refused=None, gate_sender=None,
+                 gate_verified=False) -> dict:
     """The mail fields of a new record, normalised (see :data:`P_SUBJECT`).
 
     ``references`` is the References header's ids in header order, as one
@@ -756,6 +763,7 @@ def _mail_fields(*, subject=None, sender_name=None, recipients=None, cc=None,
         "subject_line": _one(subject),
         "sender_name": _one(sender_name),
         "gate_sender": _one(gate_sender),
+        "gate_verified": "true" if gate_verified and _one(gate_sender) else None,
         "recipients": _many(recipients),
         "cc": _many(cc),
         "reply_to": _many(reply_to),
@@ -841,6 +849,7 @@ def write_message(
     arrived_at: float | None = None,
     reply_to: list[str] | None = None,
     gate_sender: str | None = None,
+    gate_verified: bool = False,
     replace: str | Path | None = None,
     sent_as: list[str] | None = None,
 ) -> tuple[str, Path]:
@@ -902,7 +911,8 @@ def write_message(
                        cc=cc, in_reply_to=in_reply_to, references=references,
                        list_id=list_id, body_part=body_part, html_part=html_part,
                        header_part=header_part, trim=trim, arrived_at=arrived_at,
-                       reply_to=reply_to, gate_sender=gate_sender),
+                       reply_to=reply_to, gate_sender=gate_sender,
+                       gate_verified=gate_verified),
         "type": T_INBOUND,
         "subject": urn,
         "channel": channel,
