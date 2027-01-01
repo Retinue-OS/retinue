@@ -512,6 +512,9 @@ Messenger chats (the deterministic chat mirror; see scripts/chat_state.py):
                                          while such a turn runs (409 otherwise);
                                          decides the held message's ring when
                                          the turn ends.
+  POST /internal/chats/<id>/intake    -> the user's chip on a mailed document that
+                                         waits (scripts/doc-intake.py; user-turn
+                                         proof only — docs/doc-intake.md)
   POST /internal/chats/<id>/flags     -> an agent archives, mutes or stars a
                                          chat: {archived?, muted?, starred?}
                                          (token-gated like /draft; see
@@ -607,6 +610,7 @@ import chat_state as chat_state_mod
 import chat_rules
 import chat_sweep
 import chat_triage
+import doc_intake
 import contacts as contacts_mod
 import dictation_vocabulary
 import email_client as ec
@@ -625,6 +629,7 @@ import mail_threads
 import mail_trim
 import messenger_gateways
 import news_store
+import notices as notices_mod
 import push_notify
 import triage_policy
 import webdav_share
@@ -10302,6 +10307,7 @@ _CONTACT_RE = re.compile(r"^/contacts/([^/]+)/?$")
 _INTERNAL_CHAT_DRAFT_RE = re.compile(r"^/internal/chats/([^/]+)/draft/?$")
 _INTERNAL_CHAT_VERDICT_RE = re.compile(r"^/internal/chats/([^/]+)/verdict/?$")
 _INTERNAL_CHAT_FLAGS_RE = re.compile(r"^/internal/chats/([^/]+)/flags/?$")
+_INTERNAL_CHAT_INTAKE_RE = re.compile(r"^/internal/chats/([^/]+)/intake/?$")
 # The user's rules (docs/chat-rules.md): /chats/rules[/preview] and one
 # rule's /delete and /restore — for the dashboard and, under /internal, for
 # scripts/chat-rules.py.
@@ -18411,11 +18417,276 @@ def _triage_followup(chat_id: str, entry: dict) -> str | None:
     return attention_store.markup_words(str(stored[-1] or "")) if stored else ""
 
 
+# ── Document intake (docs/doc-intake.md) ────────────────────────────────────
+# What follows from the sorting pass's document mark ("doc": notice | bill),
+# by fixed steps and no model: a portal notice goes on the notice board, a
+# mailed invoice or receipt from an approved sender to the letterbox, anyone
+# else's waits for the user's chip in the chat's companion. The decisions and
+# the IBAN check are scripts/doc_intake.py's; this is the I/O.
+DOC_INTAKE = os.environ.get("DOC_INTAKE", "1").strip().lower() not in ("0", "false", "no", "off")
+_INTAKE_STORE = doc_intake.IntakeStore(CHAT_STATE_DIR / "doc-intake.json")
+_intake_lock = threading.Lock()
+
+
+def _intake_newest_mail(chat_id: str) -> dict | None:
+    """The chat's newest inbound mail as the intake needs it: ``{message_id,
+    gate_sender, sender, sender_name, ts, files: [{ref, name, type}]}`` —
+    only the attachments that are documents (doc_intake.is_document), at
+    most doc_intake.MAX_FILES. None for a chat with no inbound mail."""
+    for _iri, ts, record in _mail_page_records(chat_id):
+        if _T_CHAT_OUTBOUND in record.get(_P_RDF_TYPE, []) or _record_value(record, _P_REMOVED_AT):
+            continue
+        refs = list(record.get(_P_ATTACHMENT, []))
+        meta = _chat_media_meta_lookup(refs) if refs else {}
+        files = [{"ref": r, "name": (meta.get(r) or {}).get("name") or "",
+                  "type": (meta.get(r) or {}).get("type") or ""} for r in refs]
+        files = [f for f in files if doc_intake.is_document(f["name"], f["type"])]
+        return {"message_id": _record_value(record, _P_MESSAGE_ID) or _iri,
+                "gate_sender": (_record_value(record, inbound_store.P_GATE_SENDER) or "").lower(),
+                "sender": _record_value(record, _P_SENDER) or "",
+                "sender_name": _record_value(record, _P_SENDER_NAME) or "",
+                "ts": ts, "files": files[:doc_intake.MAX_FILES]}
+    return None
+
+
+def _intake_fetch(chat_id: str, ref: str) -> bytes | None:
+    """One attachment's bytes from the mail gateway that holds it, the way
+    the media proxy asks (_handle_chat_media); None where none has it."""
+    media_id, _legacy = _parse_media_reference(ref)
+    if not media_id:
+        return None
+    channel, account, _key = chat_state_mod.split_chat_ref(chat_id)
+    for slug, gw in _media_gateways(channel, account, _CHAT_STATE.get(chat_id)):
+        try:
+            with _gateway_request(gw, f"/media/{media_id}", CHAT_SEND_TIMEOUT) as resp:
+                data = resp.read(doc_intake.MAX_BYTES + 1)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue
+            print(f"[web-gateway] doc intake: {slug} answered {exc.code} for an attachment",
+                  flush=True)
+            return None
+        except Exception as exc:  # noqa: BLE001
+            print(f"[web-gateway] doc intake: {slug} unreachable ({exc})", flush=True)
+            continue
+        if not data or len(data) > doc_intake.MAX_BYTES:
+            return None
+        return data
+    return None
+
+
+def _intake_text(blob: bytes, name: str, ctype: str) -> str:
+    """The text of a document, for the IBAN check alone: a PDF's first pages
+    through pdftotext (a parser, no model; bounded in time), an XML file as
+    text; an image has none — an IBAN check then has nothing to compare."""
+    kind = (ctype or "").lower()
+    low = (name or "").lower()
+    if kind == "application/pdf" or low.endswith(".pdf"):
+        try:
+            done = subprocess.run(["pdftotext", "-l", "5", "-q", "-", "-"], input=blob,
+                                  capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else ""
+    if kind in ("application/xml", "text/xml") or low.endswith(".xml"):
+        return blob[:2_000_000].decode("utf-8", "replace")
+    return ""
+
+
+def _intake_drop(chat_id: str, mail: dict, blobs: list[tuple[dict, bytes]]) -> list[str]:
+    """Write the documents into the letterbox: each under its ``mail-…``
+    name, written hidden and renamed into place, so no watcher sees half a
+    file. Returns the names written."""
+    root = letterbox.LETTERBOX_DIR
+    root.mkdir(parents=True, exist_ok=True)
+    at = None
+    try:
+        at = datetime.fromisoformat(str(mail.get("ts") or "").replace("Z", "+00:00"))
+    except ValueError:
+        pass
+    written = []
+    for f, blob in blobs:
+        name = doc_intake.file_name(f.get("name"), mail.get("gate_sender") or mail.get("sender"),
+                                    at, f.get("type"))
+        with _intake_lock:
+            path = doc_intake.unique_path(root, name)
+            tmp = root / f".intake-{uuid.uuid4().hex}"
+            tmp.write_bytes(blob)
+            os.replace(tmp, path)
+        written.append(path.name)
+    return written
+
+
+def _intake_sender_key(person: dict | None, address: str) -> str:
+    return f"person:{person['key']}" if person else f"email:{address}"
+
+
+def _intake_person(address: str) -> dict | None:
+    """The person a gate sender belongs to (the address, else a domain they
+    write from), or None; a broken address book is nobody."""
+    if not address:
+        return None
+    try:
+        return _CONTACTS.find("email", address)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[web-gateway] doc intake: contact lookup failed ({exc})", flush=True)
+        return None
+
+
+def _intake_fetch_all(chat_id: str, files: list[dict]) -> list[tuple[dict, bytes]] | None:
+    out = []
+    for f in files:
+        blob = _intake_fetch(chat_id, f["ref"])
+        if blob is None:
+            return None
+        out.append((f, blob))
+    return out
+
+
+def _intake_ibans(blobs: list[tuple[dict, bytes]]) -> list[str]:
+    found: list[str] = []
+    for f, blob in blobs:
+        for iban in doc_intake.ibans_in(_intake_text(blob, f.get("name"), f.get("type"))):
+            if iban not in found:
+                found.append(iban)
+    return found
+
+
+def _intake_ask(chat_id: str, reason: str, mail: dict, person: dict | None,
+                new_ibans: list[str] | None = None) -> None:
+    """Ara's note with the chips, in the chat's companion (no model turn):
+    the user's tap starts the user turn that carries the choice out."""
+    cid, _created = _chat_companion(chat_id)
+    note = doc_intake.companion_note(
+        sender=mail.get("gate_sender") or mail.get("sender") or None,
+        person=(person or {}).get("name"), files=[f["name"] or "document" for f in mail["files"]],
+        reason=reason, new_ibans=new_ibans)
+    _conv_add_message(cid, "assistant", note, unread=True,
+                      context=doc_intake.companion_context(chat_id, reason))
+
+
+def _intake_on_doc(chat_id: str, entry: dict, chat: dict) -> dict | None:
+    """The sorting marked a chat as a portal notice or a bill: carry it out
+    (docs/doc-intake.md). Returns the fields that replace the sorting's
+    entry, or None to leave it as sorted. Each message count of a chat is
+    worked once; a second sorting of it gets the first decision back."""
+    if not DOC_INTAKE:
+        return None
+    channel = (chat_state_mod.split_chat_id(chat_id) or ("", ""))[0]
+    if not _is_mail(channel):
+        return None
+    seq = chat.get("seq")
+    if not _INTAKE_STORE.claim(chat_id, seq):
+        done = _INTAKE_STORE.chat(chat_id) or {}
+        return done.get("entry")
+    result = None
+    try:
+        result = _intake_work(chat_id, entry, seq)
+    finally:
+        _INTAKE_STORE.set_chat(chat_id, state=(result or {}).get("intake", {}).get("state")
+                               or "left", entry=result)
+    return result
+
+
+def _intake_work(chat_id: str, entry: dict, seq) -> dict | None:
+    if entry.get("doc") == "notice":
+        notice = doc_intake.clean_notice(entry.get("notice") or {})
+        if notice is None:
+            return None
+        rec, _created = notices_mod.add(notice["source"], notice["line"], notice["account"],
+                                        ref=f"{chat_id}#{seq}")
+        return {"bucket": "delete", "note": f"On the notice board: {notice['line']}",
+                "intake": {"state": "notice", "notice": rec.get("id"), "group": rec.get("group")}}
+    if entry.get("doc") != "bill":
+        return None
+    mail = _intake_newest_mail(chat_id)
+    if not mail or not mail["files"]:
+        return None
+    address = mail["gate_sender"]
+    person = _intake_person(address)
+    names = ", ".join(f["name"] or "document" for f in mail["files"])
+    pending = {"message_id": mail["message_id"], "gate_sender": address,
+               "files": mail["files"], "ts": mail["ts"]}
+    if address and person and person.get("file_documents"):
+        blobs = _intake_fetch_all(chat_id, mail["files"])
+        if blobs is None:
+            return None  # the sorting's own word stands; the user sees the chat
+        found = _intake_ibans(blobs)
+        key = _intake_sender_key(person, address)
+        new = doc_intake.iban_check(found, _INTAKE_STORE.known_ibans(key))
+        if new:
+            _intake_ask(chat_id, "iban", mail, person, new)
+            return {"bucket": "action",
+                    "note": f"New IBAN on an invoice from {person['name']}: check before filing.",
+                    "intake": {"state": "waiting", "reason": "iban", "ibans": new, **pending}}
+        written = _intake_drop(chat_id, mail, blobs)
+        _INTAKE_STORE.learn_ibans(key, found)
+        return {"bucket": "archive", "note": f"Filed to the letterbox: {names}",
+                "intake": {"state": "filed", "files": written}}
+    reason = "unknown" if address else "nobody"
+    _intake_ask(chat_id, reason, mail, person)
+    return {"bucket": "action",
+            "note": f"Invoice or receipt ({names}): file it? See Ara.",
+            "intake": {"state": "waiting", "reason": reason, **pending}}
+
+
+def _intake_user_action(chat_id: str, action: str, approve: bool = False,
+                        chamber: str | None = None) -> tuple[int, dict]:
+    """The user's chip, carried out by the user turn it started
+    (POST /internal/chats/<id>/intake, scripts/doc-intake.py): file the
+    waiting documents once, file them and approve the sender, or ignore."""
+    rec = _INTAKE_STORE.chat(chat_id) or {}
+    waiting = ((rec.get("entry") or {}).get("intake") or {})
+    if waiting.get("state") != "waiting":
+        return 409, {"error": "no document of this chat waits for a decision",
+                     "state": waiting.get("state") or rec.get("state")}
+    if action == "ignore":
+        _INTAKE_STORE.set_chat(chat_id, state="ignored",
+                               entry={**rec["entry"], "intake": {**waiting, "state": "ignored"}})
+        return 200, {"ok": True, "state": "ignored"}
+    if action != "file":
+        return 400, {"error": "action is 'file' or 'ignore'"}
+    address = waiting.get("gate_sender") or ""
+    if approve and (not address or waiting.get("reason") == "iban"):
+        return 400, {"error": "this sender cannot be approved here"
+                     + (" (no verified sender address)" if not address else
+                        " (approve a new IBAN by filing this one)")}
+    person = _intake_person(address)
+    if approve and person is None and not chamber:
+        return 400, {"error": "the sender has no contact: give the chamber to file one in"}
+    blobs = _intake_fetch_all(chat_id, waiting.get("files") or [])
+    if blobs is None:
+        return 502, {"error": "the attachments could not be fetched from the mail gateway"}
+    try:
+        if approve:
+            if person is None:
+                person = _CONTACTS.create(chamber, address, [("email", address)],
+                                          file_documents=True)
+                _contact_changed(person, "add")
+            elif not person.get("file_documents"):
+                person = _CONTACTS.update(person["key"], file_documents=True)
+                _contact_changed(person, "update")
+    except contacts_mod.ContactError as exc:
+        return exc.status, {"error": str(exc)}
+    written = _intake_drop(chat_id, waiting, blobs)
+    if address:
+        _INTAKE_STORE.learn_ibans(_intake_sender_key(person, address), _intake_ibans(blobs))
+    _INTAKE_STORE.set_chat(chat_id, state="filed",
+                           entry={**rec["entry"], "bucket": "archive",
+                                  "intake": {**waiting, "state": "filed", "files": written}})
+    _TRIAGE_STORE.update(chat_id, bucket="archive",
+                         note="Filed to the letterbox: " + ", ".join(written),
+                         intake={"state": "filed", "files": written})
+    return 200, {"ok": True, "state": "filed", "files": written,
+                 "approved": bool(approve), "contact": (person or {}).get("key")}
+
+
 _TRIAGE_STORE = chat_triage.TriageStore(CHAT_STATE_DIR / "triage.json")
 _TRIAGE = chat_triage.TriageRunner(
     _TRIAGE_STORE, classify=lambda p: _triage_classify(p),
     digest=lambda c: _triage_digest(c),
-    followup=lambda c, e: _triage_followup(c, e), batch_size=CHAT_TRIAGE_BATCH,
+    followup=lambda c, e: _triage_followup(c, e),
+    on_doc=lambda c, e, chat: _intake_on_doc(c, e, chat), batch_size=CHAT_TRIAGE_BATCH,
     concurrency=CHAT_TRIAGE_CONCURRENCY,
     followup_concurrency=CHAT_TRIAGE_FOLLOWUP_CONCURRENCY,
     followup_max=CHAT_TRIAGE_FOLLOWUPS,
@@ -22555,6 +22826,10 @@ class Handler(BaseHTTPRequestHandler):
         if internal_chat_verdict_match:
             self._handle_internal_chat_verdict(internal_chat_verdict_match.group(1))
             return
+        internal_chat_intake_match = _INTERNAL_CHAT_INTAKE_RE.match(self.path)
+        if internal_chat_intake_match:
+            self._handle_internal_chat_intake(internal_chat_intake_match.group(1))
+            return
         internal_chat_flags_match = _INTERNAL_CHAT_FLAGS_RE.match(self.path)
         if internal_chat_flags_match:
             self._handle_internal_chat_flags(internal_chat_flags_match.group(1))
@@ -23622,6 +23897,35 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(403, {"error": "forbidden"})
             return
         self._send_json(200, _rules_listing())
+
+    def _handle_internal_chat_intake(self, raw_id: str) -> None:
+        """The user's word on a mailed document that waits
+        (docs/doc-intake.md): body ``{action: file|ignore, approve?,
+        chamber?}`` from scripts/doc-intake.py. Token-gated, and taken only
+        with the proof of a dashboard thread's turn the user started
+        (``X-User-Turn``) and no arrival turn's token: filing a stranger's
+        document, and approving a sender for good, are the user's decisions —
+        never a scheduled job's, a triage follow-up's or an arrival turn's."""
+        chat_id = _chat_id_from_path(raw_id)
+        if chat_id is None:
+            self._send_json(404, {"error": "not a chat id"})
+            return
+        payload = self._agent_conversation_payload()
+        if payload is None:
+            return
+        if self.headers.get(ARRIVAL_TURN_HEADER, "").strip():
+            self._send_json(403, {"error": "an arrival turn cannot file a document: "
+                                           "that is the user's word"})
+            return
+        if not _user_turn_valid(self.headers.get(USER_TURN_HEADER, "").strip()):
+            self._send_json(403, {"error": "a mailed document is filed only on the user's "
+                                           "word: from a dashboard thread's turn the user "
+                                           "started (RETINUE_USER_TURN)"})
+            return
+        chamber = payload.get("chamber")
+        self._send_json(*_intake_user_action(
+            chat_id, str(payload.get("action") or ""), payload.get("approve") is True,
+            str(chamber).strip() if isinstance(chamber, str) and chamber.strip() else None))
 
     def _handle_internal_chat_flags(self, raw_id: str) -> None:
         """An agent sets a chat's flags (body {archived?, muted?, starred?,

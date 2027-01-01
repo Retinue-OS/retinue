@@ -484,6 +484,8 @@ def _person_triples(record: dict) -> set[tuple[str, str, str]]:
         out.add((s, _iri(KB + "permit"), _iri(MODE_PREFIX + urllib.parse.quote(mode, safe=""))))
     if record.get("vip"):
         out.add((s, _iri(KB + "vip"), _lit("true", XSD_BOOLEAN)))
+    if record.get("file_documents"):
+        out.add((s, _iri(KB + "fileDocuments"), _lit("true", XSD_BOOLEAN)))
     if record.get("instruction"):
         out.add((s, _iri(KB + "instruction"), _lit(record["instruction"])))
     if record.get("instruction_timing") in INSTRUCTION_TIMINGS:
@@ -583,6 +585,9 @@ def _read_spellings(record: dict, triples, new: dict | None = None) -> set[tuple
             # value decides nothing (a "false" beside a "true") and stays.
             said = _vip_value(obj)
             hit = said is not None and (new is None or said == bool(record.get("vip")))
+        elif pred == KB + "fileDocuments":
+            said = _vip_value(obj)
+            hit = said is not None and (new is None or said == bool(record.get("file_documents")))
         elif pred == KB + "instruction":
             # The record holds every literal that says anything, joined.
             hit = bool(_instruction_texts([obj]))
@@ -616,7 +621,7 @@ def _records_from(triples, path: Path, chamber: str, rel: str) -> list[dict]:
         record = {"iri": iri, "name": "", "sphere": None, "tags": [], "emails": [],
                   "phones": [], "accounts": [], "created": None, "importance": None,
                   "permits": [], "vip": False, "instruction": None, "domains": [],
-                  "instruction_timing": None}
+                  "instruction_timing": None, "file_documents": False}
         tels = []
         importances = []
         for p, o in sorted(props):
@@ -640,6 +645,10 @@ def _records_from(triples, path: Path, chamber: str, rel: str) -> list[dict]:
                 record["permits"].append(urllib.parse.unquote(_iri_value(o)[len(MODE_PREFIX):]))
             elif pred == KB + "vip":
                 record["vip"] = record["vip"] or bool(_vip_value(o))
+            elif pred == KB + "fileDocuments":
+                # Approved for document intake (docs/doc-intake.md): their
+                # mailed invoices and receipts go to the letterbox directly.
+                record["file_documents"] = record["file_documents"] or bool(_vip_value(o))
             elif pred == KB + "instructionTiming":
                 # Two literals that disagree (a hand edit, a merge): the
                 # message is worked as it lands — the side that loses nothing.
@@ -763,6 +772,7 @@ def public(record: dict) -> dict:
             "vip": bool(record.get("vip")), "instruction": record.get("instruction") or None,
             # As filed (null: none filed, which is "arrival").
             "instruction_timing": record.get("instruction_timing") or None,
+            "file_documents": bool(record.get("file_documents")),
             "created": record.get("created")}
 
 
@@ -1007,7 +1017,7 @@ class ContactBook:
     def create(self, chamber: str, name: str, handles=(), *, sphere: str | None = None,
                tags=(), created: str | None = None, importance=None, permits=(),
                vip: bool = False, instruction: str | None = None, domains=(),
-               instruction_timing: str | None = None) -> dict:
+               instruction_timing: str | None = None, file_documents: bool = False) -> dict:
         name = " ".join(str(name or "").split())
         if not name:
             raise ContactError("a contact needs a name")
@@ -1030,7 +1040,8 @@ class ContactBook:
                             created or datetime.now(timezone.utc).replace(microsecond=0).isoformat())
             record.update(importance=_importance(importance), permits=_modes(permits), vip=bool(vip),
                           instruction=_instruction(instruction), domains=specs,
-                          instruction_timing=_timing(instruction_timing))
+                          instruction_timing=_timing(instruction_timing),
+                          file_documents=bool(file_documents))
             for pair in pairs:
                 _add_pair(record, pair)
             path = loc["dir"] / f"{_slug(name)}-{uid[:8]}.nt"
@@ -1041,7 +1052,8 @@ class ContactBook:
                tags=None, add=(), remove=(), importance=False, permits=None,
                vip: bool | None = None, instruction: str | None | bool = False,
                domains=None, add_domains=(), remove_domains=(),
-               instruction_timing: str | None | bool = False) -> dict:
+               instruction_timing: str | None | bool = False,
+               file_documents: bool | None = None) -> dict:
         """Change a person. ``sphere=False`` / ``importance=False`` /
         ``instruction=False`` / ``instruction_timing=False`` leave the field;
         None (or an empty instruction) clears it. ``tags`` / ``permits`` / ``domains`` None leave them; a
@@ -1067,6 +1079,8 @@ class ContactBook:
                 new["permits"] = _modes(permits)
             if vip is not None:
                 new["vip"] = bool(vip)
+            if file_documents is not None:
+                new["file_documents"] = bool(file_documents)
             if instruction is not False and _instruction_text(instruction) != old.get("instruction"):
                 # The instruction as it stands, sent back with a change to
                 # something else (the editors send what they showed), is
@@ -1117,7 +1131,7 @@ def _blank(iri, name, sphere, tags, created) -> dict:
             "tags": sorted({str(t).strip().lower() for t in tags if str(t).strip()} - {sphere}),
             "emails": [], "phones": [], "accounts": [], "created": created,
             "importance": None, "permits": [], "vip": False, "instruction": None, "domains": [],
-            "instruction_timing": None}
+            "instruction_timing": None, "file_documents": False}
 
 
 def _copy(record: dict) -> dict:
@@ -1275,7 +1289,8 @@ def _print(args, value) -> None:
         handles = ", ".join([f"{h['channel']}:{h['handle']}" for h in row["handles"]]
                             + [f"email-domain:{d}" for d in row.get("domains") or []]) or "—"
         spheres = " · ".join(filter(None, [row.get("sphere")] + row.get("tags", [])
-                                    + (["VIP"] if row.get("vip") else [])))
+                                    + (["VIP"] if row.get("vip") else [])
+                                    + (["files documents"] if row.get("file_documents") else [])))
         note = {"phone": " [same phone number, other channel]",
                 "domain": f" [by the domain {row.get('match_domain')}, not this address]"}.get(row.get("match"), "")
         print(f"[{row['id']}] {row['name']} ({row['chamber']}){' — ' + spheres if spheres else ''}{note}\n    {handles}")
@@ -1315,6 +1330,10 @@ def main(argv=None) -> int:
                        help="a Focus mode id they may interrupt (repeatable; replaces on update)")
         p.add_argument("--vip", action=argparse.BooleanOptionalAction, default=None,
                        help="a model works their messages the moment they arrive, on every channel")
+        p.add_argument("--file-documents", action=argparse.BooleanOptionalAction, default=None,
+                       help="approved for document intake: invoices and receipts they mail go "
+                            "to the letterbox directly (docs/doc-intake.md) — only on the "
+                            "user's word")
         p.add_argument("--instruction",
                        help="the user's standing brief for their messages: a model works each one "
                             "by it, and its verdict decides whether the message rings")
@@ -1407,7 +1426,8 @@ def main(argv=None) -> int:
                                  importance=args.importance or None, permits=args.permit or (),
                                  vip=bool(args.vip), instruction=instruction or None,
                                  domains=args.add_domain,
-                                 instruction_timing=args.instruction_timing or None)
+                                 instruction_timing=args.instruction_timing or None,
+                                 file_documents=bool(args.file_documents))
             sync_policy(book)
             commit(book.chambers_dir, record["path"], f"chore(contacts): add {record['name']}")
             _print(args, public(record))
@@ -1441,7 +1461,8 @@ def main(argv=None) -> int:
                                      instruction=instruction, add_domains=args.add_domain,
                                      remove_domains=args.remove_domain,
                                      instruction_timing=(False if args.instruction_timing is None
-                                                         else args.instruction_timing or None))
+                                                         else args.instruction_timing or None),
+                                     file_documents=args.file_documents)
                 records.append(record)
             sync_policy(book)
             for record in records:

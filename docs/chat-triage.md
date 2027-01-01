@@ -340,6 +340,14 @@ prompt forbids. Follow-ups become the default once the backend enforces a
 triage-turn capability that refuses those calls; until then a deployment
 that accepts the exposure opts in with a number.
 
+### Document marks
+
+Besides the bucket, the pass may mark a mail as a portal notice (`doc:
+notice`, with the board line) or as carrying an invoice or receipt (`doc:
+bill`). The gateway then files the notice on the board, or the document into
+the letterbox from an approved sender, and otherwise asks the user in the
+companion — fixed steps, no model: [doc-intake.md](doc-intake.md).
+
 ### Protected chats: never proposed for deletion
 
 Deleting a chat erases the **whole conversation** — on a messenger its
