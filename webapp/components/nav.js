@@ -174,6 +174,9 @@ export function openedFromApp(loc = location, referrer = document.referrer, layo
       ref = takeHop(loc);
       url = ref ? new URL(ref, here) : null;
       if (url && (url.pathname === '/' || url.pathname === '/index.html')) return false;
+      // Through the hop, the same path was another document (a link from one
+      // thread to another): a page of the app like any other.
+      return !!url && url.origin === here.origin;
     }
     return !!url && url.origin === here.origin && url.pathname !== here.pathname;
   } catch (_e) { return false; }

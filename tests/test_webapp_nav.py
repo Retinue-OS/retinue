@@ -573,6 +573,9 @@ await ok("Zen hidden: a link root.js forwarded from / counts as cold unless / wa
   // A link in a project's page: / was reached from the app.
   navMod.newPageForTests(); hop('http://dash/project.html?id=p1');
   assert.equal(navMod.openedFromApp(here('/conversations.html'), 'http://dash/'), true, 'from the app: back');
+  // A link in another thread (the same page, another document): back to it.
+  navMod.newPageForTests(); hop('http://dash/conversations.html#conversation-' + 'a'.repeat(32));
+  assert.equal(navMod.openedFromApp(here('/conversations.html'), 'http://dash/'), true, 'from a thread: back');
   // A stale record, or one for another page, counts for nothing.
   navMod.newPageForTests();
   session.set('retinue-root-hop', JSON.stringify({ to: '/conversations.html', ref: 'http://dash/projects.html', at: Date.now() - 60000 }));
