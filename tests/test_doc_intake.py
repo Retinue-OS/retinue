@@ -163,3 +163,13 @@ if __name__ == "__main__":
             fn()
             print("ok", name)
     print("all doc-intake tests passed")
+
+
+def test_archivist_reads_mailed_documents_only_through_the_reader():
+    # The letterbox prefix of mailed documents and the Archivist's rule that
+    # such files go to the read-only reader, however short, must not drift.
+    prefix = di.PREFIX
+    rules = (ROOT / ".claude" / "agents" / "archivist.md").read_text(encoding="utf-8")
+    assert f"`{prefix}`" in rules
+    assert "always read by the reader" in rules
+    assert "Never open it yourself" in rules

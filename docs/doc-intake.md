@@ -85,12 +85,13 @@ document teaches the list; a document naming none is not held.
   wrongly. Marked `notice`, it writes one line on the board. Marked `bill`
   from a stranger, it asks the user.
 - Filing puts a file in the letterbox, the same place the user's own drops
-  go; the Archivist files it by its chamber's rules. **Not yet enforced:**
-  the Archivist should read a `mail-` file only through its read-only
-  reader, whatever its length. That rule belongs in
-  `.claude/agents/archivist.md` and is left for a follow-up; until then a
-  short mailed document may be read by the Archivist itself, as a short file
-  the user drops in is.
+  go; the Archivist files it by its chamber's rules. A `mail-` file is read
+  only through the Archivist's read-only reader, whatever its length
+  (`.claude/agents/archivist.md`): the Archivist, which can run commands and
+  write files, never opens a mailed document itself, so a document that
+  tries to instruct its reader reaches one with nothing to act with. This is
+  a rule the Archivist follows, not a sandbox: a file a chamber declares by
+  type (`accepts`) is filed by the watcher and read by no model at all.
 - Nothing pays anything. A booked invoice is an open bill the user pays
   themselves.
 
