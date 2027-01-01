@@ -74,6 +74,16 @@ def test_xml_text():
            b"<?pi x?></Inv>")
     assert di.ibans_in(di.xml_text(doc)) == [DE, gb], di.xml_text(doc)
     assert di.xml_text(b"<?xml version='1.0'?><!DOCTYPE i [<!ENTITY k 'DE89'>]><i>&k;</i>") is None
+    # A "<!--" or "<?" that is text inside CDATA opens nothing (Aros, 72206de1).
+    gb2 = "GB82WEST12345698765432"
+    for trick in (b"<![CDATA[<!--]]>", b"<![CDATA[<?]]>"):
+        doc2 = (b"<?xml version='1.0'?><i><n>" + trick + b"</n><a>" + gb2.encode()
+                + b"</a><!-- x --><?p q?></i>")
+        assert di.ibans_in(di.xml_text(doc2)) == [gb2], (trick, di.xml_text(doc2))
+    # A "]]>" inside a comment ends no CDATA; a DOCTYPE inside a comment is no DOCTYPE.
+    assert di.ibans_in(di.xml_text(b"<i><!-- ]]> --><a>" + gb2.encode() + b"</a></i>")) == [gb2]
+    assert di.xml_text(b"<i><!-- <!DOCTYPE i [ --><a>x</a></i>") is not None
+    assert di.xml_text(b"<i><![CDATA[<!ENTITY]]></i>") is not None
     assert di.xml_text(b"<a>&amp;&lt;&#99999999999;</a>").strip().startswith("&<")
 
 

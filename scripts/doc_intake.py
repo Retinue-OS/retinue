@@ -209,12 +209,14 @@ def ibans_in(text: str | None) -> list[str]:
 # markup is taken apart by hand, so that what a reader of the invoice sees —
 # element text and attribute values, with character references decoded — is
 # what the IBAN check reads. Comments and processing instructions are
-# dropped, CDATA is kept as text, every tag becomes a separator. A document
-# that declares entities of its own cannot be read that way: None (held).
+# dropped, CDATA is kept as text, every tag becomes a separator. The three
+# are matched by one pattern, left to right, as an XML parser meets them: a
+# "<!--" that is text inside CDATA starts no comment, and a "]]>" inside a
+# comment ends no CDATA. A document that declares entities of its own
+# cannot be read that way: None (held).
 
-_XML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
-_XML_PI_RE = re.compile(r"<\?.*?\?>", re.S)
-_XML_CDATA_RE = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.S)
+_XML_SPECIAL_RE = re.compile(
+    r"<!--.*?-->|<\?.*?\?>|<!\[CDATA\[(?P<cdata>.*?)\]\]>", re.S)
 _XML_TAG_RE = re.compile(r"<[^<>]*>")
 _XML_ATTR_RE = re.compile(r"""=\s*(?:"([^"]*)"|'([^']*)')""")
 _XML_REF_RE = re.compile(r"&(#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z]+);")
@@ -241,17 +243,20 @@ def xml_text(blob: bytes) -> str | None:
     declares entities (a DOCTYPE with an internal subset), which this does
     not expand."""
     raw = blob.decode("utf-8", "replace")
-    raw = _XML_COMMENT_RE.sub(" ", raw)
-    if re.search(r"<!DOCTYPE[^>]*\[", raw, re.I) or re.search(r"<!ENTITY", raw, re.I):
-        return None
-    raw = _XML_PI_RE.sub(" ", raw)
     parts: list[str] = []
+    markup: list[str] = []   # what lies outside comments, PIs and CDATA
     pos = 0
-    for m in _XML_CDATA_RE.finditer(raw):
+    for m in _XML_SPECIAL_RE.finditer(raw):
+        markup.append(raw[pos:m.start()])
         parts.append(_xml_plain(raw[pos:m.start()]))
-        parts.append(" " + m.group(1) + " ")
+        cdata = m.group("cdata")
+        parts.append(" " if cdata is None else " " + cdata + " ")
         pos = m.end()
+    markup.append(raw[pos:])
     parts.append(_xml_plain(raw[pos:]))
+    outside = " ".join(markup)
+    if re.search(r"<!DOCTYPE[^>]*\[", outside, re.I) or re.search(r"<!ENTITY", outside, re.I):
+        return None
     return "".join(parts)
 
 
@@ -368,6 +373,8 @@ def chip_actions(reason: str) -> tuple[str, ...]:
     """Which chips a waiting mail offers: *future ones* only for a new,
     verified sender — not for an unverified one, and not for a held
     document of an approved one (approving again would not check it)."""
+    if reason == "unfetchable":
+        return ("ignore",)   # nothing to file: the attachment cannot be had
     return ("file", "approve", "ignore") if reason == "unknown" else ("file", "ignore")
 
 
@@ -380,8 +387,9 @@ def companion_note(*, sender: str | None, person: str | None, files: list[str],
     ``reason``: ``unknown`` (a verified sender not approved yet), ``nobody``
     (the provider did not vouch for the sender), ``iban`` (an approved
     sender's document names an IBAN their filed ones never did), ``scan``
-    (it has no text the IBAN check can read) or ``uncheckable`` (it could
-    not be read at all). Every name shown passes shown_name, and sits in a
+    (it has no text the IBAN check can read), ``uncheckable`` (it could
+    not be read at all) or ``unfetchable`` (an attachment the mail gateway
+    will never serve: empty, too large, gone — only *Ignore* is offered). Every name shown passes shown_name, and sits in a
     code span: nothing a mail says can become a chip here."""
     addr = f"`{shown_address(sender)}`" if sender else None
     who = f"{person} ({addr})" if person and addr else (person or addr or "an unknown sender")
@@ -397,6 +405,11 @@ def companion_note(*, sender: str | None, person: str | None, files: list[str],
                if reason == "scan" else "could not be read to check it for a changed IBAN")
         head = (f"**Check before filing.** The document from {who} ({names}) {why}, so I "
                 "haven't filed it. Look at it in the mail before you file it.")
+    elif reason == "unfetchable":
+        head = (f"**Couldn't fetch a document.** The mail from {who} carries {names}, but the "
+                "mail gateway can't serve it (empty, larger than 20 MB, or gone), so I haven't "
+                "filed anything from this mail. Open it in the mail and save it yourself, or "
+                "drop it into the letterbox.")
     elif reason == "nobody":
         head = (f"**Document from a sender I can't verify.** This mail carries {names}, but "
                 "the mail provider didn't confirm who sent it, so I can't approve the sender "

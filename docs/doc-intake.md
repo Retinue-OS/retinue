@@ -28,10 +28,14 @@ no model (`_intake_on_doc`, called by `TriageRunner` through `on_doc`). A
 `bill` mark is worked **per mail**: every inbound mail of the chat that
 carries attachments (the newest five) is claimed by its Message-ID and
 worked once, on its own — a second mail in the chat is never taken for the
-first, and no mail is worked twice. A mail whose attachments the mail
-gateway did not serve is marked `failed` and the chat left **unsorted**, so
-the next sorting (the sweep, *Sort again*) works it again; a claim a
-stopped gateway left `working` for ten minutes is taken again too.
+first, and no mail is worked twice. A mail whose attachments a mail
+gateway could not be asked for (unreachable, an error answer) is marked
+`failed` and the chat left **unsorted**, so the next sorting (the sweep,
+*Sort again*) works it again; a claim a stopped gateway left `working` for
+ten minutes is taken again too. An attachment that will **never** come —
+empty, over 20 MB, or answered 404 by every gateway — is not retried: the
+mail waits (`unfetchable`), nothing of it is filed, and Ara's note tells the
+user, with *Ignore* as the only chip.
 
 | Mark | The mail | What happens | Bucket |
 |---|---|---|---|
@@ -45,7 +49,10 @@ The chat needs the user while any of its mails waits. Otherwise the
 intake speaks for the chat only when the chat's **newest inbound mail** is
 one it filed or ignored: a later mail in the thread — a payment reminder, a
 question — is the sorting's to judge, and an old filed bill never turns it
-into "Filed to the letterbox".
+into "Filed to the letterbox". The sorting's own bucket and note are kept with
+the intake's entry (`intake.sorted`): when a tap decides the last waiting
+mail and the newest mail is such a later one, the chat gets them back and
+leaves *Needs you* at once.
 
 ### Verified: the provider's DMARC pass
 
@@ -121,7 +128,9 @@ An **e-invoice XML** is read as a reader of it sees it
 (`doc_intake.xml_text`, by hand, with no XML library and so no entity
 expansion or fetch): comments and processing instructions dropped, CDATA
 kept, character references decoded, attribute values read, every tag a
-separator. An XML that declares entities of its own is not read — held
+separator. Comments, processing instructions and CDATA are matched in one
+left-to-right pass, as a parser meets them, so a `<!--` that is text inside
+CDATA opens no comment that could swallow the IBAN after it. An XML that declares entities of its own is not read — held
 (`uncheckable`).
 
 **Known limits.** The check reads text only. An IBAN in a QR-bill's code,

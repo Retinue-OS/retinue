@@ -18481,13 +18481,23 @@ def _intake_scan(chat_id: str) -> tuple[list[dict], str | None]:
     return out, newest or None
 
 
+class _IntakeUnreachable(Exception):
+    """No mail gateway could be asked for an attachment (unreachable, or it
+    answered with an error): worth asking again on the next sorting."""
+
+
 def _intake_fetch(chat_id: str, ref: str) -> bytes | None:
     """One attachment's bytes from the mail gateway that holds it, the way
-    the media proxy asks (_handle_chat_media); None where none has it."""
+    the media proxy asks (_handle_chat_media). None where it will never be
+    had — no media reference, empty, over MAX_BYTES, or every gateway asked
+    answered 404: asking again would give the same answer. Raises
+    _IntakeUnreachable where a gateway could not be asked (down, a 5xx):
+    that one may hold it, so the next sorting asks again."""
     media_id, _legacy = _parse_media_reference(ref)
     if not media_id:
         return None
     channel, account, _key = chat_state_mod.split_chat_ref(chat_id)
+    unreachable = None
     for slug, gw in _media_gateways(channel, account, _CHAT_STATE.get(chat_id)):
         try:
             with _gateway_request(gw, f"/media/{media_id}", CHAT_SEND_TIMEOUT) as resp:
@@ -18497,29 +18507,41 @@ def _intake_fetch(chat_id: str, ref: str) -> bytes | None:
                 continue
             print(f"[web-gateway] doc intake: {slug} answered {exc.code} for an attachment",
                   flush=True)
-            return None
+            unreachable = f"{slug} answered {exc.code}"
+            continue
         except Exception as exc:  # noqa: BLE001
             print(f"[web-gateway] doc intake: {slug} unreachable ({exc})", flush=True)
+            unreachable = f"{slug} unreachable"
             continue
         if not data or len(data) > doc_intake.MAX_BYTES:
             return None
         return data
+    if unreachable:
+        raise _IntakeUnreachable(unreachable)
     return None
 
 
-def _intake_documents(chat_id: str, files: list[dict]) -> list[dict] | None:
+def _intake_documents(chat_id: str, files: list[dict],
+                      missing: list[str] | None = None) -> list[dict] | None:
     """The mail's documents as the intake files them: each attachment
     fetched and sniffed by its bytes (doc_intake.sniff) — ``[{name, kind,
     blob}]``, anything that is no document left out. None when one could
-    not be fetched: nothing is decided on half a mail. Of what the bytes
-    say are documents, a mail's images count only where it carries no PDF
-    or XML (doc_intake.documents_of): a logo beside an invoice is neither
-    filed nor taken for a scan."""
+    not be fetched *for now* (_IntakeUnreachable): nothing is decided on
+    half a mail. One that will never be had (empty, too large, gone) is
+    named in ``missing`` — the caller asks the user rather than try again
+    forever. Of what the bytes say are documents, a mail's images count
+    only where it carries no PDF or XML (doc_intake.documents_of): a logo
+    beside an invoice is neither filed nor taken for a scan."""
     got = []
     for f in files:
-        blob = _intake_fetch(chat_id, f["ref"])
-        if blob is None:
+        try:
+            blob = _intake_fetch(chat_id, f["ref"])
+        except _IntakeUnreachable:
             return None
+        if blob is None:
+            if missing is not None:
+                missing.append(f.get("name") or "attachment")
+            continue
         got.append({"name": f.get("name") or "", "kind": doc_intake.sniff(blob), "blob": blob})
     return [got[i] for i in doc_intake.documents_of([g["kind"] for g in got])]
 
@@ -18661,6 +18683,11 @@ def _intake_on_doc(chat_id: str, entry: dict, chat: dict) -> dict | None:
                 _INTAKE_STORE.set_mail(mail["message_id"], **(result or {"state": "failed"}))
             failed = failed or not result or result.get("state") == "failed"
     change = _intake_entry(_INTAKE_STORE.chat_mails(chat_id), newest)
+    if change is not None:
+        # The sorting's own word, kept: once no mail waits and the newest
+        # mail is none the intake acted on, it is the chat's entry again
+        # (_intake_resort) — as a sorting at that point would leave it.
+        change["intake"]["sorted"] = {"bucket": entry.get("bucket"), "note": entry.get("note")}
     if failed:
         # A mail could not be worked: the chat is left unsorted (it stays on
         # the Desk; notes of mails that wait stay in the companion), so the
@@ -18693,12 +18720,22 @@ def _intake_notice(chat_id: str, entry: dict, seq) -> dict | None:
 def _intake_mail(chat_id: str, mail: dict) -> dict:
     """One mail of a chat marked ``bill``: filed, waiting (with the reason)
     or left (no document on it, or its attachments could not be had)."""
-    docs = _intake_documents(chat_id, mail["files"])
+    missing: list[str] = []
+    docs = _intake_documents(chat_id, mail["files"], missing)
     if docs is None:
         return {"state": "failed"}
+    address = mail["gate_sender"]
+    if missing:
+        # An attachment the mail gateway will never serve (empty, over the
+        # size limit, gone): asking again gives the same answer, so the user
+        # is told, once, and nothing of this mail is filed — not half of it.
+        names = [doc_intake.shown_name(n) for n in missing]
+        _intake_ask(chat_id, "unfetchable", mail, [{"name": n} for n in missing])
+        return {"gate_sender": address, "verified": mail["verified"], "names": names,
+                "files": mail["files"], "ts": mail["ts"], "state": "waiting",
+                "reason": "unfetchable", "ibans": []}
     if not docs:
         return {"state": "left"}
-    address = mail["gate_sender"]
     names = [d["name"] or "document" for d in docs]
     base = {"gate_sender": address, "verified": mail["verified"], "names": names,
             "files": mail["files"], "ts": mail["ts"]}
@@ -18735,7 +18772,9 @@ def _intake_entry(mails: list[dict], newest: str | None) -> dict | None:
               "mails": {m["message_id"]: m["state"] for m in acted}}
     if waiting:
         names = ", ".join(doc_intake.shown_name(n) for m in waiting for n in m.get("names") or [])
-        why = ("New IBAN: check before filing" if any(m.get("reason") == "iban" for m in waiting)
+        reasons = {m.get("reason") for m in waiting}
+        why = ("New IBAN: check before filing" if "iban" in reasons
+               else "Attachment could not be fetched" if reasons == {"unfetchable"}
                else "Invoice or receipt: file it?")
         return {"bucket": "action", "note": f"{why} ({names}). See Ara.", "intake": intake}
     filed = [n for m in acted if m.get("message_id") == newest for n in m.get("written") or []]
@@ -18778,8 +18817,9 @@ def _intake_user_action(chat_id: str, message_id: str, action: str,
     if _INTAKE_STORE.take(message_id, "waiting", state="filing") is None:
         return 409, {"error": "already decided"}
     try:
-        docs = _intake_documents(chat_id, rec.get("files") or [])
-        if not docs:
+        missing: list[str] = []
+        docs = _intake_documents(chat_id, rec.get("files") or [], missing)
+        if not docs or missing:
             _INTAKE_STORE.set_mail(message_id, state="waiting")
             return 502, {"error": "the attachments could not be fetched from the mail gateway"}
         written = _intake_drop({**rec, "message_id": message_id}, docs)
@@ -18800,14 +18840,31 @@ def _intake_user_action(chat_id: str, message_id: str, action: str,
 
 
 def _intake_resort(chat_id: str) -> None:
-    """The chat's sorting entry again, from its mails as they stand now."""
+    """The chat's sorting entry again, from its mails as they stand now.
+    Where the intake no longer speaks for the chat (nothing waits, and its
+    newest mail is a later one without documents), the sorting's own
+    entry, kept in ``intake.sorted``, comes back — never a stale *Needs
+    you* for a mail already decided."""
     try:
         _mails, newest = _intake_scan(chat_id)
     except Exception:  # noqa: BLE001 - the store is down: judge by the mails the intake knows
         newest = None
     entry = _intake_entry(_INTAKE_STORE.chat_mails(chat_id), newest)
+    cur = _TRIAGE_STORE.entry(chat_id) or {}
+    cur_intake = cur.get("intake") if isinstance(cur.get("intake"), dict) else {}
+    sorted_ = cur_intake.get("sorted") if isinstance(cur_intake.get("sorted"), dict) else None
     if entry is not None:
+        if sorted_ is not None:
+            entry["intake"]["sorted"] = sorted_
         _TRIAGE_STORE.update(chat_id, **entry)
+        return
+    if not cur_intake:
+        return   # the entry there is the sorting's own already
+    bucket = (sorted_ or {}).get("bucket")
+    _TRIAGE_STORE.update(chat_id, intake=None,
+                         bucket=bucket if bucket in chat_triage.BUCKETS else "action",
+                         note=(sorted_ or {}).get("note")
+                         or "Documents decided; a later mail in this thread is still to read.")
 
 
 _TRIAGE_STORE = chat_triage.TriageStore(CHAT_STATE_DIR / "triage.json")

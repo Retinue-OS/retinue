@@ -132,6 +132,36 @@ def main() -> int:
         wg.send_message = real_send
         assert seen["info"] == {"thread": cid0, "text": "File this document (ref abc)."}, seen
 
+        # ── The real fetch: what will never come is None, a gateway that
+        # cannot be asked raises (retried). Gateways and answers stubbed.
+        import contextlib, io, urllib.error as ue
+        answers = {}
+
+        @contextlib.contextmanager
+        def fake_req(gw, path, timeout):
+            a = answers[gw]
+            if isinstance(a, Exception):
+                raise a
+            yield io.BytesIO(a)
+        real_gws, real_req = wg._media_gateways, wg._gateway_request
+        wg._media_gateways = lambda *a: [("g1", "g1"), ("g2", "g2")]
+        wg._gateway_request = fake_req
+        ref = "urn:retinue:media:email:" + "ab" * 16
+        assert wg._parse_media_reference(ref)[0], ref
+        h404 = ue.HTTPError("u", 404, "nf", {}, None)
+        h503 = ue.HTTPError("u", 503, "down", {}, None)
+        for g1, g2, want in ((h404, h404, None), (h404, b"%PDF-1", b"%PDF-1"),
+                             (b"", b"x", None), (b"x" * (wg.doc_intake.MAX_BYTES + 1), b"x", None),
+                             (h503, b"ok", b"ok"), (h503, h404, "raise"),
+                             (OSError("refused"), h404, "raise")):
+            answers.update(g1=g1, g2=g2)
+            try:
+                got = wg._intake_fetch(CHAT, ref)
+            except wg._IntakeUnreachable:
+                got = "raise"
+            assert got == want, (g1, g2, got)
+        wg._media_gateways, wg._gateway_request = real_gws, real_req
+
         state = {"mails": [], "blobs": {}}
         # The chat's mails (newest first) and its newest inbound mail, which
         # may be one without attachments (a reminder): "newest".
@@ -139,7 +169,8 @@ def main() -> int:
                                            state.get("newest") or (
                                                state["mails"][-1]["message_id"]
                                                if state["mails"] else None))
-        wg._intake_fetch = lambda chat_id, ref: state["blobs"].get(ref)
+        # As the real one: an empty or missing attachment is None (never to be had).
+        wg._intake_fetch = lambda chat_id, ref: state["blobs"].get(ref) or None
         companion, _ = wg._chat_companion(CHAT)
 
         def notes():
@@ -340,12 +371,35 @@ def main() -> int:
 
         # ── The mail gateway is down: unsorted, worked on the next sorting. ──
         add_mail("<m17@telco>", [_pdf(FILLER + CH)])
-        blob = state["blobs"].pop("urn:retinue:media:email:<m17@telco>-0")
+        real_fetch = wg._intake_fetch
+        wg._intake_fetch = lambda c, r: (_ for _ in ()).throw(wg._IntakeUnreachable("down"))
         assert sort(14) == {"retry": "an attachment could not be fetched from the mail gateway"}
         assert wg._INTAKE_STORE.mail("<m17@telco>")["state"] == "failed"
-        state["blobs"]["urn:retinue:media:email:<m17@telco>-0"] = blob
+        wg._intake_fetch = real_fetch
         sort(15)
         assert wg._INTAKE_STORE.mail("<m17@telco>")["state"] == "filed"
+
+        # ── An attachment that will never come (empty, too large, gone): the
+        # user is asked once, with only Ignore; the chat is sorted, not retried.
+        add_mail("<m19@telco>", [b""])
+        got = sort(19)
+        assert "retry" not in got and got["bucket"] == "action", got
+        rec = wg._INTAKE_STORE.mail("<m19@telco>")
+        assert rec["state"] == "waiting" and rec["reason"] == "unfetchable", rec
+        assert notes()[-1]["text"].count("[[chip:") == 1 and "Couldn't fetch" in notes()[-1]["text"]
+        n_notes = len(notes())
+        assert "retry" not in sort(20) and len(notes()) == n_notes   # asked once
+        assert tap("<m19@telco>", "file")[0] == 400                  # no File chip
+        assert tap("<m19@telco>", "ignore")[0] == 200
+        # The gateway unreachable (raised), not merely missing: retried.
+        real_fetch = wg._intake_fetch
+        wg._intake_fetch = lambda c, r: (_ for _ in ()).throw(wg._IntakeUnreachable("down"))
+        add_mail("<m20@telco>", [_pdf(FILLER + CH)])
+        assert sort(21) == {"retry": "an attachment could not be fetched from the mail gateway"}
+        assert wg._INTAKE_STORE.mail("<m20@telco>")["state"] == "failed"
+        wg._intake_fetch = real_fetch
+        sort(22)
+        assert wg._INTAKE_STORE.mail("<m20@telco>")["state"] == "filed"
 
         # ── Filing fails after the tap: back to waiting, the tap works again.
         add_mail("<m18@other>", [_pdf(FILLER)], sender="new@other.example")
@@ -365,6 +419,21 @@ def main() -> int:
         assert sort(17) is None
         state["newest"] = None
         assert sort(18)["bucket"] == "archive"      # the newest mail is a filed one
+
+        # ── A tap with a later mail (no attachments) newest: the chat leaves
+        # Needs you and gets the sorting's own word back (Aros, 72206de1, 3).
+        add_mail("<m21@other>", [_pdf(FILLER)], sender="third@other.example")
+        wg._TRIAGE_STORE.put(CHAT, {"bucket": "archive", "note": "Newsletter-ish", "seq": 23})
+        change = wg._intake_on_doc(CHAT, {"doc": "bill", "bucket": "archive",
+                                          "note": "Newsletter-ish"}, {"seq": 23})
+        assert change["bucket"] == "action", change
+        wg._TRIAGE_STORE.update(CHAT, **change)
+        state["newest"] = "<question@other>"
+        for action in ("ignore",):
+            assert tap("<m21@other>", action)[0] == 200
+        e = wg._TRIAGE_STORE.entry(CHAT)
+        assert e["bucket"] == "archive" and e["note"] == "Newsletter-ish" and not e.get("intake"), e
+        state["newest"] = None
 
         # ── Switched off: nothing is done. ───────────────────────────────────
         wg.DOC_INTAKE = False
