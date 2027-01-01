@@ -60,6 +60,19 @@ SOURCE_CHARS = 80
 SCAN_CHARS_PER_PAGE = 40
 
 
+# A claim left "working" this long is a gateway that stopped mid-way.
+STALE_SECONDS = 600
+
+
+def _age(stamp) -> float:
+    """Seconds since an ISO stamp; infinite where it does not read."""
+    try:
+        at = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return float("inf")
+    return (datetime.now(timezone.utc) - at).total_seconds()
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
@@ -93,6 +106,18 @@ def sniff(blob: bytes | None) -> str | None:
 
 
 IMAGE_KINDS = frozenset({"jpg", "png", "tif", "heic"})
+
+
+def documents_of(kinds: list[str | None]) -> list[int]:
+    """Which of a mail's sniffed attachments are its documents (indices):
+    every PDF and XML; its images only where it carries neither — a logo or
+    a signature picture beside an invoice PDF is not a document, and neither
+    makes the PDF look like a scan nor is filed with it. A mail of images
+    alone (a photographed receipt) has them as its documents."""
+    texts = [i for i, k in enumerate(kinds) if k in ("pdf", "xml")]
+    if texts:
+        return texts
+    return [i for i, k in enumerate(kinds) if k in IMAGE_KINDS]
 
 # What the mail must at least claim for an attachment to be fetched at all:
 # a logo, an .ics or a signature card is not worth the bytes.
@@ -147,54 +172,101 @@ _LOOKALIKES = str.maketrans({
 })
 
 
-def _iban_stream(text: str) -> tuple[str, list[bool]]:
+def _iban_stream(text: str) -> str:
     """The text reduced to what an IBAN can be read from: NFKC-folded (so
     fullwidth digits count), lookalike capitals mapped to Latin, upper-cased,
     and every character that is not a Latin letter or digit dropped — so any
     separator between an IBAN's groups (a no-break, thin or zero-width space,
-    a dash, a dot, a line break) is no obstacle. Returns the letters and
-    digits left, and for each whether something was dropped right before it
-    (an IBAN starts only there, or straight after another IBAN)."""
+    a dash, a dot, a line break) is no obstacle."""
     norm = unicodedata.normalize("NFKC", str(text or "")).translate(_LOOKALIKES).upper()
-    out: list[str] = []
-    boundary: list[bool] = []
-    gap = True
-    for ch in norm:
-        if ("A" <= ch <= "Z") or ("0" <= ch <= "9"):
-            out.append(ch)
-            boundary.append(gap)
-            gap = False
-        else:
-            gap = True
-    return "".join(out), boundary
+    return "".join(ch for ch in norm if ("A" <= ch <= "Z") or ("0" <= ch <= "9"))
 
 
 def ibans_in(text: str | None) -> list[str]:
     """Every valid IBAN a text names, each once, in order of appearance.
 
-    Read from the separator-free stream (_iban_stream): a candidate starts
-    where a registered country code and two digits follow a separator, the
-    letters ``IBAN``, or the end of an IBAN just read; it is cut to that
-    country's length and checked by its mod-97 sum. So an IBAN printed with
-    no-break, thin or zero-width spaces is found, and so is one printed
-    straight after another — reading on past the first finds the second. A
-    rare chance find (one candidate in 97 passes the sum) only ever holds a
+    Read from the separator-free stream (_iban_stream) at **every** position:
+    wherever a registered country code and two digits stand, the candidate is
+    cut to that country's length and checked by its mod-97 sum. No boundary
+    is asked for, so nothing glued in front of an IBAN hides it — a word
+    ("KontoCH93…"), an invisible letter in a PDF's text layer, another IBAN.
+    A chance find (one candidate in 97 passes the sum) only ever holds a
     document for the user: the safe side."""
-    stream, boundary = _iban_stream(text or "")
+    stream = _iban_stream(text or "")
     found: list[str] = []
-    ends: set[int] = set()
     for i in range(len(stream) - 14):
-        if not (boundary[i] or i in ends or stream[max(0, i - 4):i] == "IBAN"):
-            continue
         length = IBAN_LENGTHS.get(stream[i:i + 2])
         if length is None or not stream[i + 2:i + 4].isdigit():
             continue
         cand = stream[i:i + length]
-        if len(cand) == length and iban_valid(cand):
-            ends.add(i + length)
-            if cand not in found:
-                found.append(cand)
+        if len(cand) == length and iban_valid(cand) and cand not in found:
+            found.append(cand)
     return found
+
+
+# ── XML: the text an IBAN check reads from an e-invoice ──────────────────────
+# Not parsed by an XML library (no entity expansion, no external fetch): the
+# markup is taken apart by hand, so that what a reader of the invoice sees —
+# element text and attribute values, with character references decoded — is
+# what the IBAN check reads. Comments and processing instructions are
+# dropped, CDATA is kept as text, every tag becomes a separator. A document
+# that declares entities of its own cannot be read that way: None (held).
+
+_XML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+_XML_PI_RE = re.compile(r"<\?.*?\?>", re.S)
+_XML_CDATA_RE = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.S)
+_XML_TAG_RE = re.compile(r"<[^<>]*>")
+_XML_ATTR_RE = re.compile(r"""=\s*(?:"([^"]*)"|'([^']*)')""")
+_XML_REF_RE = re.compile(r"&(#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z]+);")
+_XML_NAMED = {"amp": "&", "lt": "<", "gt": ">", "quot": '"', "apos": "'"}
+
+
+def _xml_unref(text: str) -> str:
+    def one(m):
+        ref = m.group(1)
+        try:
+            if ref[:2] in ("#x", "#X"):
+                return chr(int(ref[2:], 16))
+            if ref[0] == "#":
+                return chr(int(ref[1:]))
+        except (ValueError, OverflowError):
+            return " "
+        return _XML_NAMED.get(ref, " ")
+    return _XML_REF_RE.sub(one, text)
+
+
+def xml_text(blob: bytes) -> str | None:
+    """What an XML document says, for the IBAN check: element text and
+    attribute values, references decoded, tags as separators. None where it
+    declares entities (a DOCTYPE with an internal subset), which this does
+    not expand."""
+    raw = blob.decode("utf-8", "replace")
+    raw = _XML_COMMENT_RE.sub(" ", raw)
+    if re.search(r"<!DOCTYPE[^>]*\[", raw, re.I) or re.search(r"<!ENTITY", raw, re.I):
+        return None
+    raw = _XML_PI_RE.sub(" ", raw)
+    parts: list[str] = []
+    pos = 0
+    for m in _XML_CDATA_RE.finditer(raw):
+        parts.append(_xml_plain(raw[pos:m.start()]))
+        parts.append(" " + m.group(1) + " ")
+        pos = m.end()
+    parts.append(_xml_plain(raw[pos:]))
+    return "".join(parts)
+
+
+def _xml_plain(chunk: str) -> str:
+    def tag(m):
+        values = [a or b for a, b in _XML_ATTR_RE.findall(m.group(0))]
+        return " " + " ".join(_xml_unref(v) for v in values) + " "
+    out = []
+    pos = 0
+    for m in _XML_TAG_RE.finditer(chunk):
+        out.append(_xml_unref(chunk[pos:m.start()]))
+        out.append(tag(m))
+        pos = m.end()
+    out.append(_xml_unref(chunk[pos:]))
+    return "".join(out)
 
 
 def iban_check(found: list[str], known: list[str]) -> list[str]:
@@ -280,7 +352,7 @@ ACTIONS = ("file", "approve", "ignore")
 def mail_ref(message_id: str) -> str:
     """A short reference to one mail, printed on its chips so a tap names
     the mail it is about."""
-    return hashlib.sha256(str(message_id).encode("utf-8")).hexdigest()[:6]
+    return hashlib.sha256(str(message_id).encode("utf-8")).hexdigest()[:12]
 
 
 def chip_text(action: str, message_id: str) -> str:
@@ -300,7 +372,8 @@ def chip_actions(reason: str) -> tuple[str, ...]:
 
 
 def companion_note(*, sender: str | None, person: str | None, files: list[str],
-                   reason: str, message_id: str, new_ibans: list[str] | None = None) -> str:
+                   reason: str, message_id: str, new_ibans: list[str] | None = None,
+                   ibans: list[str] | None = None) -> str:
     """Ara's note in the chat's companion when a mailed document waits for
     the user: what came, from whom, why it was not filed, and the chips.
 
@@ -331,6 +404,10 @@ def companion_note(*, sender: str | None, person: str | None, files: list[str],
     else:
         head = (f"**Invoice or receipt from a new sender.** {who} sent {names}. I file "
                 "documents directly only from senders you've approved.")
+    if reason in ("unknown", "nobody") and ibans:
+        head += (" It names the IBAN " + ", ".join(f"`{pretty_iban(i)}`" for i in ibans)
+                 + (": filing it accepts that account as theirs, so their later bills to it "
+                    "are filed without asking." if reason == "unknown" else "."))
     labels = {"file": "File this one", "approve": "File this one and future ones",
               "ignore": "Ignore"}
     chips = " · ".join(f"[[chip: {labels[a]} | {chip_text(a, message_id)}]]"
@@ -398,9 +475,15 @@ class IntakeStore:
     def claim(self, message_id: str, chat_id: str) -> bool:
         """Whether this mail is still to be worked: True once, and the claim
         is recorded, so a second sorting (Sort again, a later mail in the
-        same chat) never works it again."""
+        same chat) never works it again — except a mail whose working
+        ``failed`` (its attachments could not be had), or one left
+        ``working`` by a gateway that stopped mid-way (older than
+        STALE_SECONDS): those are claimed again."""
         with self.lock:
-            if message_id in self._doc["mails"]:
+            have = self._doc["mails"].get(message_id)
+            if isinstance(have, dict) and not (
+                    have.get("state") == "failed"
+                    or (have.get("state") == "working" and _age(have.get("at")) > STALE_SECONDS)):
                 return False
             self._doc["mails"][message_id] = {"chat": chat_id, "state": "working", "at": _now()}
             chats = self._doc["chats"].setdefault(chat_id, {"mails": []})

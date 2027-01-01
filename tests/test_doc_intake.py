@@ -57,8 +57,31 @@ def test_iban_hostile_spellings():
     assert di.ibans_in(f"IBAN{DE}") == [DE]
     assert di.ibans_in("ＣＨ９３ ００７６ ２０１１ ６２３８ ５２９５ ７") == [CH]
     assert di.ibans_in("\u0421\u041d93 0076 2011 6238 5295 7") == [CH]
+    # Glued to a word or behind an invisible letter (review 2): every
+    # position is read, no boundary asked for.
+    assert di.ibans_in(f"Konto{DE}") == [DE]
+    assert di.ibans_in("KontoCH93 0076 2011 6238 5295 7") == [CH]
+    assert di.ibans_in(f"Zahlbar an x{DE[:8]} {DE[8:]}") == [DE]
+    assert di.ibans_in(f"Ref 12345{CH}") == [CH]
     # Split over lines, as a payment slip prints it.
     assert di.ibans_in("Konto / Zahlbar an\n\nCH93\n\n0076\n\n2011\n\n6238\n\n5295\n\n7\n") == [CH]
+
+
+def test_xml_text():
+    gb = "GB82WEST12345698765432"
+    doc = (b"<?xml version='1.0'?><Inv a='" + DE.encode() + b"'><!-- CH93 -->"
+           b"<IBAN>&#71;B82<!-- c -->WEST&#x31;234<![CDATA[5698]]>765432</IBAN>"
+           b"<?pi x?></Inv>")
+    assert di.ibans_in(di.xml_text(doc)) == [DE, gb], di.xml_text(doc)
+    assert di.xml_text(b"<?xml version='1.0'?><!DOCTYPE i [<!ENTITY k 'DE89'>]><i>&k;</i>") is None
+    assert di.xml_text(b"<a>&amp;&lt;&#99999999999;</a>").strip().startswith("&<")
+
+
+def test_documents_of():
+    assert di.documents_of(["png", "pdf", None]) == [1]          # a logo beside the PDF
+    assert di.documents_of(["png", "xml", "pdf"]) == [1, 2]
+    assert di.documents_of(["jpg", "png"]) == [0, 1]             # a photographed receipt
+    assert di.documents_of([None, None]) == []
 
 
 def test_iban_check():
@@ -112,6 +135,11 @@ def test_note_and_chips():
         assert n.count("[[chip:") == 2 and "future ones" not in n, reason
     assert "`DE89 3704" in di.companion_note(sender="a@b.ch", person=None, files=["r.pdf"],
                                              reason="iban", message_id=mid, new_ibans=[DE])
+    # A stranger's note names the IBANs that filing it would teach.
+    n = di.companion_note(sender="a@b.ch", person=None, files=["r.pdf"], reason="unknown",
+                          message_id=mid, ibans=[CH])
+    assert "`CH93 0076 2011 6238 5295 7`" in n and "filed without asking" in n
+    assert len(di.mail_ref(mid)) == 12
     # Chips are bound to the mail: another mail's chips say other words.
     assert di.chip_text("file", mid) != di.chip_text("file", "<other@x>")
     assert di.chip_text("file", mid) != di.chip_text("approve", mid)
@@ -144,6 +172,12 @@ def test_store():
         assert not s2.approved("x@b.ch")                 # exact address, no domain
         assert [m["message_id"] for m in s2.chat_mails("c")] == ["<m1>", "<m2>"]
         assert s2.approvals() == ["a@b.ch"]
+        # A failed mail is claimed again; a fresh "working" one is not; a
+        # stale one (a gateway that stopped mid-way) is.
+        s2.set_mail("<m2>", state="failed")
+        assert s2.claim("<m2>", "c") and not s2.claim("<m2>", "c")
+        s2._doc["mails"]["<m2>"]["at"] = "2020-01-01T00:00:00Z"
+        assert s2.claim("<m2>", "c")
 
 
 def test_answer_doc_field():
@@ -196,6 +230,11 @@ def test_runner_hook():
     a, _b, followed = _run(lambda c, e, ch: {"bucket": "action", "note": "file it?",
                                              "intake": {"state": "waiting"}})
     assert a["bucket"] == "action" and followed == []
+
+    # A mail the intake could not work: the chat is left unsorted, to be
+    # sorted (and worked) again, and gets no follow-up.
+    a, _b, followed = _run(lambda c, e, ch: {"retry": "gateway down"})
+    assert a["bucket"] is None and a["error"] == "gateway down" and followed == []
 
     def broken(*_a):
         raise RuntimeError("boom")

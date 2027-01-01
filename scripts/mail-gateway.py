@@ -1643,9 +1643,65 @@ def _gate_sender(msg) -> str:
     return address if _ADDRESS_RE.fullmatch(address) else ""
 
 
-# One method result of an Authentication-Results header: "dmarc=pass" and
-# its properties up to the next ";" (RFC 8601, section 2.2).
-_AR_COMMENT_RE = re.compile(r"\([^()]*\)")
+def _ar_tokens(value: str) -> list[list[str]] | None:
+    """An Authentication-Results value taken apart as RFC 8601 (with RFC
+    5322's CFWS and quoted strings) has it: a list of ``;``-separated
+    results, each a list of tokens, where ``=`` and ``/`` are tokens of
+    their own, a quoted string is one token (its quotes kept, so it never
+    equals a bare word), and comments — nested ones included — are gone.
+    None where it does not read: an unclosed quote or comment."""
+    results: list[list[str]] = [[]]
+    word: list[str] = []
+    depth = 0
+    i = 0
+
+    def flush():
+        if word:
+            results[-1].append("".join(word))
+            word.clear()
+
+    while i < len(value):
+        ch = value[i]
+        if depth:
+            if ch == "\\":
+                i += 1
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+        elif ch == "(":
+            flush()
+            depth = 1
+        elif ch == '"':
+            flush()
+            j = i + 1
+            buf = ['"']
+            while j < len(value) and value[j] != '"':
+                if value[j] == "\\":
+                    j += 1
+                if j < len(value):
+                    buf.append(value[j])
+                j += 1
+            if j >= len(value):
+                return None
+            buf.append('"')
+            results[-1].append("".join(buf))
+            i = j
+        elif ch == ";":
+            flush()
+            results.append([])
+        elif ch in "=/":
+            flush()
+            results[-1].append(ch)
+        elif ch.isspace():
+            flush()
+        else:
+            word.append(ch)
+        i += 1
+    if depth:
+        return None
+    flush()
+    return results
 
 
 def _gate_verified(msg, gate_sender: str) -> bool:
@@ -1656,10 +1712,13 @@ def _gate_verified(msg, gate_sender: str) -> bool:
     Only the topmost header counts: the provider's server prepends its own
     above whatever the mail brought, so a header a sender forged sits below
     it — and one with the provider's id below the top is such a forgery.
-    Anything not exactly that (no id configured, another id on top, two
-    dmarc results, a result for another domain, a header that does not
-    read) is not verified. It decides nothing but whether document intake
-    may file without asking (docs/doc-intake.md)."""
+    The header is tokenised (_ar_tokens), never matched by pattern: a
+    comment — an ARC summary — and a quoted string say nothing, whatever
+    they contain, and ``header.from`` must be a bare token. Anything not
+    exactly that (no id configured, another id on top, two dmarc results, a
+    result for another domain, a header that does not read) is not
+    verified. It decides nothing but whether document intake may file
+    without asking (docs/doc-intake.md)."""
     if not MAIL_AUTHSERV_IDS or not gate_sender or msg is None:
         return False
     try:
@@ -1669,21 +1728,25 @@ def _gate_verified(msg, gate_sender: str) -> bool:
         top = _UNFOLD_RE.sub("", str(headers[0]))
         if len(top) > MAX_FIELD_BYTES:
             return False
-        top = _AR_COMMENT_RE.sub(" ", _AR_COMMENT_RE.sub(" ", top))
-        parts = [p.strip() for p in top.split(";")]
-        authserv = (parts[0].split() or [""])[0].lower().rstrip(".")
+        results = _ar_tokens(top)
+        if not results or not results[0]:
+            return False
+        authserv = results[0][0].translate(_ASCII_LOWER).rstrip(".")
         if authserv not in MAIL_AUTHSERV_IDS:
             return False
-        dmarc = [p for p in parts[1:] if re.match(r"(?i)dmarc\s*=", p)]
+        dmarc = [r for r in results[1:] if r[:2] and r[0].translate(_ASCII_LOWER) == "dmarc"
+                 and r[1] == "="]
         if len(dmarc) != 1:
             return False
-        result = re.match(r"(?i)dmarc\s*=\s*([a-z]+)", dmarc[0])
-        froms = re.findall(r"(?i)\bheader\.from\s*=\s*([^\s;]+)", dmarc[0])
-        if not result or result.group(1).lower() != "pass" or len(froms) != 1:
+        tokens = dmarc[0]
+        if len(tokens) < 3 or tokens[2].translate(_ASCII_LOWER) != "pass":
             return False
-        domain = froms[0].strip().strip('"').translate(_ASCII_LOWER).rstrip(".")
-        domain = domain.rsplit("@", 1)[-1]
-        return domain == gate_sender.rsplit("@", 1)[-1]
+        froms = [tokens[k + 2] for k in range(3, len(tokens) - 2)
+                 if tokens[k].translate(_ASCII_LOWER) == "header.from" and tokens[k + 1] == "="]
+        if len(froms) != 1 or froms[0].startswith('"'):
+            return False
+        domain = froms[0].translate(_ASCII_LOWER).rstrip(".").rsplit("@", 1)[-1]
+        return bool(domain) and domain == gate_sender.rsplit("@", 1)[-1]
     except Exception:  # noqa: BLE001 - a header that cannot be read vouches for nothing
         return False
 

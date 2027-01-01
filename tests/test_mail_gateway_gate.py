@@ -1412,6 +1412,14 @@ def test_gate_verified_only_by_the_providers_topmost_dmarc_pass():
             # Two results, or none for header.from.
             ar(_AR_OK + "; dmarc=pass header.from=corp.example") + frm: False,
             ar("mx.provider.example; dmarc=pass") + frm: False,
+            # Quoted strings and nested comments say nothing (review 2).
+            ar('mx.provider.example; dmarc=none reason="x; dmarc=pass header.from=corp.example"')
+            + frm: False,
+            ar('mx.provider.example; dmarc=none (a (b) ; dmarc=pass header.from=corp.example)')
+            + frm: False,
+            ar('mx.provider.example; dmarc=pass header.from="corp.example"') + frm: False,
+            ar('mx.provider.example; dmarc=pass (p=reject) header.from=corp.example (x "y')
+            + frm: False,
             # No gate sender: nothing to verify.
             ar(_AR_OK) + "From: billing@corp.example, x@corp.example\r\n": False,
         }

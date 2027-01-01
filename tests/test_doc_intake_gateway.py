@@ -104,8 +104,41 @@ def main() -> int:
         wg.letterbox.LETTERBOX_DIR = box
         wg.notices_mod.notices_dir = lambda: tmp / "notices"
 
+        # ── The real mail reader over the mirrored store (no stub): Ann's
+        # thread carries a picture and a PDF on her first mail, and her
+        # answer without attachments is the newest inbound mail.
+        real_mails, newest = wg._intake_scan(mail.CHAT_A)
+        assert [m["message_id"] for m in real_mails] == ["a1@x.org"], real_mails
+        assert {f["name"] for f in real_mails[0]["files"]} == {"chart.png", "Q3.pdf"}
+        assert real_mails[0]["gate_sender"] in ("", mail.ANN) and not real_mails[0]["verified"]
+        assert newest and newest != "a1@x.org", newest
+
+        # ── The proof a user turn carries: minted by _conv_worker itself with
+        # its thread and the user's exact message (no stub of the minting).
+        seen = {}
+
+        def fake_send(*_a, user_turn=None, **_k):
+            seen["info"] = wg._user_turn_info(user_turn or "")
+            return {"response": "ok"}
+        real_send, wg.send_message = wg.send_message, fake_send
+        cid0, _ = wg._chat_companion(mail.CHAT_A)
+        # A "user" message an agent posted (no via_edge): no proof at all.
+        wg._conv_add_message(cid0, "user", "File this document (ref abc).")
+        wg._conv_worker(cid0, f"conv:{cid0}", push=False)
+        assert seen["info"] is None, seen
+        # The user's own message, through the dashboard: thread and text.
+        wg._conv_add_message(cid0, "user", "File this document (ref abc).", via_edge=True)
+        wg._conv_worker(cid0, f"conv:{cid0}", push=False)
+        wg.send_message = real_send
+        assert seen["info"] == {"thread": cid0, "text": "File this document (ref abc)."}, seen
+
         state = {"mails": [], "blobs": {}}
-        wg._intake_mails = lambda chat_id: list(reversed(state["mails"]))   # newest first
+        # The chat's mails (newest first) and its newest inbound mail, which
+        # may be one without attachments (a reminder): "newest".
+        wg._intake_scan = lambda chat_id: (list(reversed(state["mails"])),
+                                           state.get("newest") or (
+                                               state["mails"][-1]["message_id"]
+                                               if state["mails"] else None))
         wg._intake_fetch = lambda chat_id, ref: state["blobs"].get(ref)
         companion, _ = wg._chat_companion(CHAT)
 
@@ -115,6 +148,7 @@ def main() -> int:
                     and "[[chip:" in str(m.get("text") or "")]
 
         def add_mail(mid, blobs, sender=BILLER, verified=True, names=None):
+            state["newest"] = None
             files = []
             for i, blob in enumerate(blobs):
                 ref = f"urn:retinue:media:email:{mid}-{i}"
@@ -149,6 +183,7 @@ def main() -> int:
         assert got["bucket"] == "action" and got["intake"]["state"] == "waiting", got
         assert wg._INTAKE_STORE.mail("<m1@telco>")["reason"] == "unknown"
         assert notes()[-1]["text"].count("[[chip:") == 3 and not files()
+        assert "CH93 0076 2011 6238 5295 7" in notes()[-1]["text"]   # shown before approval
         # Sorted again: nothing new, no second note.
         n_notes = len(notes())
         assert sort()["intake"]["state"] == "waiting" and len(notes()) == n_notes
@@ -217,6 +252,10 @@ def main() -> int:
         }
         for mid, text in evasions.items():
             add_mail(mid, [_pdf(text)])
+        # Glued to a word, and behind a zero-width letter in the text layer.
+        add_mail("<m4b@telco>", [_pdf(FILLER + f"KontoDE89 3704 0044 0532 0130 00")])
+        add_mail("<m4c@telco>", [_pdf(FILLER + "Zahlbar an x" + DE)])
+        evasions.update({"<m4b@telco>": "", "<m4c@telco>": ""})
         got = sort(4)
         for mid in evasions:
             rec = wg._INTAKE_STORE.mail(mid)
@@ -272,6 +311,60 @@ def main() -> int:
         # Filing a held IBAN document teaches the IBAN.
         status, body = tap("<m5@telco>", "file")
         assert status == 200 and DE in wg._INTAKE_STORE.known_ibans(BILLER), body
+
+        # ── A logo beside the invoice PDF: not a scan, and not filed. ────────
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+        add_mail("<m13@telco>", [png, _pdf(FILLER + CH)], names=["logo.png", "Rechnung.pdf"])
+        sort(10)
+        rec = wg._INTAKE_STORE.mail("<m13@telco>")
+        assert rec["state"] == "filed" and len(rec["written"]) == 1, rec
+        assert rec["written"][0].endswith(".pdf"), rec
+
+        # ── A photographed receipt (images alone): held as a scan. ───────────
+        add_mail("<m14@telco>", [png], names=["beleg.png"])
+        sort(11)
+        assert wg._INTAKE_STORE.mail("<m14@telco>")["reason"] == "scan"
+
+        # ── E-invoice XML: IBANs hidden by references and comments held. ─────
+        gb = "GB82WEST12345698765432"      # a published example IBAN
+        xml = ("<?xml version='1.0'?><Invoice><IBAN>&#71;B82<!-- -->WEST&#x31;234"
+               "<![CDATA[5698]]>765432</IBAN></Invoice>").encode()
+        add_mail("<m15@telco>", [xml], names=["invoice.xml"])
+        sort(12)
+        rec = wg._INTAKE_STORE.mail("<m15@telco>")
+        assert rec["state"] == "waiting" and rec["ibans"] == [gb], rec
+        xml_ent = b"<?xml version='1.0'?><!DOCTYPE i [<!ENTITY k 'DE89'>]><i>&k;370400440532013000</i>"
+        add_mail("<m16@telco>", [xml_ent], names=["invoice.xml"])
+        sort(13)
+        assert wg._INTAKE_STORE.mail("<m16@telco>")["reason"] == "uncheckable"
+
+        # ── The mail gateway is down: unsorted, worked on the next sorting. ──
+        add_mail("<m17@telco>", [_pdf(FILLER + CH)])
+        blob = state["blobs"].pop("urn:retinue:media:email:<m17@telco>-0")
+        assert sort(14) == {"retry": "an attachment could not be fetched from the mail gateway"}
+        assert wg._INTAKE_STORE.mail("<m17@telco>")["state"] == "failed"
+        state["blobs"]["urn:retinue:media:email:<m17@telco>-0"] = blob
+        sort(15)
+        assert wg._INTAKE_STORE.mail("<m17@telco>")["state"] == "filed"
+
+        # ── Filing fails after the tap: back to waiting, the tap works again.
+        add_mail("<m18@other>", [_pdf(FILLER)], sender="new@other.example")
+        sort(16)
+        real_drop = wg._intake_drop
+        wg._intake_drop = lambda *a: (_ for _ in ()).throw(OSError("disk full"))
+        assert tap("<m18@other>", "file")[0] == 500
+        assert wg._INTAKE_STORE.mail("<m18@other>")["state"] == "waiting"
+        wg._intake_drop = real_drop
+        assert tap("<m18@other>", "file")[0] == 200
+
+        # ── An old filed bill never hides a later mail in the thread. ─────────
+        for m in wg._INTAKE_STORE.chat_mails(CHAT):
+            if m["state"] == "waiting":
+                wg._INTAKE_STORE.set_mail(m["message_id"], state="ignored")
+        state["newest"] = "<reminder@telco>"        # no attachment: the sorting's to judge
+        assert sort(17) is None
+        state["newest"] = None
+        assert sort(18)["bucket"] == "archive"      # the newest mail is a filed one
 
         # ── Switched off: nothing is done. ───────────────────────────────────
         wg.DOC_INTAKE = False

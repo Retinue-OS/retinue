@@ -28,7 +28,10 @@ no model (`_intake_on_doc`, called by `TriageRunner` through `on_doc`). A
 `bill` mark is worked **per mail**: every inbound mail of the chat that
 carries attachments (the newest five) is claimed by its Message-ID and
 worked once, on its own — a second mail in the chat is never taken for the
-first, and no mail is worked twice.
+first, and no mail is worked twice. A mail whose attachments the mail
+gateway did not serve is marked `failed` and the chat left **unsorted**, so
+the next sorting (the sweep, *Sort again*) works it again; a claim a
+stopped gateway left `working` for ten minutes is taken again too.
 
 | Mark | The mail | What happens | Bucket |
 |---|---|---|---|
@@ -38,7 +41,11 @@ first, and no mail is worked twice.
 | `bill` | verified, not approved | nothing filed; *File this one* / *File this one and future ones* / *Ignore* | Needs you |
 | `bill` | not verified | nothing filed, even from an approved address; *File this one* / *Ignore* | Needs you |
 
-The chat needs the user while any of its mails waits.
+The chat needs the user while any of its mails waits. Otherwise the
+intake speaks for the chat only when the chat's **newest inbound mail** is
+one it filed or ignored: a later mail in the thread — a payment reminder, a
+question — is the sorting's to judge, and an old filed bill never turns it
+into "Filed to the letterbox".
 
 ### Verified: the provider's DMARC pass
 
@@ -52,7 +59,11 @@ passed DMARC. The mail gateway (`_gate_verified`) believes exactly that:
 - carrying one of `MAIL_AUTHSERV_ID` (the provider's authserv-id, e.g.
   `mx.zohomail.eu`) — a header with another id on top is not the provider's;
 - with exactly one `dmarc=` result, `pass`, for a `header.from` equal to the
-  gate sender's domain (comments such as an ARC summary are dropped first).
+  gate sender's domain. The header is tokenised as RFC 8601 reads it, not
+  matched by pattern: comments (nested ones too, such as an ARC summary) and
+  quoted strings say nothing, whatever text they hold, and `header.from`
+  must be a bare token. A header that does not tokenise (an unclosed quote
+  or comment) verifies nothing.
 
 Then the record carries `kb:gateVerified "true"`. Anything else — no header,
 a `fail`, `none` (a domain that publishes no DMARC policy), another domain, a
@@ -68,10 +79,10 @@ verified.
 
 Approval lives in `doc-intake.json`, keyed by the **exact** gate sender
 address — not on a contact. So a contact matched by a domain (`--add-domain`)
-never approves its domain's other addresses, and no session can approve
-anyone with `contacts.py`: the only way in is the *future ones* chip
-(below). A contact's name is still shown in the note where the exact address
-is filed.
+never approves its domain's other addresses, and `contacts.py` cannot
+approve anyone: the gateway's only way in is the *future ones* chip (below).
+A contact's name is still shown in the note where the exact address is
+filed.
 
 ### The IBAN check
 
@@ -84,8 +95,10 @@ It only matters where a document asks for a payment, so:
   address's filed documents named. **Any** new one holds the mail — a
   sender's very first IBAN included: an address approved on a plain receipt
   does not get its first IBAN through unseen. Filing it (the chip) teaches
-  it.
-- **No text to check:** an image, or a PDF whose text layer is thinner than
+  it. A new sender's note names the IBANs its document carries, and says
+  that filing it accepts them: *File this one and future ones* approves the
+  address **and** its IBANs, so the user sees the account before the tap.
+- **No text to check:** a mail of images alone (a photographed receipt), or a PDF whose text layer is thinner than
   40 letters and digits a page (a scan, a photo) — held (`scan`). A PDF
   `pdftotext` cannot read — held (`uncheckable`). An approved sender
   normally sends PDFs with text, so this is rare.
@@ -99,15 +112,35 @@ digits follow a separator, the letters `IBAN`, or the end of an IBAN just
 read (so one printed straight after another is found); it is cut to its
 country's length (ISO 13616 registry) and must pass the mod-97 sum. A chance
 hit (one candidate in 97 passes by luck) only ever holds a document — the
-safe side. IBANs in a QR-bill's code, not printed as text, are not read;
-Swiss QR-bills print the IBAN beside the code.
+safe side. A candidate is tried at **every** position of that stream, not
+only after a separator, so nothing glued in front of an IBAN — a word
+("KontoCH93…"), an invisible letter in a PDF's text layer, another IBAN —
+hides it; the price is more chance hits, and each only holds a document.
+
+An **e-invoice XML** is read as a reader of it sees it
+(`doc_intake.xml_text`, by hand, with no XML library and so no entity
+expansion or fetch): comments and processing instructions dropped, CDATA
+kept, character references decoded, attribute values read, every tag a
+separator. An XML that declares entities of its own is not read — held
+(`uncheckable`).
+
+**Known limits.** The check reads text only. An IBAN in a QR-bill's code,
+or one **drawn** in a PDF (a picture of the text, or text in a font whose
+glyphs do not map to the letters shown), is not seen: a forged invoice that
+prints its IBAN that way, beside enough real text not to look like a scan,
+from an approved sender's hacked mailbox with a DMARC pass, is filed. Swiss
+QR-bills print the IBAN as text beside the code. Filing pays nothing: the
+user still sees the IBAN when paying.
 
 ### Which attachments
 
 An attachment is fetched when the mail calls it a PDF, an image or XML (so a
 logo GIF or an `.ics` costs nothing), at most ten of 20 MB a mail. What it
 *is* is decided by its **bytes** (`doc_intake.sniff`): PDF, JPEG, PNG, TIFF,
-HEIC or XML — anything else is not filed, whatever it was called. A filed
+HEIC or XML — anything else is not filed, whatever it was called. A mail's
+images count as its documents only where it carries no PDF or XML
+(`doc_intake.documents_of`): a logo or signature picture beside an invoice
+PDF is neither filed nor taken for a scan. A filed
 document gets the extension of the kind it is, never the sender's, so no
 `.csv`, `.html` or `.json` from a mail reaches the letterbox — nor a name a
 chamber's `accepts` glob would route to a watcher with no model.
@@ -120,7 +153,8 @@ digits, spaces, dots, dashes and underscores (`shown_name`) and set in a
 code span, so a mail cannot put a chip or a link into it.
 
 Each chip's prefill names its action and the mail (`chip_text`: e.g.
-"File this document (ref 3fa91c)."). The tap sends that text as the user's
+"File this document (ref 3fa91c07b2d4)." — twelve hex digits of the
+Message-ID's hash). The tap sends that text as the user's
 message, which starts a user turn; the note's agent-only context gives that
 turn the command:
 
@@ -140,7 +174,9 @@ turn the command:
   a verified, not yet approved sender).
 
 The state moves atomically (`waiting` → `filing`), so a second tap files
-nothing twice. `approve` files the documents and approves the address;
+nothing twice. Filing writes every document hidden first and renames them
+into place only when all are written; a failure on the way removes what it
+wrote and puts the mail back to `waiting`, so the tap can be repeated. `approve` files the documents and approves the address;
 filing teaches the documents' IBANs.
 
 ## Safety
@@ -149,6 +185,17 @@ filing teaches the documents' IBANs.
   wrongly. Marked `notice`, it writes one line on the board. Marked `bill`,
   it asks the user — unless it is verified from an approved address and
   passes the IBAN check, in which case it is that sender's document anyway.
+- **What it defends against: the mail's sender.** Everything a mail
+  carries — its headers, its name, its text, its attachments — is someone
+  else's to write, and the checks above are built against that. They are
+  **not** a boundary against code already running in this container. The
+  record's `kb:gateVerified` lives in the mail store, which the `retinue`
+  service mounts read-write; approvals and learned IBANs live in
+  `doc-intake.json` in its chat state. A session there could write either —
+  but it could as well drop a file into the letterbox directly, which needs
+  no marker at all. So the markers are trusted as the mail gateway and the
+  chip wrote them; moving them out of the container's reach would not make
+  the letterbox any safer.
 - Filing puts a file in the letterbox, the same place the user's own drops
   go. A `mail-` file is read only through the Archivist's read-only reader,
   whatever its length (`.claude/agents/archivist.md`). This is a rule the
@@ -158,7 +205,8 @@ filing teaches the documents' IBANs.
 - Nothing pays anything. A booked invoice is an open bill the user pays
   themselves.
 - A failure anywhere (the gateway does not serve an attachment, the notice
-  board cannot be written) leaves the sorting's own entry: nothing is filed.
+  board cannot be written) files nothing, and leaves the chat to be worked
+  again by the next sorting.
 
 ## Configuration
 
@@ -174,12 +222,19 @@ yet).
 
 ## Tests
 
-`tests/test_doc_intake.py` (IBANs and hostile spellings, the check, sniffing,
-names, the note's chips and escaping, the store, the answer's mark, the
-runner's hook, the Archivist rule); `tests/test_doc_intake_gateway.py` (real
-PDFs through real `pdftotext`: notice once; stranger waits; the endpoint's
+`tests/test_doc_intake.py` (IBANs and hostile spellings, glued ones
+included; e-invoice XML; which attachments are documents; the check,
+sniffing, names, the note's chips, IBANs and escaping; the store and its
+re-claims; the answer's mark; the runner's hook and its retry; the Archivist
+rule); `tests/test_doc_intake_gateway.py` (the real mail reader
+`_intake_scan` over the mirrored store; the proof `_conv_worker` itself mints
+— thread and the user's exact message, none for an agent's "user" message;
+then, with the mail source and fetch stubbed, real PDFs through real
+`pdftotext`: notice once; stranger waits, its IBAN shown; the endpoint's
 binding to proof, thread and chip text; a second tap; direct filing; a
-receipt with no IBAN; new, hidden and glued IBANs held; scans held; non-
-documents by their bytes; unverified never filed; markup in a name; each mail
-once; switched off); `tests/test_mail_gateway_gate.py`
-(`test_gate_verified_*`: the DMARC reading).
+receipt with no IBAN; new, hidden, glued IBANs held; scans held; a logo
+beside a PDF; XML IBANs; non-documents by their bytes; unverified never
+filed; markup in a name; each mail once; the gateway down, then retried;
+filing failing after the tap; an old filed bill not hiding a later mail;
+switched off); `tests/test_mail_gateway_gate.py` (`test_gate_verified_*`:
+the DMARC reading, quoted strings and nested comments included).

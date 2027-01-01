@@ -532,7 +532,9 @@ class TriageRunner:
         # The document intake (scripts/doc_intake.py, in the gateway): called
         # with (chat id, entry, chat) for an entry the sorting marked "doc";
         # returns fields that replace the entry's (bucket, note, intake), or
-        # None to leave it. A failure leaves the sorting's own entry.
+        # None to leave it, or {"retry": why} to leave the chat unsorted so
+        # the next sorting works it again. An exception leaves the
+        # sorting's own entry.
         self.on_doc = on_doc
         self.batch_size = max(1, int(batch_size))
         self.concurrency = max(1, int(concurrency))
@@ -686,6 +688,13 @@ class TriageRunner:
                         self.log(f"chat triage: the document intake for {c['id']} "
                                  f"failed ({exc!r})")
                         change = None
+                    if isinstance(change, dict) and change.get("retry"):
+                        # The intake could not work a mail (an attachment the
+                        # mail gateway did not serve): unsorted, so the next
+                        # sorting tries it again.
+                        self._unsorted(run_id, c, str(change["retry"])[:200],
+                                       counted, count_lock)
+                        continue
                     if isinstance(change, dict):
                         entry.update({k: change[k] for k in ("bucket", "note", "intake")
                                       if k in change and (k != "bucket"
