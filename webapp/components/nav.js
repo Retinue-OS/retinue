@@ -44,10 +44,13 @@
 // every back link that goes to `/` therefore land on the tab the user put
 // first; when that is not Zen, `/` sends them on (root.js, which runs before
 // the home's modules). While Zen is first its tab links to `/`, so links to
-// a thread (/#conversation-…) stay a change of the hash there. An address of `/`
-// that carries a deep link (a #conversation-… hash, ?item=, ?digest=,
-// ?wake=1 — notifications and the shell's wake use them) is the home's, and
-// goes to `/zen` with it intact.
+// a thread (/#conversation-…) stay a change of the hash there. With another
+// tab first, an address of `/` that links to one thread or to the composer
+// (only a #conversation-… or #new hash — notifications, the attention
+// list and Ara's messages use them) goes to the thread's own page,
+// /conversations.html, which closes back to where the user came from or to
+// the first tab; one carrying another deep link (?item=, ?digest=, ?wake=1)
+// is the attention list's, and goes to `/zen` with it intact.
 //
 // Contacts and the sends queue used to sit in an app dock at the foot of the
 // home, beside the phone's own dialer, SMS, mail and map buttons. Those four
@@ -67,6 +70,7 @@ import { esc } from './base.js';
 // second tap — which the phone keyboard, coming up with the note, hid along
 // with the row.
 import { hasShellSettingsPage, openShellSettings } from './shell.js';
+import { adoptMoveUndo } from './move-undo.js';
 
 const PAGES = [
   { id: 'home', href: '/zen', label: 'Zen', paths: ['/zen', '/', '/index.html'] },
@@ -118,17 +122,84 @@ export function arrangeTabs(layout = LAYOUT) {
 // The page the start address opens: the first visible tab.
 export function defaultPage(layout = LAYOUT) { return arrangeTabs(layout)[0]; }
 
+// A link to one thread or to the composer: the thread page's own hashes
+// (components/conversations.js), which root.js matches the same way.
+const THREAD_LINK_RE = /^#(conversation-[0-9a-f]{32}|new(\?.*)?)$/;
+
 // Where an address of `/` goes, or null to stay: nowhere while Zen is the
 // first tab (`/` is then the home itself); otherwise a bare `/` to the first
-// tab and one carrying a deep link to `/zen`, with the link. The going is
+// tab, a link to a thread or the composer to /conversations.html, and one
+// carrying another deep link to `/zen`, with the link. The going is
 // root.js's, which runs before the home's modules; this is the same rule,
 // for the tests and for anyone asking.
 export function rootTarget(loc, layout = LAYOUT) {
   if (!loc || (loc.pathname !== '/' && loc.pathname !== '/index.html')) return null;
   const first = defaultPage(layout);
   if (first.id === 'home') return null;
-  const rest = `${loc.search || ''}${loc.hash || ''}`;
-  return rest ? `/zen${rest}` : first.href;
+  const search = loc.search || '';
+  const hash = loc.hash || '';
+  if (!search && THREAD_LINK_RE.test(hash)) return `/conversations.html${hash}`;
+  return search || hash ? `/zen${search}${hash}` : first.href;
+}
+
+// Whether a page of the app opened this one — so its back is a step back
+// there — rather than a link from outside, a notification or a bookmark
+// (back then goes home). A referrer of `/` while another tab is first is
+// root.js's hop, no page the user saw: the referrer it had counts instead
+// (root.js keeps it for the page it sends on to, for a few seconds).
+const HOP_KEY = 'retinue-root-hop';
+const HOP_MS = 30000;
+let hopRef = null; // read once per page: the record is for this load only
+function takeHop(loc) {
+  if (hopRef !== null) return hopRef;
+  hopRef = '';
+  try {
+    const raw = sessionStorage.getItem(HOP_KEY);
+    if (raw === null) return hopRef;
+    sessionStorage.removeItem(HOP_KEY);
+    const hop = JSON.parse(raw);
+    const fresh = hop && Math.abs(Date.now() - Number(hop.at || 0)) < HOP_MS;
+    if (fresh && hop.to === loc.pathname && typeof hop.ref === 'string') hopRef = hop.ref;
+  } catch (_e) { /* no record: cold */ }
+  return hopRef;
+}
+
+export function openedFromApp(loc = location, referrer = document.referrer, layout = LAYOUT) {
+  try {
+    const here = new URL(loc.href);
+    let ref = referrer || '';
+    let url = ref ? new URL(ref, here) : null;
+    if (url && url.origin === here.origin && (url.pathname === '/' || url.pathname === '/index.html')
+        && defaultPage(layout).id !== 'home') {
+      ref = takeHop(loc);
+      url = ref ? new URL(ref, here) : null;
+      if (url && (url.pathname === '/' || url.pathname === '/index.html')) return false;
+      // Through the hop, the same path was another document (a link from one
+      // thread to another): a page of the app like any other.
+      return !!url && url.origin === here.origin;
+    }
+    return !!url && url.origin === here.origin && url.pathname !== here.pathname;
+  } catch (_e) { return false; }
+}
+
+
+// A Bin pressed on a conversation's page leaves an Undo for the page the
+// user lands on (move-undo.js). The Conversations list takes it up with a
+// refresh of its own (chats.js); every other page — a project, the home,
+// whichever tab comes first — offers it here, once per load.
+let undoAdopted = false;
+let pageshowWired = false;
+
+// For the tests: a fresh page load, as far as this module keeps state.
+export function newPageForTests() { hopRef = null; undoAdopted = false; }
+function adoptUndoHere() {
+  if (undoAdopted) return;
+  undoAdopted = true;
+  try {
+    const path = location.pathname;
+    if (path === '/chats.html' || path === '/conversations.html') return;
+    adoptMoveUndo();
+  } catch (_e) { /* no toast: the move stands */ }
 }
 
 // The icons at the right end: the outbox, then the gear.
@@ -192,7 +263,16 @@ function currentPage(attr) {
 class RetinueNav extends HTMLElement {
   static get observedAttributes() { return ['back', 'current']; }
 
-  connectedCallback() { this._render(); }
+  connectedCallback() {
+    this._render();
+    adoptUndoHere();
+    // A step back lands on a page the browser may restore as it was left
+    // (back-forward cache), without connecting anything again.
+    if (!pageshowWired && typeof window !== 'undefined' && window.addEventListener) {
+      pageshowWired = true;
+      window.addEventListener('pageshow', (e) => { if (e && e.persisted) { undoAdopted = false; adoptUndoHere(); } });
+    }
+  }
 
   attributeChangedCallback(name, before, after) {
     if (before !== after && this.shadowRoot) this._render();

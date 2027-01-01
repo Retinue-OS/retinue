@@ -16,7 +16,8 @@ What these pin down:
   layout in it, and refuses a cross-site POST /nav-layout (and /instance);
 - root.js, before any module of the home: as baked (Zen first) it moves
   nothing; with another tab first the gateway writes that tab into it, a
-  bare `/` goes there, a deep link to `/zen` intact, and the page is marked
+  bare `/` goes there, a link to a thread to conversations.html, any other
+  deep link to `/zen` intact, and the page is marked
   as being left so the home's modules act on nothing (run under Node);
 - inject() writes the layout as JSON into nav.js's placeholder, only known
   ids, and the result is still a module nav.js's own arrangeTabs() reads
@@ -212,6 +213,9 @@ def test_root_js():
             (filled, "/index.html", "", "", "/contacts.html"),
             (filled, "/", "?wake=1", "", "/zen?wake=1"),
             (filled, "/", "", "#conversation-a", "/zen#conversation-a"),
+            (filled, "/", "", "#conversation-cccccccccccccccccccccccccccccccc", "/conversations.html#conversation-cccccccccccccccccccccccccccccccc"),
+            (filled, "/", "", "#new?project=p1", "/conversations.html#new?project=p1"),
+            (filled, "/", "?wake=1", "#conversation-cccccccccccccccccccccccccccccccc", "/zen?wake=1#conversation-cccccccccccccccccccccccccccccccc"),
             (filled, "/zen", "?item=x", "", None),
             (filled, "/projects.html", "", "", None),
         ]
@@ -220,11 +224,18 @@ def test_root_js():
             f"const cases = {json.dumps([[c[0].decode(), c[1], c[2], c[3], c[4]] for c in cases])};",
             "for (const [src, pathname, search, hash, want] of cases) {",
             "  let got = null;",
-            "  const win = { location: { pathname, search, hash, replace: (u) => { got = u; } } };",
+            "  const store = new Map();",
+            "  const win = { location: { pathname, search, hash, replace: (u) => { got = u; } },",
+            "    document: { referrer: 'https://elsewhere.example/' },",
+            "    sessionStorage: { setItem: (k, v) => store.set(k, v) } };",
             "  win.window = win;",
             "  vm.runInNewContext(src, win);",
             "  if (got !== want) { console.error(JSON.stringify({pathname, search, hash, got, want})); process.exit(1); }",
             "  if (!!win.RETINUE_LEAVING !== (want !== null)) { console.error('leaving flag', pathname); process.exit(1); }",
+            "  if (want !== null) {",
+            "    const hop = JSON.parse(store.get('retinue-root-hop') || 'null');",
+            "    if (!hop || hop.to !== want.split(/[?#]/)[0] || hop.ref !== 'https://elsewhere.example/') { console.error('hop record', JSON.stringify(hop)); process.exit(1); }",
+            "  } else if (store.size) { console.error('a record without a hop'); process.exit(1); }",
             "}",
         ]
         script.write_text("\n".join(runner))
