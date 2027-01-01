@@ -77,7 +77,7 @@ import { shelf } from './shelf-store.js';
 import { SwipeRows, SWIPE_CSS, STAR_MARK, offerUndo, starButtonHtml } from './swipe-rows.js';
 import { modeEntries, pickWakeThread, setContinuous } from './continuous.js';
 import { claimShellEvents, inShell } from './shell.js';
-import { defaultPage } from './nav.js';
+import { defaultPage, openedFromApp } from './nav.js';
 import './companions.js';
 
 const LIST_URL = '/conversations';
@@ -152,7 +152,11 @@ class RetinueConversations extends HTMLElement {
     if (!this.shadowRoot) this.attachShadow({ mode: 'open' });
     // A page root.js is replacing (another tab is first): act on nothing here.
     if (typeof window !== 'undefined' && window.RETINUE_LEAVING) return;
+    // How this page was loaded — from a page of the app, or cold — read now,
+    // while root.js's record of its hop is fresh (_openedFromApp).
+    this._openedFromApp();
     this._full = this.hasAttribute('full');
+    this._viewer = this.hasAttribute('viewer'); // _zenAway() reads it below
     // conversations.html lists nothing any more (issue #505): the list of
     // conversations is the Conversations page, chats.html (`list-href`).
     // The page still opens a thread (#conversation-<id>, with its "About
@@ -179,7 +183,6 @@ class RetinueConversations extends HTMLElement {
         isBusy: () => this._flagging,
       });
     }
-    this._viewer = this.hasAttribute('viewer');
     // List rows vs reflowing tiles — a per-device choice (see base.js).
     this._view = viewPref('conversations');
     // Deep link: #conversation-<id> opens that thread (used by agent push
@@ -261,7 +264,8 @@ class RetinueConversations extends HTMLElement {
     // to record — the conversation opens in the mode, offering "Start talking".
     if (this._viewer && this._takeWakeFlag()) {
       // Loaded for the wake: nothing of this page is behind the thread it
-      // opens, so on a home the user hid or moved it closes to the first tab.
+      // opens, so on a home the user hid or moved it closes back to the page
+      // the wake came from, or to the first tab.
       this._wakeLoad = true;
       this._wake(inShell());
     }
@@ -779,7 +783,7 @@ class RetinueConversations extends HTMLElement {
 
   _showList() {
     if (this._listHref()) { this._leaveToList(false); return; }
-    if (this._wakeLoad && this._zenAway()) { this._leaveToList(false); return; }
+    if (this._wakeLoad && this._zenAway()) { this._leaveToList(true); return; }
     this._wakeLoad = false;
     this._active = null;
     this._composing = false;
@@ -831,14 +835,12 @@ class RetinueConversations extends HTMLElement {
     location.replace(to || defaultPage().href);
   }
 
-  // Whether a page of the app opened this one (the chat and project pages
-  // decide their back the same way).
+  // Whether a page of the app opened this one (nav.js openedFromApp, which
+  // sees through root.js's hop). Decided once, at the first ask: the answer
+  // is about how this page was loaded.
   _openedFromApp() {
-    try {
-      const here = new URL(location.href);
-      const ref = new URL(document.referrer || '', here);
-      return !!document.referrer && ref.origin === here.origin && ref.pathname !== here.pathname;
-    } catch (_e) { return false; }
+    if (this._fromApp === undefined) this._fromApp = openedFromApp();
+    return this._fromApp;
   }
 
   _openComposer() {

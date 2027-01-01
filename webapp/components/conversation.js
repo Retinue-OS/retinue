@@ -3784,8 +3784,9 @@ class RetinueConversation extends HTMLElement {
       // The Bin, like a swipe in the list, can be taken back for a while
       // (move-undo.js). Offered before the host hears of it: a host with
       // its list on another page (`list-href`), or a home the user hid, leaves
-      // at once, and the list there offers it; a host that stays (the home
-      // page) offers it here, and refreshes when it is taken back.
+      // at once, and the page it lands on offers it (chats.js, or nav.js on
+      // any other page); a host that stays (the home page) offers it here,
+      // and refreshes when it is taken back.
       if (place === 'bin') {
         const host = this.getRootNode && this.getRootNode().host;
         const leaves = !!(host && typeof host._leavesOnClose === 'function' && host._leavesOnClose());

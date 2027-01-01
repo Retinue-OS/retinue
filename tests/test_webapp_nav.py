@@ -141,7 +141,9 @@ globalThis.history = {
 };
 globalThis.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
 globalThis.localStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
-globalThis.sessionStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+const session = new Map();
+globalThis.sessionStorage = { getItem: (k) => (session.has(k) ? session.get(k) : null),
+  setItem: (k, v) => { session.set(k, String(v)); }, removeItem: (k) => { session.delete(k); } };
 Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'node', mediaDevices: null }, configurable: true });
 globalThis.CustomEvent = class { constructor(t, i = {}) { this.type = t; this.detail = i.detail; this.bubbles = !!i.bubbles; this.composed = !!i.composed; } };
 globalThis.fetch = () => new Promise(() => {});   // the card's poll never answers here
@@ -442,6 +444,12 @@ await ok('conversations.html: a thread stays, no thread goes to the Conversation
   navOnPage = null;
 });
 
+await ok('Zen first: a referrer of / is the home, a page of the app', () => {
+  navMod.newPageForTests();
+  assert.equal(navMod.openedFromApp({ pathname: '/conversations.html', href: 'http://dash/conversations.html' }, 'http://dash/'), true);
+  navMod.newPageForTests();
+});
+
 await ok("the gear opens the app's own settings page inside the app, and is a plain link elsewhere", () => {
   const gearOf = (nav) => nav.shadowRoot.querySelector('a[href="/settings.html"]');
   // A browser, or an app without a page of its own: the link follows.
@@ -549,6 +557,89 @@ await ok("Zen hidden: the thread's own page closes a cold link to the first tab"
   navOnPage.dispatchEvent(new CustomEvent('retinue-back', {}));
   assert.deepEqual(replacedTo, ['/chats.html']);
   card.disconnectedCallback();
+});
+
+
+await ok("Zen hidden: a link root.js forwarded from / counts as cold unless / was reached from the app", () => {
+  const here = (path, hash = '') => ({ pathname: path, href: 'http://dash' + path + hash });
+  const hop = (ref) => session.set('retinue-root-hop', JSON.stringify({ to: '/conversations.html', ref, at: Date.now() }));
+  // From outside (webmail in the same tab): / had no app referrer.
+  navMod.newPageForTests(); hop('https://mail.example/');
+  assert.equal(navMod.openedFromApp(here('/conversations.html'), 'http://dash/'), false, 'outside: cold');
+  navMod.newPageForTests(); hop('');
+  assert.equal(navMod.openedFromApp(here('/conversations.html'), 'http://dash/'), false, 'no referrer: cold');
+  navMod.newPageForTests(); session.delete('retinue-root-hop');
+  assert.equal(navMod.openedFromApp(here('/conversations.html'), 'http://dash/'), false, 'no record: cold');
+  // A link in a project's page: / was reached from the app.
+  navMod.newPageForTests(); hop('http://dash/project.html?id=p1');
+  assert.equal(navMod.openedFromApp(here('/conversations.html'), 'http://dash/'), true, 'from the app: back');
+  // A stale record, or one for another page, counts for nothing.
+  navMod.newPageForTests();
+  session.set('retinue-root-hop', JSON.stringify({ to: '/conversations.html', ref: 'http://dash/projects.html', at: Date.now() - 60000 }));
+  assert.equal(navMod.openedFromApp(here('/conversations.html'), 'http://dash/'), false, 'stale');
+  navMod.newPageForTests();
+  session.set('retinue-root-hop', JSON.stringify({ to: '/zen', ref: 'http://dash/projects.html', at: Date.now() }));
+  assert.equal(navMod.openedFromApp(here('/conversations.html'), 'http://dash/'), false, 'another page');
+  // A plain in-app referrer needs no record.
+  navMod.newPageForTests();
+  assert.equal(navMod.openedFromApp(here('/conversations.html'), 'http://dash/chats.html'), true);
+  assert.equal(navMod.openedFromApp(here('/conversations.html'), 'http://dash/conversations.html'), false, 'the same page: cold');
+  navMod.newPageForTests();
+});
+
+await ok('Zen hidden: the thread page forwarded from / by an outside link closes to the first tab', () => {
+  navOnPage = new FakeElement();
+  location.pathname = '/conversations.html';
+  location.href = 'http://dash/conversations.html#conversation-' + T;
+  location.hash = '#conversation-' + T;
+  document.referrer = 'http://dash/';
+  navMod.newPageForTests();
+  session.set('retinue-root-hop', JSON.stringify({ to: '/conversations.html', ref: '', at: Date.now() }));
+  replacedTo.length = 0;
+  const card = new Card();
+  card._attrs.set('full', '');
+  card._attrs.set('list-href', '/chats.html');
+  card.render = function () { this._reflectView(this._active ? 'thread' : (this._composing ? 'composer' : 'list')); };
+  card.connectedCallback();
+  assert.equal(session.has('retinue-root-hop'), false, 'the record is used up at once');
+  backs = 0;
+  navOnPage.dispatchEvent(new CustomEvent('retinue-back', {}));
+  assert.equal(backs, 0, 'no step back out of the dashboard');
+  assert.deepEqual(replacedTo, ['/chats.html']);
+  card.disconnectedCallback();
+  document.referrer = '';
+  location.href = 'http://dash/';
+});
+
+await ok('Zen hidden: the home card wires its back-forward-cache guard', () => {
+  navOnPage = new FakeElement();
+  location.pathname = '/zen';
+  location.hash = '#conversation-' + T;
+  const card = mkHome();
+  card.connectedCallback();
+  assert.equal(typeof card._onShow, 'function', 'pageshow resets the leaving flag');
+  card._leaving = true;
+  card._onShow({ persisted: true });
+  assert.equal(card._leaving, false);
+  card.disconnectedCallback();
+});
+
+await ok("a Bin's Undo left by a thread page is offered on whatever page the user lands on", () => {
+  const doc = JSON.stringify({ url: '/conversations/x/flags', before: { binned: false }, text: 'Moved to the Bin · X', at: Date.now() });
+  // The Conversations list adopts it itself (chats.js): the row leaves it.
+  location.pathname = '/chats.html';
+  navMod.newPageForTests(); session.set('retinue-move-undo', doc);
+  mountNav({ current: 'conversations' });
+  assert.equal(session.get('retinue-move-undo'), doc, "left for chats.js");
+  // Any other page: the row takes it up.
+  for (const path of ['/projects.html', '/project.html', '/zen', '/news.html']) {
+    location.pathname = path;
+    navMod.newPageForTests(); session.set('retinue-move-undo', doc);
+    mountNav({});
+    assert.equal(session.has('retinue-move-undo'), false, path + ' takes it up');
+  }
+  session.delete('retinue-move-undo');
+  location.pathname = '/';
 });
 
 console.log(`${passed} checks passed (Zen hidden)`);

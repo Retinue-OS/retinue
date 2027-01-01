@@ -3468,9 +3468,14 @@ opened from (the Conversations page, a project, a chat), as it was left; one
 opened cold — a notification, a link from outside — goes home, the first
 visible tab. On the home page itself, while Zen is not the first tab, a
 thread that arrived there cold (an old link, the shell's wake) closes the same
-way, and a Bin's Undo waits on the page the user lands on; a thread the user
-opened from the attention list, having gone to Zen by hand, closes onto it as
-before.
+way; a thread the user opened from the attention list, having gone to Zen by
+hand, closes onto it as before. "Opened from the app" is the referrer — with
+one exception: a link `root.js` forwarded from `/` has `/` as its referrer,
+no page the user saw, so `root.js` keeps the referrer `/` had in
+sessionStorage (`retinue-root-hop`, used once, for 30 s) and
+`nav.js`'s `openedFromApp()` judges by that. A Bin pressed on a thread's page
+leaves its Undo for the page the user lands on: the Conversations page takes
+it up itself, every other page through the navigation row.
 The going is `webapp/root.js`, a classic script first in `index.html`'s
 head, so it runs before any of the home's modules; the gateway writes the
 first tab's address into it (served as baked, it moves nothing). It marks

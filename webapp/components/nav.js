@@ -70,6 +70,7 @@ import { esc } from './base.js';
 // second tap — which the phone keyboard, coming up with the note, hid along
 // with the row.
 import { hasShellSettingsPage, openShellSettings } from './shell.js';
+import { adoptMoveUndo } from './move-undo.js';
 
 const PAGES = [
   { id: 'home', href: '/zen', label: 'Zen', paths: ['/zen', '/', '/index.html'] },
@@ -141,6 +142,63 @@ export function rootTarget(loc, layout = LAYOUT) {
   return search || hash ? `/zen${search}${hash}` : first.href;
 }
 
+// Whether a page of the app opened this one — so its back is a step back
+// there — rather than a link from outside, a notification or a bookmark
+// (back then goes home). A referrer of `/` while another tab is first is
+// root.js's hop, no page the user saw: the referrer it had counts instead
+// (root.js keeps it for the page it sends on to, for a few seconds).
+const HOP_KEY = 'retinue-root-hop';
+const HOP_MS = 30000;
+let hopRef = null; // read once per page: the record is for this load only
+function takeHop(loc) {
+  if (hopRef !== null) return hopRef;
+  hopRef = '';
+  try {
+    const raw = sessionStorage.getItem(HOP_KEY);
+    if (raw === null) return hopRef;
+    sessionStorage.removeItem(HOP_KEY);
+    const hop = JSON.parse(raw);
+    const fresh = hop && Math.abs(Date.now() - Number(hop.at || 0)) < HOP_MS;
+    if (fresh && hop.to === loc.pathname && typeof hop.ref === 'string') hopRef = hop.ref;
+  } catch (_e) { /* no record: cold */ }
+  return hopRef;
+}
+
+export function openedFromApp(loc = location, referrer = document.referrer, layout = LAYOUT) {
+  try {
+    const here = new URL(loc.href);
+    let ref = referrer || '';
+    let url = ref ? new URL(ref, here) : null;
+    if (url && url.origin === here.origin && (url.pathname === '/' || url.pathname === '/index.html')
+        && defaultPage(layout).id !== 'home') {
+      ref = takeHop(loc);
+      url = ref ? new URL(ref, here) : null;
+      if (url && (url.pathname === '/' || url.pathname === '/index.html')) return false;
+    }
+    return !!url && url.origin === here.origin && url.pathname !== here.pathname;
+  } catch (_e) { return false; }
+}
+
+
+// A Bin pressed on a conversation's page leaves an Undo for the page the
+// user lands on (move-undo.js). The Conversations list takes it up with a
+// refresh of its own (chats.js); every other page — a project, the home,
+// whichever tab comes first — offers it here, once per load.
+let undoAdopted = false;
+let pageshowWired = false;
+
+// For the tests: a fresh page load, as far as this module keeps state.
+export function newPageForTests() { hopRef = null; undoAdopted = false; }
+function adoptUndoHere() {
+  if (undoAdopted) return;
+  undoAdopted = true;
+  try {
+    const path = location.pathname;
+    if (path === '/chats.html' || path === '/conversations.html') return;
+    adoptMoveUndo();
+  } catch (_e) { /* no toast: the move stands */ }
+}
+
 // The icons at the right end: the outbox, then the gear.
 const SENDS = { id: 'sends', href: '/sends', label: 'Pending sends', paths: ['/sends'] };
 const SETTINGS = { id: 'settings', href: '/settings.html', label: 'Settings', paths: ['/settings.html'] };
@@ -202,7 +260,16 @@ function currentPage(attr) {
 class RetinueNav extends HTMLElement {
   static get observedAttributes() { return ['back', 'current']; }
 
-  connectedCallback() { this._render(); }
+  connectedCallback() {
+    this._render();
+    adoptUndoHere();
+    // A step back lands on a page the browser may restore as it was left
+    // (back-forward cache), without connecting anything again.
+    if (!pageshowWired && typeof window !== 'undefined' && window.addEventListener) {
+      pageshowWired = true;
+      window.addEventListener('pageshow', (e) => { if (e && e.persisted) { undoAdopted = false; adoptUndoHere(); } });
+    }
+  }
 
   attributeChangedCallback(name, before, after) {
     if (before !== after && this.shadowRoot) this._render();

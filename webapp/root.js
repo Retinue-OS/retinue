@@ -9,6 +9,8 @@
 // /conversations.html, which closes back to where the user came from or to
 // the first tab — never to a Zen the user hid or moved. Any other deep link
 // (?item=, ?digest=, ?wake=1) is the attention list's: to `/zen`, intact.
+// The referrer `/` had is kept for the next page (sessionStorage
+// `retinue-root-hop`; nav.js openedFromApp reads it).
 //
 // A classic script loaded first in index.html's <head>, not a module: it
 // runs before the home's modules start, and it marks the page as being left
@@ -25,6 +27,14 @@
   var search = location.search || '';
   var hash = location.hash || '';
   var thread = !search && /^#(conversation-[0-9a-f]{32}|new(\?.*)?)$/.test(hash);
+  var to = thread ? '/conversations.html' + hash : (search || hash) ? '/zen' + search + hash : FIRST;
   window.RETINUE_LEAVING = true;
-  location.replace(thread ? '/conversations.html' + hash : (search || hash) ? '/zen' + search + hash : FIRST);
+  // The next page's referrer will be this `/`, which is no page of the app
+  // the user saw: keep the one it had, so a thread there can still tell a
+  // link from outside (go home) from one inside the app (go back).
+  try {
+    sessionStorage.setItem('retinue-root-hop', JSON.stringify({
+      to: to.split(/[?#]/)[0], ref: document.referrer || '', at: Date.now() }));
+  } catch (_e) { /* no storage: the page treats a referrer of / as cold */ }
+  location.replace(to);
 })();
