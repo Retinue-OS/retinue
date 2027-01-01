@@ -3453,11 +3453,24 @@ back link to `/` therefore land on the tab the user put first; while that is
 not Zen, a bare `/` goes there. While Zen is first, its tab links to `/`
 itself, so a link to a thread (`/#conversation-…`, from a notification, the
 attention list or a message) stays a change of the hash on the home rather
-than a load of another page; with another tab first, Zen links to `/zen`. An address of `/` carrying a deep
-link (`?item=`, `?digest=`, `?wake=1`, a `#conversation-…` hash —
-notifications and the shell's wake use them) belongs to the home and goes to
-`/zen` with the link intact, so no notification needs to know the layout.
+than a load of another page; with another tab first, Zen links to `/zen`.
+With another tab first, an address of `/` that links to one thread or to the
+composer (only a `#conversation-<id>` or `#new` hash — notifications, the
+attention list and Ara's messages use them) goes to the thread's own page,
+`/conversations.html`, with the hash; any other deep link (`?item=`,
+`?digest=`, `?wake=1`) belongs to the attention list and goes to `/zen` with
+the link intact — so no notification needs to know the layout.
 With Zen first (the default) nothing moves: `/` is the home, as before.
+
+**Closing a thread: back where you were, otherwise home — never a hidden
+Zen.** A thread on its own page closes back to the page of the app it was
+opened from (the Conversations page, a project, a chat), as it was left; one
+opened cold — a notification, a link from outside — goes home, the first
+visible tab. On the home page itself, while Zen is not the first tab, a
+thread that arrived there cold (an old link, the shell's wake) closes the same
+way, and a Bin's Undo waits on the page the user lands on; a thread the user
+opened from the attention list, having gone to Zen by hand, closes onto it as
+before.
 The going is `webapp/root.js`, a classic script first in `index.html`'s
 head, so it runs before any of the home's modules; the gateway writes the
 first tab's address into it (served as baked, it moves nothing). It marks

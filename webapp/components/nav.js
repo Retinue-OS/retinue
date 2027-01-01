@@ -44,10 +44,13 @@
 // every back link that goes to `/` therefore land on the tab the user put
 // first; when that is not Zen, `/` sends them on (root.js, which runs before
 // the home's modules). While Zen is first its tab links to `/`, so links to
-// a thread (/#conversation-…) stay a change of the hash there. An address of `/`
-// that carries a deep link (a #conversation-… hash, ?item=, ?digest=,
-// ?wake=1 — notifications and the shell's wake use them) is the home's, and
-// goes to `/zen` with it intact.
+// a thread (/#conversation-…) stay a change of the hash there. With another
+// tab first, an address of `/` that links to one thread or to the composer
+// (only a #conversation-… or #new hash — notifications, the attention
+// list and Ara's messages use them) goes to the thread's own page,
+// /conversations.html, which closes back to where the user came from or to
+// the first tab; one carrying another deep link (?item=, ?digest=, ?wake=1)
+// is the attention list's, and goes to `/zen` with it intact.
 //
 // Contacts and the sends queue used to sit in an app dock at the foot of the
 // home, beside the phone's own dialer, SMS, mail and map buttons. Those four
@@ -118,17 +121,24 @@ export function arrangeTabs(layout = LAYOUT) {
 // The page the start address opens: the first visible tab.
 export function defaultPage(layout = LAYOUT) { return arrangeTabs(layout)[0]; }
 
+// A link to one thread or to the composer: the thread page's own hashes
+// (components/conversations.js), which root.js matches the same way.
+const THREAD_LINK_RE = /^#(conversation-[0-9a-f]{32}|new(\?.*)?)$/;
+
 // Where an address of `/` goes, or null to stay: nowhere while Zen is the
 // first tab (`/` is then the home itself); otherwise a bare `/` to the first
-// tab and one carrying a deep link to `/zen`, with the link. The going is
+// tab, a link to a thread or the composer to /conversations.html, and one
+// carrying another deep link to `/zen`, with the link. The going is
 // root.js's, which runs before the home's modules; this is the same rule,
 // for the tests and for anyone asking.
 export function rootTarget(loc, layout = LAYOUT) {
   if (!loc || (loc.pathname !== '/' && loc.pathname !== '/index.html')) return null;
   const first = defaultPage(layout);
   if (first.id === 'home') return null;
-  const rest = `${loc.search || ''}${loc.hash || ''}`;
-  return rest ? `/zen${rest}` : first.href;
+  const search = loc.search || '';
+  const hash = loc.hash || '';
+  if (!search && THREAD_LINK_RE.test(hash)) return `/conversations.html${hash}`;
+  return search || hash ? `/zen${search}${hash}` : first.href;
 }
 
 // The icons at the right end: the outbox, then the gear.

@@ -17,13 +17,16 @@ These checks pin that contract under Node with a scripted DOM:
 - one tab, Conversations, where Chats and Threads were (issue #505): at
   Chats' place, to chats.html; the old `current` names still mark it;
 - conversations.html without a thread goes to the Conversations page in
-  place, and closing a thread there goes back to it;
+  place; closing a thread there goes back to the page of the app it was
+  opened from, and one opened cold goes home (the first visible tab);
+- with Zen hidden, a thread opened cold on the home page closes to the first
+  tab too, never onto Zen; one opened from Zen by hand still closes in place;
 - the tabs come in the instance's order (scripts/nav_layout.py), Contacts
   before News and Apps by default; hidden ones are left out, never all, and
   with another tab first that one is the default page and Zen (the home)
   links to `/zen`; while Zen is first it links to `/`, so links to a thread
-  stay a hash change; a bare `/` goes to the first tab and a deep link at
-  `/` to `/zen`, intact (root.js, checked in tests/test_nav_layout.py);
+  stay a hash change; a bare `/` goes to the first tab, a link to a thread
+  at `/` to conversations.html and any other deep link to `/zen`, intact (root.js, checked in tests/test_nav_layout.py);
 - a tab press is a plain link and always goes — on a page holding unsent
   input too: that input is kept on the device and waits in its field, so
   nothing is held and no note pops up at the bottom of the screen; the
@@ -45,7 +48,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 COMPONENTS = os.path.join(HERE, "..", "webapp", "components")
 
-HARNESS = r"""
+PRELUDE = r"""
 import assert from 'node:assert/strict';
 
 // ── A scripted DOM ───────────────────────────────────────────────────────────
@@ -167,6 +170,9 @@ const html = (nav) => nav.shadowRoot.innerHTML;
 
 let passed = 0;
 async function ok(name, fn) { await fn(); passed++; console.log('  ok  ' + name); }
+"""
+
+HARNESS = PRELUDE + r"""
 
 await ok('a top-level page has no back button', () => {
   const nav = mountNav({ current: 'conversations' });
@@ -211,8 +217,15 @@ await ok('/ is the first tab: a bare / goes there, a deep link to /zen with it',
   // Another tab first: a bare / (start_url, the Home press, a back link) goes there.
   assert.equal(navMod.rootTarget(at('/'), conv), '/chats.html');
   assert.equal(navMod.rootTarget(at('/index.html'), conv), '/chats.html');
-  // A deep link at / is the home's: to /zen, intact.
+  // A link to a thread or the composer: to the thread's own page, which
+  // closes back to where the user was or to the first tab — never to Zen.
+  const T = 'a'.repeat(32);
+  assert.equal(navMod.rootTarget(at('/', '', '#conversation-' + T), conv), '/conversations.html#conversation-' + T);
+  assert.equal(navMod.rootTarget(at('/', '', '#new'), conv), '/conversations.html#new');
+  assert.equal(navMod.rootTarget(at('/', '', '#new?project=p1'), conv), '/conversations.html#new?project=p1');
+  // Any other deep link at / is the attention list's: to /zen, intact.
   assert.equal(navMod.rootTarget(at('/', '', '#conversation-abc'), conv), '/zen#conversation-abc');
+  assert.equal(navMod.rootTarget(at('/', '?wake=1', '#conversation-' + T), conv), '/zen?wake=1#conversation-' + T);
   assert.equal(navMod.rootTarget(at('/', '?item=t1'), conv), '/zen?item=t1');
   assert.equal(navMod.rootTarget(at('/', '?wake=1'), conv), '/zen?wake=1');
   // Zen hidden: a deep link still reaches the home's page.
@@ -375,11 +388,12 @@ await ok('conversations.html: a thread stays, no thread goes to the Conversation
   assert.equal(card._active, 'd'.repeat(32));
   assert.deepEqual(replacedTo, [], 'the thread stays');
   assert.ok(navOnPage.hasAttribute('back'));
-  // Back from a deep link: to the Conversations page, in place.
+  // Back from a deep link (nothing of the app behind it): home, the first
+  // tab — here Zen, the default layout — in place.
   backs = 0;
   navOnPage.dispatchEvent(new CustomEvent('retinue-back', {}));
   assert.equal(backs, 0);
-  assert.deepEqual(replacedTo, ['/chats.html']);
+  assert.deepEqual(replacedTo, ['/']);
   card.disconnectedCallback();
   // Opened from the Conversations page: back is a step back to it.
   navOnPage = new FakeElement();
@@ -391,6 +405,17 @@ await ok('conversations.html: a thread stays, no thread goes to the Conversation
   backs = 0;
   navOnPage.dispatchEvent(new CustomEvent('retinue-back', {}));
   assert.equal(backs, 1, 'one step back, to the list as it was left');
+  assert.deepEqual(replacedTo, []);
+  card.disconnectedCallback();
+  // Opened from any other page of the app (a project): back there too.
+  navOnPage = new FakeElement();
+  location.hash = '#conversation-' + 'e'.repeat(32);
+  document.referrer = 'http://dash/project.html?id=p1';
+  card = mk();
+  card.connectedCallback();
+  backs = 0;
+  navOnPage.dispatchEvent(new CustomEvent('retinue-back', {}));
+  assert.equal(backs, 1, 'one step back, to the project');
   assert.deepEqual(replacedTo, []);
   // The kinds the Conversations page leaves out are listed here, by address.
   location.hash = '';
@@ -449,6 +474,88 @@ process.exit(0);
 """
 
 
+# The same card with Zen hidden (the layout the gateway writes into nav.js):
+# a thread opened on the home page must never close onto it.
+HIDDEN_LAYOUT = '{"order":["home","conversations","projects","contacts","news","apps"],"hidden":["home"]}'
+HARNESS_HIDDEN = PRELUDE + r"""
+const T = 'f'.repeat(32);
+const mkHome = () => {
+  const card = new Card();
+  card._attrs.set('viewer', '');
+  card.render = function () { this._reflectView(this._active ? 'thread' : (this._composing ? 'composer' : 'list')); };
+  return card;
+};
+assert.equal(navMod.defaultPage().id, 'conversations', 'the layout is in force');
+
+await ok('Zen hidden: a thread opened cold on the home closes to the first tab, not to Zen', () => {
+  navOnPage = new FakeElement();
+  location.pathname = '/zen';
+  location.hash = '#conversation-' + T;
+  document.referrer = '';
+  replacedTo.length = 0;
+  const card = mkHome();
+  card.connectedCallback();
+  assert.equal(card._active, T);
+  assert.ok(card._leavesOnClose(), "a Bin's Undo waits for the page the user lands on");
+  backs = 0;
+  navOnPage.dispatchEvent(new CustomEvent('retinue-back', {}));
+  assert.equal(backs, 0, 'no step out of the app');
+  assert.deepEqual(replacedTo, ['/chats.html'], 'home: the first visible tab');
+  card.disconnectedCallback();
+});
+
+await ok('Zen hidden: a thread reached from another page of the app goes back there', () => {
+  navOnPage = new FakeElement();
+  location.pathname = '/zen';
+  location.hash = '#conversation-' + T;
+  document.referrer = 'http://dash/projects.html';
+  replacedTo.length = 0;
+  const card = mkHome();
+  card.connectedCallback();
+  backs = 0;
+  navOnPage.dispatchEvent(new CustomEvent('retinue-back', {}));
+  assert.equal(backs, 1, 'one step back, to the projects');
+  assert.deepEqual(replacedTo, []);
+  card.disconnectedCallback();
+  document.referrer = '';
+});
+
+await ok('Zen hidden: a thread the user opened on Zen itself (visited by hand) closes in place', () => {
+  navOnPage = new FakeElement();
+  location.pathname = '/zen';
+  location.hash = '';
+  replacedTo.length = 0;
+  const card = mkHome();
+  card.connectedCallback();
+  card._openThread(T);
+  assert.ok(!card._leavesOnClose());
+  backs = 0;
+  navOnPage.dispatchEvent(new CustomEvent('retinue-back', {}));
+  assert.equal(backs, 1, 'one step back, onto the list shown before');
+  assert.deepEqual(replacedTo, []);
+  card.disconnectedCallback();
+});
+
+await ok("Zen hidden: the thread's own page closes a cold link to the first tab", () => {
+  navOnPage = new FakeElement();
+  location.pathname = '/conversations.html';
+  location.hash = '#conversation-' + T;
+  replacedTo.length = 0;
+  const card = new Card();
+  card._attrs.set('full', '');
+  card._attrs.set('list-href', '/chats.html');
+  card.render = function () { this._reflectView(this._active ? 'thread' : (this._composing ? 'composer' : 'list')); };
+  card.connectedCallback();
+  navOnPage.dispatchEvent(new CustomEvent('retinue-back', {}));
+  assert.deepEqual(replacedTo, ['/chats.html']);
+  card.disconnectedCallback();
+});
+
+console.log(`${passed} checks passed (Zen hidden)`);
+process.exit(0);
+"""
+
+
 def main() -> int:
     node = shutil.which("node")
     if not node:
@@ -469,6 +576,21 @@ def main() -> int:
         if proc.returncode != 0:
             sys.stderr.write(proc.stderr)
             print("FAIL: nav.js behaviour test")
+            return 1
+        # Again with Zen hidden, nav.js served as the gateway serves it then.
+        nav_path = os.path.join(tmp, "nav.js")
+        with open(nav_path, encoding="utf-8") as fh:
+            nav_src = fh.read()
+        assert "/*__NAV_LAYOUT__*/null" in nav_src
+        with open(nav_path, "w", encoding="utf-8") as fh:
+            fh.write(nav_src.replace("/*__NAV_LAYOUT__*/null", HIDDEN_LAYOUT))
+        with open(os.path.join(tmp, "harness-hidden.mjs"), "w", encoding="utf-8") as fh:
+            fh.write(HARNESS_HIDDEN)
+        proc = subprocess.run([node, "harness-hidden.mjs"], cwd=tmp, capture_output=True, text=True)
+        sys.stdout.write(proc.stdout)
+        if proc.returncode != 0:
+            sys.stderr.write(proc.stderr)
+            print("FAIL: nav.js behaviour test (Zen hidden)")
             return 1
     print("PASS: nav.js behaviour test")
     return 0

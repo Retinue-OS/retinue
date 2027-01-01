@@ -3783,12 +3783,12 @@ class RetinueConversation extends HTMLElement {
       }
       // The Bin, like a swipe in the list, can be taken back for a while
       // (move-undo.js). Offered before the host hears of it: a host with
-      // its list on another page (`list-href`) leaves at once, and the list
-      // there offers it; a host that stays (the home page) offers it here,
-      // and refreshes when it is taken back.
+      // its list on another page (`list-href`), or a home the user hid, leaves
+      // at once, and the list there offers it; a host that stays (the home
+      // page) offers it here, and refreshes when it is taken back.
       if (place === 'bin') {
         const host = this.getRootNode && this.getRootNode().host;
-        const leaves = !!(host && typeof host._listHref === 'function' && host._listHref());
+        const leaves = !!(host && typeof host._leavesOnClose === 'function' && host._leavesOnClose());
         offerMoveUndo({
           url: `/conversations/${id}/flags`, before, row: `ara:${key}`,
           text: `Moved to the Bin · ${title0}`, here: !leaves,

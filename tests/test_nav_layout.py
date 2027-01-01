@@ -16,7 +16,8 @@ What these pin down:
   layout in it, and refuses a cross-site POST /nav-layout (and /instance);
 - root.js, before any module of the home: as baked (Zen first) it moves
   nothing; with another tab first the gateway writes that tab into it, a
-  bare `/` goes there, a deep link to `/zen` intact, and the page is marked
+  bare `/` goes there, a link to a thread to conversations.html, any other
+  deep link to `/zen` intact, and the page is marked
   as being left so the home's modules act on nothing (run under Node);
 - inject() writes the layout as JSON into nav.js's placeholder, only known
   ids, and the result is still a module nav.js's own arrangeTabs() reads
@@ -212,6 +213,9 @@ def test_root_js():
             (filled, "/index.html", "", "", "/contacts.html"),
             (filled, "/", "?wake=1", "", "/zen?wake=1"),
             (filled, "/", "", "#conversation-a", "/zen#conversation-a"),
+            (filled, "/", "", "#conversation-cccccccccccccccccccccccccccccccc", "/conversations.html#conversation-cccccccccccccccccccccccccccccccc"),
+            (filled, "/", "", "#new?project=p1", "/conversations.html#new?project=p1"),
+            (filled, "/", "?wake=1", "#conversation-cccccccccccccccccccccccccccccccc", "/zen?wake=1#conversation-cccccccccccccccccccccccccccccccc"),
             (filled, "/zen", "?item=x", "", None),
             (filled, "/projects.html", "", "", None),
         ]

@@ -158,7 +158,7 @@ class RetinueConversations extends HTMLElement {
     // The page still opens a thread (#conversation-<id>, with its "About
     // this" panel) and the composer (#new) — every link to a thread stays
     // good — and wherever it would show its list it goes there instead.
-    if (this._listHref() && !this._onShow) {
+    if ((this._listHref() || this._zenAway()) && !this._onShow) {
       // Back on this page from the back-forward cache: it may leave again.
       this._onShow = () => { this._leaving = false; };
       window.addEventListener('pageshow', this._onShow);
@@ -169,7 +169,7 @@ class RetinueConversations extends HTMLElement {
     const kept = this.getAttribute('list-href') ? this._keptList() : '';
     if (kept) this._scope = kept;
     if (this._listHref() && !kept && !CONV_HASH_RE.test(location.hash || '') && !COMPOSER_HASH_RE.test(location.hash || '')) {
-      this._leaveToList(false);
+      this._leaveToList(false, this._listHref());
       return;
     }
     if (this._full && !this._swipe) {
@@ -259,7 +259,12 @@ class RetinueConversations extends HTMLElement {
     // the shell's own load of it opens the mic by itself: anywhere else the
     // address may be a link in a message, and following one is no request
     // to record — the conversation opens in the mode, offering "Start talking".
-    if (this._viewer && this._takeWakeFlag()) this._wake(inShell());
+    if (this._viewer && this._takeWakeFlag()) {
+      // Loaded for the wake: nothing of this page is behind the thread it
+      // opens, so on a home the user hid or moved it closes to the first tab.
+      this._wakeLoad = true;
+      this._wake(inShell());
+    }
   }
 
   // `voice=1` on the composer hash is consumed like the wake flag: it leaves
@@ -762,8 +767,11 @@ class RetinueConversations extends HTMLElement {
   // pushed), going back would leave the PWA — drop the hash in place instead.
   _openList() {
     if (this._pushDepth > 0) { history.back(); return; }
-    // A thread opened from the Conversations page: back is back there, as
-    // it was left (its own history entry), rather than a second copy.
+    // A thread opened cold on a home the user hid or moved (a wake, an old
+    // link): closing it leaves Zen too — back where the user was, or home.
+    if (this._zenAway()) { this._leaveToList(true); return; }
+    // The thread's own page (conversations.html): back to where the user
+    // came from, as it was left (its own history entry), or home (_leaveToList).
     if (this._listHref()) { this._leaveToList(true); return; }
     if (location.hash) history.replaceState(null, '', location.pathname);
     this._showList();
@@ -771,9 +779,23 @@ class RetinueConversations extends HTMLElement {
 
   _showList() {
     if (this._listHref()) { this._leaveToList(false); return; }
+    if (this._wakeLoad && this._zenAway()) { this._leaveToList(false); return; }
+    this._wakeLoad = false;
     this._active = null;
     this._composing = false;
     this.render();
+  }
+
+  // This is the home page (Zen), but Zen is not the first tab: it was hidden
+  // or moved, so a thread that brought the user here must not leave them on it.
+  _zenAway() {
+    return this._viewer && !this._listHref() && defaultPage().id !== 'home';
+  }
+
+  // Whether closing the open thread leaves this page (the thread tells a
+  // Bin's Undo to wait for the page the user lands on).
+  _leavesOnClose() {
+    return !!this._listHref() || ((this._pushDepth === 0 || this._wakeLoad) && this._zenAway());
   }
 
   // Where the list is when it is another page's (`list-href`), or ''. Not
@@ -791,25 +813,31 @@ class RetinueConversations extends HTMLElement {
     } catch (_e) { return ''; }
   }
 
-  // Off to that page. `back`: the entry below this one is it (the thread
-  // was opened from there), so go back to it as it was left; otherwise the
-  // address is replaced in place — a deep link, or this page's own list.
-  _leaveToList(back) {
+  // Leaving the thread's own page. `back`: a thread opened from a page of
+  // the app (the Conversations page, a project, a chat, the home) goes back
+  // there, as it was left; one opened cold (a notification, a link from
+  // outside) has nothing of the app behind it and goes home — the first
+  // visible tab, never a Zen the user hid or moved (components/nav.js).
+  // `to` names another place: the list, for this page opened without a
+  // thread.
+  _leaveToList(back, to = '') {
     // Once on the way out, nothing more: a popstate the step back fires on
     // its way must not navigate a second time.
     if (this._leaving) return;
     this._leaving = true;
     if (this._timer) clearInterval(this._timer);
     this._timer = null;
-    if (back && this._openedFrom(this._listHref()) && history.length > 1) { history.back(); return; }
-    location.replace(this._listHref());
+    if (back && this._openedFromApp() && history.length > 1) { history.back(); return; }
+    location.replace(to || defaultPage().href);
   }
 
-  _openedFrom(href) {
+  // Whether a page of the app opened this one (the chat and project pages
+  // decide their back the same way).
+  _openedFromApp() {
     try {
       const here = new URL(location.href);
       const ref = new URL(document.referrer || '', here);
-      return !!document.referrer && ref.origin === here.origin && ref.pathname === href;
+      return !!document.referrer && ref.origin === here.origin && ref.pathname !== here.pathname;
     } catch (_e) { return false; }
   }
 
