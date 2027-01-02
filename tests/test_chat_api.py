@@ -3253,6 +3253,22 @@ def test_full_text_search(base, wg):
         assert "email:root@mail.example" in mp3, mp3
         assert body["hits"]["chapter"] == ["ara:" + tid], body
         assert len(asked) == 2 and all("CONTAINS(LCASE" in q for q in asked), asked
+        assert all("?m ?chat" in q for q in asked), "the record is selected for the erased check"
+        # A deleted chat's records not reindexed away yet match nothing.
+        erased_id = wg.chat_state_mod.make_chat_id("signal", "+41790000000", "+41780000000")
+        real_erased = wg._chat_record_erased
+        wg._chat_record_erased = lambda cid, subject=None, message_id=None: (
+            cid == erased_id and subject == "urn:msg:old")
+        row = lambda m: {"m": {"value": m}, "chat": {"value": "+41790000000"},
+                         "channel": {"value": "signal"}, "account": {"value": "+41780000000"}}
+        try:
+            wg._sparql_bindings = lambda query, timeout=None: [row("urn:msg:old")]
+            assert wg._chat_search_store("mp3") == set(), "the erased record is passed as the subject"
+            wg._sparql_bindings = lambda query, timeout=None: [row("urn:msg:old"), row("urn:msg:new")]
+            assert wg._chat_search_store("mp3") == {erased_id}, "a message since still matches"
+        finally:
+            wg._chat_record_erased = real_erased
+            wg._sparql_bindings = fake
         assert any("k:fileName" in q and "k:subject" in q for q in asked), "subjects and file names too"
         # A quote in a word cannot break out of the literal.
         _http(base, "GET", "/chats/search?q=" + urllib.parse.quote('a"b'))

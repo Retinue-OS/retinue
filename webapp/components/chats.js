@@ -890,7 +890,9 @@ export function sectionActionText(label, shown, held) {
 // (GET /chats/search: per word, the ids of the chats whose messages, mail
 // subjects or attachment names hold it): a word then also counts where
 // that set holds the chat, so one search may mix a name on the row with a
-// word deep in its history.
+// word deep in its history. A word the server did not search (one letter,
+// past its eighth: notSearched) is not required — requiring it could only
+// hide what the searched words found — and the list names it.
 export function matchesQuery(chat, query, found = null) {
   const words = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return true;
@@ -899,8 +901,9 @@ export function matchesQuery(chat, query, found = null) {
   const hay = [c.name, participantsText(c), p.name, p.address, c.account, c.key,
     (c.last || {}).text, (c.last || {}).sender_name, c.draft && c.draft.text]
     .filter((x) => typeof x === 'string').join('\n').toLowerCase();
-  const deep = (w) => !!(found && found[w] instanceof Set && found[w].has(c.id));
-  return words.every((w) => hay.includes(w) || deep(w));
+  const searched = (w) => !!(found && found[w] instanceof Set);
+  const deep = (w) => searched(w) && found[w].has(c.id);
+  return words.every((w) => hay.includes(w) || deep(w) || (!!found && !searched(w)));
 }
 
 // What the search looks at, on this device (SEARCH_MODE_KEY): `titles` —
@@ -912,6 +915,13 @@ const SEARCH_MODE_KEY = 'retinue.chats.search.mode';
 const FULLTEXT_URL = '/chats/search';
 // Typing pauses this long before the server is asked.
 const FULLTEXT_DEBOUNCE_MS = 300;
+
+// The words of a search the server's answer does not cover, in order.
+export function notSearched(query, found) {
+  if (!found) return [];
+  const words = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
+  return [...new Set(words.filter((w) => !(found[w] instanceof Set)))];
+}
 
 // The server's answer as the matcher reads it: `{word: Set(ids)}`, or null
 // for an answer that is no answer.
@@ -2009,7 +2019,7 @@ class RetinueChats extends RetinueCard {
     // Every call supersedes what is out: a slower answer for an earlier
     // search (a longer word the user has since backspaced) is dropped.
     const seq = ++this._foundSeq;
-    if (q === this._foundQuery && this._found) {
+    if (q === this._foundQuery && this._found && !this._foundPartial) {
       // Back to the search already answered: nothing to ask, nothing pending.
       this._foundBusy = false;
       return;
@@ -2394,10 +2404,12 @@ class RetinueChats extends RetinueCard {
     }
     // In Full text, what the count stands on: the server still looking, or
     // its answer short of a part (the rows alone then, or threads only).
+    const skipped = notSearched(this._query, found);
     const note = !full ? ''
       : this._foundBusy ? ' · searching messages…'
         : this._foundFailed ? ' · message search unavailable, titles only'
-          : this._foundPartial ? ' · chats not searched, only conversations with Ara' : '';
+          : (this._foundPartial ? ' · some chats not searched (store unavailable)' : '') +
+            (skipped.length ? ` · not searched in messages: ${skipped.map((w) => `“${w}”`).join(' ')}` : '');
     if (!hits.length) {
       return `<p class="muted">Nothing found${this._searchBin ? '' : ' on the Desk or the Shelf'}${esc(note)}.</p>`;
     }

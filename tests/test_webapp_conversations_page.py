@@ -460,13 +460,24 @@ await ok('search: the Desk and the Shelf alike, the Bin only when asked; a field
 await ok('matchesQuery with the server\'s answer: a word counts on the row or in its set', async () => {
   const m = chat('ara:' + ARA, { channel: 'ara', name: 'Text-to-Speech', last: { ts: T(0), direction: 'in', text: 'Du hast recht' } });
   assert.ok(!matchesQuery(m, 'mp3'), 'titles: the row alone');
-  const found = C.foundSets({ hits: { mp3: ['ara:' + ARA], speech: [] } });
+  // The server lists every word it searched, a word with no hit too.
+  const found = C.foundSets({ hits: { mp3: ['ara:' + ARA], speech: [], invoice: [] } });
   assert.ok(matchesQuery(m, 'MP3', found), 'a word deep in the history');
   assert.ok(matchesQuery(m, 'speech mp3', found), 'one word on the row, one in the set');
   assert.ok(!matchesQuery(m, 'mp3 invoice', found), 'every word still has to be somewhere');
   assert.equal(C.foundSets(null), null);
   assert.equal(C.foundSets({ error: 'x' }), null);
   assert.deepEqual(C.SEARCH_MODES, ['titles', 'full']);
+  // Words the server did not search are not required, and are named.
+  const plan = C.foundSets({ words: ['plan'], hits: { plan: ['ara:' + ARA] } });
+  assert.ok(matchesQuery(m, 'plan b', plan), 'a one-letter word does not hide the match');
+  assert.deepEqual(C.notSearched('plan b', plan), ['b']);
+  assert.ok(!matchesQuery(m, 'plan b'), 'titles: still every word on the row');
+  const eight = 'w1 w2 w3 w4 w5 w6 w7 w8'.split(' ');
+  const first8 = C.foundSets({ hits: Object.fromEntries(eight.map((w) => [w, ['ara:' + ARA]])) });
+  assert.ok(matchesQuery(m, eight.join(' ') + ' w9', first8), 'a ninth word does not hide the match');
+  assert.deepEqual(C.notSearched(eight.join(' ') + ' w9', first8), ['w9']);
+  assert.deepEqual(C.notSearched('plan', null), [], 'no answer: nothing to name');
 });
 
 await ok('search mode: Titles or Full text, remembered; Full text asks the server and shows what it found', async () => {
@@ -526,6 +537,25 @@ await ok('search mode: Titles or Full text, remembered; Full text asks the serve
   await new Promise((r) => setTimeout(r, 5));
   take((w) => w.url === '/chats/search?q=feed', 'asked again on restore').answer({ words: ['feed'], hits: { feed: [] } });
   await settle();
+  el._dropFound();
+  // A partial answer (store down) is not final: the same search asks again.
+  el._setQuery('mp3');
+  await new Promise((r) => setTimeout(r, 320));
+  take((w) => w.url === '/chats/search?q=mp3', 'ask mp3').answer({ words: ['mp3'], hits: { mp3: ['deep'] }, partial: true });
+  await settle(); await settle();
+  assert.ok(html(el).includes('some chats not searched'), html(el));
+  el._askFound(0);
+  await new Promise((r) => setTimeout(r, 5));
+  take((w) => w.url === '/chats/search?q=mp3', 'a partial answer is retried').answer({ words: ['mp3'], hits: { mp3: ['deep'] }, partial: false });
+  await settle(); await settle();
+  assert.ok(!html(el).includes('not searched'), html(el));
+  // A skipped word is named in the count line.
+  el._setQuery('mp3 x');
+  await new Promise((r) => setTimeout(r, 320));
+  take((w) => w.url.startsWith('/chats/search?q=mp3'), 'ask mp3 x').answer({ words: ['mp3'], hits: { mp3: ['deep'] }, partial: false });
+  await settle(); await settle();
+  assert.deepEqual(allRowIds(html(el)), ['deep'], html(el));
+  assert.ok(html(el).includes('not searched in messages: “x”'), html(el));
   el._dropFound();
   el._query = '';
   stored.delete('retinue.chats.search.mode');

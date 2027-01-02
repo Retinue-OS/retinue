@@ -12500,7 +12500,7 @@ CHAT_SEARCH_MAX_LEN = 100
 
 _CHAT_SEARCH_SPARQL = """
 PREFIX k: <%s>
-SELECT DISTINCT ?chat ?account ?channel WHERE {
+SELECT DISTINCT ?m ?chat ?account ?channel WHERE {
   ?m k:chat ?chat ; k:channel ?channel .
   { ?m k:text ?hay } UNION { ?m k:subject ?hay }
   UNION { ?m k:attachment ?att . ?att k:fileName ?hay }
@@ -12535,7 +12535,9 @@ def _chat_search_store(word: str, deadline: float | None = None) -> set[str]:
         if not key or not channel:
             continue
         chat_id = chat_state_mod.make_chat_id(channel, key, _bval(b, "account") or None)
-        if not _chat_record_erased(chat_id):
+        # A deleted chat's records the store has not reindexed away yet
+        # match nothing; a message it got since still does.
+        if chat_id not in ids and not _chat_record_erased(chat_id, _bval(b, "m")):
             ids.add(chat_id)
     return ids
 

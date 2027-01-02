@@ -1367,10 +1367,13 @@ and the **Bin** (thrown out, shredded after `CHAT_BIN_DAYS`;
     is on the row or in that word's set, so one search can mix a name with
     a word deep in the history. Only the newest question's answer counts:
     a slower one for an earlier search is dropped. Words are lower-cased substrings, at least
-    two characters, at most eight per search. While the answer is out, the
+    two characters, at most eight per search; a word the server did not
+    search (one letter, past the eighth) is not required in Full text
+    mode, and the count line names it (*not searched in messages: "b"*).
+    A partial answer is not kept as final: the same search asks again. While the answer is out, the
     count line says *searching messages…*. With no answer it falls back to
     the rows alone and says so; if the store could not be asked
-    (`partial`), it says only conversations with Ara were searched.
+    (`partial`), it says some chats were not searched.
 - **The Desk is always sorted**, by the stored sorting (`GET /chats/triage`,
   asked with every refresh; opening the page starts nothing), into sections:
 
