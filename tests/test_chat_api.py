@@ -3213,6 +3213,154 @@ def test_accounts_do_not_merge(base, wg):
     print("PASS test_accounts_do_not_merge")
 
 
+def test_full_text_search(base, wg):
+    """GET /chats/search: per word, the chats whose messages hold it — a
+    thread's later messages and attachment names, not only its title and
+    last message, and the store's messenger and mail chats (text, subject,
+    attachment file name, asked one word at a time). A word the store could
+    not be asked about still carries the threads, with `partial` set."""
+    conv = wg._new_conv("user", "web", "Text to speech in the browser", "user", "read the book aloud")
+    tid = conv["id"]
+    conv = wg._load_conv(tid)
+    conv["messages"].append({"role": "assistant", "text": "Chapter one is ready as MP3.",
+                             "ts": "2026-12-28T10:00:00Z", "id": "m-late"})
+    conv["messages"].append({"role": "assistant", "text": "Here it is.", "ts": "2026-12-28T10:01:00Z",
+                             "id": "m-att", "attachments": [{"id": "a1", "filename": "Chapter-02.mp3"}]})
+    conv["messages"].append({"role": "user", "text": "Thanks, the epub was long.",
+                             "ts": "2026-12-28T10:02:00Z", "id": "m-last"})
+    (wg.CONVERSATIONS_DIR / f"{tid}.json").write_text(json.dumps(conv))
+    asked = []
+
+    def fake(query, timeout=None):
+        asked.append(query)
+        if '"mp3"' in query:
+            return [{"chat": {"value": "+41790000000"}, "channel": {"value": "signal"},
+                     "account": {"value": "+41780000000"}},
+                    {"chat": {"value": "root@mail.example"}, "channel": {"value": "email"},
+                     "account": {"value": ""}}]
+        return []
+
+    real = wg._sparql_bindings
+    wg._sparql_bindings = fake
+    try:
+        status, body = _http(base, "GET", "/chats/search?q=" + urllib.parse.quote("MP3 chapter x"))
+        assert status == 200, (status, body)
+        assert body["words"] == ["mp3", "chapter"], "lower-cased, one-letter words dropped"
+        assert body["partial"] is False, body
+        mp3 = set(body["hits"]["mp3"])
+        assert "ara:" + tid in mp3, "a later message and an attachment name are searched"
+        assert wg.chat_state_mod.make_chat_id("signal", "+41790000000", "+41780000000") in mp3, mp3
+        assert "email:root@mail.example" in mp3, mp3
+        assert body["hits"]["chapter"] == ["ara:" + tid], body
+        assert len(asked) == 2 and all("CONTAINS(LCASE" in q for q in asked), asked
+        assert all("SELECT DISTINCT ?chat ?account ?channel" in q for q in asked), \
+            "one row per chat, not per message"
+        # A deleted chat's records not reindexed away yet match nothing: its
+        # matching records are asked for (only for a tombstoned chat) and
+        # passed to the erased check as the subject.
+        erased_id = wg.chat_state_mod.make_chat_id("signal", "+41790000000", "+41780000000")
+        real_erased, real_stoned = wg._chat_record_erased, wg._chat_tombstoned
+        wg._chat_tombstoned = lambda cid: cid == erased_id
+        wg._chat_record_erased = lambda cid, subject=None, message_id=None: (
+            cid == erased_id and subject == "urn:msg:old")
+        chat_row = {"chat": {"value": "+41790000000"}, "channel": {"value": "signal"},
+                    "account": {"value": "+41780000000"}}
+        records = []
+
+        def store(msgs):
+            def answer(query, timeout=None):
+                if "SELECT DISTINCT ?m " in query:
+                    records.append(query)
+                    return [{"m": {"value": m}} for m in msgs]
+                return [chat_row]
+            return answer
+        try:
+            wg._sparql_bindings = store(["urn:msg:old"])
+            assert wg._chat_search_store("mp3") == set(), "the erased record is passed as the subject"
+            assert records and '"+41780000000"' in records[-1], "asked for that chat and account"
+            wg._sparql_bindings = store(["urn:msg:old", "urn:msg:new"])
+            assert wg._chat_search_store("mp3") == {erased_id}, "a message since still matches"
+            wg._chat_tombstoned = lambda cid: False
+            records.clear()
+            assert wg._chat_search_store("mp3") == {erased_id}
+            assert not records, "no tombstone: no per-message query"
+        finally:
+            wg._chat_record_erased, wg._chat_tombstoned = real_erased, real_stoned
+            wg._sparql_bindings = fake
+        assert any("k:fileName" in q and "k:subject" in q for q in asked), "subjects and file names too"
+        # A quote in a word cannot break out of the literal.
+        _http(base, "GET", "/chats/search?q=" + urllib.parse.quote('a"b'))
+        assert '"a\\"b"' in asked[-1], asked[-1]
+
+        down_calls = []
+
+        def down(query, timeout=None):
+            down_calls.append(timeout)
+            raise OSError("store down")
+        wg._sparql_bindings = down
+        status, body = _http(base, "GET", "/chats/search?q=" + urllib.parse.quote("mp3 chapter epub"))
+        assert status == 200 and body["partial"] is True, body
+        assert body["hits"]["mp3"] == ["ara:" + tid], "the threads still answer"
+        assert body["hits"]["epub"] == ["ara:" + tid], "every word still gets the threads"
+        assert len(down_calls) == 1, "the first failure ends the store's part, not one timeout per word"
+        assert down_calls[0] is not None and down_calls[0] <= wg.QLEVER_TIMEOUT, down_calls
+        # The haystack cache: a thread is read again only once its file changed.
+        loads = []
+        real_load = wg._load_conv
+        wg._load_conv = lambda cid: (loads.append(cid), real_load(cid))[1]
+        try:
+            wg._chat_search_threads(["mp3"])
+            assert tid not in loads, "unchanged since the last search: not read again"
+            conv = real_load(tid)
+            conv["messages"].append({"role": "user", "text": "Now as podcast feed xyzzy.",
+                                     "ts": "2026-12-28T11:00:00Z", "id": "m-new"})
+            (wg.CONVERSATIONS_DIR / f"{tid}.json").write_text(json.dumps(conv))
+            assert wg._chat_search_threads(["xyzzy"])["xyzzy"] == {"ara:" + tid}, "a new message is found"
+            assert tid in loads, "a changed file is read again"
+        finally:
+            wg._load_conv = real_load
+        status, body = _http(base, "GET", "/chats/search?q=")
+        assert body == {"words": [], "hits": {}, "partial": False}, body
+        # A newer search supersedes one in flight: it stops asking the store.
+        seen = []
+
+        def slow(query, timeout=None):
+            seen.append(query)
+            if len(seen) == 1:
+                wg._chat_search_gen += 1  # a newer search arrived meanwhile
+            return []
+        wg._sparql_bindings = slow
+        body = wg._chat_search_payload("one two three")
+        assert len(seen) == 1 and body["partial"] is True, (len(seen), body)
+        # Saving a thread drops its cached haystack, whatever the clock says.
+        wg._sparql_bindings = lambda query, timeout=None: []
+        wg._chat_search_threads(["mp3"])
+        assert tid in wg._chat_search_hay
+        wg._save_conv(wg._load_conv(tid))
+        assert tid not in wg._chat_search_hay, "a save forgets the cached text"
+        # One bad thread file does not cost the search.
+        wg._sparql_bindings = lambda query, timeout=None: []
+        bad = "f" * 32
+        (wg.CONVERSATIONS_DIR / f"{bad}.json").write_bytes(b'{"kind": "chat", "messages": 5}')
+        odd = "e" * 32
+        (wg.CONVERSATIONS_DIR / f"{odd}.json").write_bytes(b"\xff\xfe not utf-8")
+        status, body = _http(base, "GET", "/chats/search?q=mp3")
+        assert status == 200 and "ara:" + tid in body["hits"]["mp3"], (status, body)
+        (wg.CONVERSATIONS_DIR / f"{bad}.json").unlink()
+        (wg.CONVERSATIONS_DIR / f"{odd}.json").unlink()
+        # And anything else failing answers JSON, not a dropped connection.
+        real_payload = wg._chat_search_payload
+        wg._chat_search_payload = lambda q: 1 / 0
+        try:
+            status, body = _http(base, "GET", "/chats/search?q=mp3")
+            assert status == 500 and body == {"error": "search failed"}, (status, body)
+        finally:
+            wg._chat_search_payload = real_payload
+    finally:
+        wg._sparql_bindings = real
+    print("PASS test_full_text_search")
+
+
 def main():
     sparql = _serve(_MockSparql)
     gw = _serve(_MockGateway)
@@ -3271,6 +3419,7 @@ def main():
         test_the_bin(base, wg)
         test_whose_turn(base, wg)
         test_threads_are_chats_with_ara(base, wg)
+        test_full_text_search(base, wg)
         test_delete_chat(base, wg)
         test_store_down_serves_recent_list(base, wg)
         test_write_during_rebuild_is_not_lost(base, wg)
