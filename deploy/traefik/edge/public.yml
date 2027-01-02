@@ -1,0 +1,24 @@
+# Shipped Traefik: the chamber public folders at public.<domain> (rendered
+# with the `public` profile; the host is RETINUE_PUBLIC_HOST when set).
+#
+# Deliberately WITHOUT the dashboard's sign-in or client-certificate option:
+# whatever a chamber puts in the folder it declares public (chambers.json
+# "public") is for anyone who has the link. The server behind it
+# (scripts/public-server.py) is read-only and static — GET and HEAD only, no
+# listings, no code — and sits on a network of its own with this Traefik, so
+# a request arriving here can reach nothing else. Its own host keeps what it
+# serves off the dashboard's origin. See docs/public-folders.md.
+http:
+  routers:
+    public:
+      rule: "Host(`@PUBLIC_HOST@`) && (Method(`GET`) || Method(`HEAD`))"
+      entryPoints: [websecure]
+      service: public
+      tls:
+        certResolver: retinue
+
+  services:
+    public:
+      loadBalancer:
+        servers:
+          - url: "http://public:8080"

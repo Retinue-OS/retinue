@@ -118,6 +118,16 @@ them into `/workspace/.retinue/chamber-instructions.md`, which this file
 imports at the end — so they are already in your context. Mount mechanics,
 plugin cache and sync loop: `docs/chambers.md`.
 
+**Public folders.** A chamber may declare one folder public in
+`chambers.json` (`"public": "public/"`, optional `"public_name"`, default the
+chamber's name); with the `public` profile its files are served without
+sign-in at `https://public.<domain>/<public_name>/…` — downloads, or a static
+web app. **Publishing is outward-facing**: write there only on the user's
+word (chambers declare it Tier 2), put a long random segment in the path of
+anything that should not be guessable, get the link from
+`scripts/public_folders.py url <chamber> <path>`, and remember deleting
+never removes a committed file from git history. `docs/public-folders.md`.
+
 ## SPARQL endpoints
 
 The framework ships the **life** store (`http://qlever-life:7001`): every
@@ -542,6 +552,7 @@ variable a session needs is named in `RETINUE_SESSION_ENV_EXTRA`
 | memory design, compaction, the store guards | `docs/memory.md` |
 | creating a project, the project file format, migrating a chamber's projects | `docs/projects.md` |
 | chamber mounting, plugins, INSTRUCTIONS.md contract | `docs/chambers.md` |
+| publishing files or a static web app from a chamber's public folder | `docs/public-folders.md` |
 | editing `.refresh.json`/`.schedule.json`/`.inbox.json`, project wake semantics | `docs/scheduling.md` |
 | unfamiliar messaging accounts, send policies, gateway config | `docs/messaging.md` |
 | who gets a model turn on arrival (the delivery gate, group flags), mail threads as chats | `docs/triage-delivery-gate.md`, `docs/mail-chats.md` |

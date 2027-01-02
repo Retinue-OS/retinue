@@ -146,6 +146,21 @@ the app directory is **Tier 3** in its chamber. Design, the client API and
 the reminders: [chamber-apps.md](chamber-apps.md); an example chamber:
 `examples/chamber-app/`.
 
+## Public folders
+
+A chamber's manifest entry may declare one folder public:
+
+```json
+{"name": "plazi", "url_env": "PLAZI_URL", "public": "public/", "public_name": "plazi"}
+```
+
+With the `public` compose profile, its files are served without sign-in at
+`https://public.<RETINUE_DOMAIN>/<public_name>/…` (`public_name` defaults to
+the chamber's name) by a read-only static server on a host of its own. A
+chamber that declares nothing publishes nothing. Removing files is the
+chamber's business; nothing expires. Declaration rules, the server and how to
+publish: [public-folders.md](public-folders.md).
+
 ## The letterbox and `.inbox.json`
 
 A chamber's `.inbox.json` declares its inboxes and filing destinations, and,

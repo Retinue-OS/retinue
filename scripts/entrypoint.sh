@@ -273,6 +273,14 @@ echo "[chamber] Generated chamber-instructions.md ($(grep -c '^<!-- from ' "$CHA
 python3 /workspace/scripts/emit-project-converter.py || \
   echo "[plugin] warning: project converter install failed (non-fatal)"
 
+# ── Chamber public folders (docs/public-folders.md) ─────────────────
+# The folders chambers.json declares public ("public", "public_name"), checked
+# and written to chambers/_generated/public/publications.json, which the
+# `public` static server reads. Written with or without the profile, so
+# switching it on needs no restart of this container.
+python3 /workspace/scripts/public_folders.py write || \
+  echo "[public] warning: could not write the public folder list (non-fatal)"
+
 # ── Emit the conversation-model list into the life store ────────────
 # The dashboard's per-conversation model picker reads its options from the
 # hand-editable JSON-LD at config/conversation-models.jsonld (the gateway loads
