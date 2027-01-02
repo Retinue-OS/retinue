@@ -2058,8 +2058,9 @@ class RetinueChats extends RetinueCard {
     }, delay);
   }
 
-  // A superseded question is cancelled, not merely ignored: the server
-  // stops spending on it once the connection goes.
+  // A superseded question is cancelled, not merely ignored. The server
+  // stops asking the store for it on its own, between words, once the
+  // newer question has arrived (_chat_search_gen in the gateway).
   _abortFound() {
     const ctl = this._foundAbort;
     this._foundAbort = null;

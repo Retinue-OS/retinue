@@ -3159,6 +3159,7 @@ def _save_conv(conv: dict) -> None:
         json.dump(conv, f, ensure_ascii=False)
     os.replace(tmp, path)
     _thread_index_write(conv)
+    _chat_search_forget(cid)
 
 
 _thread_index_warned = False
@@ -12589,11 +12590,19 @@ def _ara_thread_haystack(conv: dict) -> str:
 
 
 # Each thread's haystack, keyed by thread id and valid for the file's
-# (mtime_ns, size): a search re-reads only the threads written since the
-# last one, not every thread file on every pause in the typing. None stands
-# for a thread the page does not list (another kind, unreadable).
-_chat_search_hay: dict[str, tuple[tuple[int, int], str | None]] = {}
+# (inode, mtime_ns, size): a search re-reads only the threads written since
+# the last one, not every thread file on every pause in the typing. Every
+# save here is an atomic replace (a new inode), and _save_conv also drops
+# the entry, so a rewrite of the same size within the clock's resolution —
+# a redaction — is never served from the cache. None stands for a thread
+# the page does not list (another kind, unreadable).
+_chat_search_hay: dict[str, tuple[tuple[int, int, int], str | None]] = {}
 _chat_search_hay_lock = threading.Lock()
+
+
+def _chat_search_forget(cid: str) -> None:
+    with _chat_search_hay_lock:
+        _chat_search_hay.pop(cid, None)
 
 
 def _ara_thread_hay_cached(path: Path) -> str | None:
@@ -12602,7 +12611,7 @@ def _ara_thread_hay_cached(path: Path) -> str | None:
         st = path.stat()
     except OSError:
         return None
-    stamp = (st.st_mtime_ns, st.st_size)
+    stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
     with _chat_search_hay_lock:
         cached = _chat_search_hay.get(cid)
     if cached is not None and cached[0] == stamp:
@@ -12641,6 +12650,15 @@ def _chat_search_threads(words: list[str]) -> dict[str, set[str]]:
     return hits
 
 
+# The newest search's number: a search stops asking the store, between
+# words, once a newer one has started — typing on sends a new question at
+# every pause, and the browser's abort only closes the connection, which
+# the server would otherwise notice only when it writes the answer. The
+# dashboard has one user, so "newer" is global.
+_chat_search_gen = 0
+_chat_search_gen_lock = threading.Lock()
+
+
 def _chat_search_payload(query: str) -> dict:
     """The GET /chats/search body: ``{"words": [...], "hits": {word: [chat
     id, …]}, "partial": bool}``. A word the store could not be asked about
@@ -12652,8 +12670,15 @@ def _chat_search_payload(query: str) -> dict:
     # The store's part of one search shares one QLEVER_TIMEOUT, and the first
     # failure ends it: a store that is down or hangs costs a search one
     # timeout, not one per word.
+    global _chat_search_gen
+    with _chat_search_gen_lock:
+        _chat_search_gen += 1
+        gen = _chat_search_gen
     deadline = time.time() + QLEVER_TIMEOUT
     for w in words:
+        if gen != _chat_search_gen:
+            partial = True  # superseded: nobody waits for the rest
+            break
         try:
             hits[w] |= _chat_search_store(w, deadline)
         except Exception as exc:  # noqa: BLE001 — threads still answer

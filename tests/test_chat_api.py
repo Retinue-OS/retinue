@@ -3321,6 +3321,23 @@ def test_full_text_search(base, wg):
             wg._load_conv = real_load
         status, body = _http(base, "GET", "/chats/search?q=")
         assert body == {"words": [], "hits": {}, "partial": False}, body
+        # A newer search supersedes one in flight: it stops asking the store.
+        seen = []
+
+        def slow(query, timeout=None):
+            seen.append(query)
+            if len(seen) == 1:
+                wg._chat_search_gen += 1  # a newer search arrived meanwhile
+            return []
+        wg._sparql_bindings = slow
+        body = wg._chat_search_payload("one two three")
+        assert len(seen) == 1 and body["partial"] is True, (len(seen), body)
+        # Saving a thread drops its cached haystack, whatever the clock says.
+        wg._sparql_bindings = lambda query, timeout=None: []
+        wg._chat_search_threads(["mp3"])
+        assert tid in wg._chat_search_hay
+        wg._save_conv(wg._load_conv(tid))
+        assert tid not in wg._chat_search_hay, "a save forgets the cached text"
         # One bad thread file does not cost the search.
         wg._sparql_bindings = lambda query, timeout=None: []
         bad = "f" * 32

@@ -1363,7 +1363,10 @@ and the **Bin** (thrown out, shredded after `CHAT_BIN_DAYS`;
     words of one search within one `QLEVER_TIMEOUT`, and the first failure
     ending the store's part. For conversations with Ara it means the title,
     every message and every attachment file name in the thread file,
-    kept per thread in memory and re-read only when the file changed. A row matches when every word
+    kept per thread in memory and re-read only when the file changed
+    (inode, mtime, size; a save here also drops it). A newer search
+    supersedes one in flight: the browser aborts the old request and the
+    gateway stops asking the store for it between words. A row matches when every word
     is on the row or in that word's set, so one search can mix a name with
     a word deep in the history. Only the newest question's answer counts:
     a slower one for an earlier search is dropped. Words are lower-cased substrings, at least
