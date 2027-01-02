@@ -142,7 +142,8 @@ down into the one folder that still needs it (`NARROW`, only when its
 `converters.json` maps `md` alone), or keeps it and says so (`KEEP`). A
 converter that fails on a file, or states a predicate the framework's does not
 for a file both convert, is kept and the run exits 1: removing it could lose
-data, and only a person can split it. Before touching anything it skips (and
+data, and only a person can split it. The comparison needs `rdflib` (in the
+image); where it is missing, the converter is kept too. Before touching anything it skips (and
 reports) a project with uncommitted or untracked files, and leaves it whole —
 its links are not rewritten either; it exits 1 then. A legacy project in a
 subfolder (`projects/<group>/<slug>/overview.md`) and an `id` that differs

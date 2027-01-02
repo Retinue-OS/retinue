@@ -264,6 +264,8 @@ def main() -> int:
         print("\nthe review's cases (#543)")
         check("a log starting with an entry keeps it",
               mig.log_section("# 2026-12-01\n- a\n"), "## Log\n\n### 2026-12-01\n- a\n")
+        check("an entry titled # Log <date> keeps its date",
+              mig.log_section("# Log 2026-12-01\n- a\n"), "## Log\n\n### Log 2026-12-01\n- a\n")
         check("# Log over # entries: entries become ###",
               mig.log_section("# Log\n\n# 2026-12-01\n- a\n## detail\n"),
               "## Log\n\n### 2026-12-01\n- a\n#### detail\n")
@@ -303,12 +305,26 @@ def main() -> int:
               ((c / ".qlever" / "s.py").exists(), (c / "contacts" / ".qlever").exists()),
               (True, False))
         # An extra predicate on a project file keeps the converter.
-        c = chamber_with({"md": "conv.py"}, {
+        budget = {
             ".qlever/conv.py": "import sys\nprint('<urn:retinue:project:x> <urn:x:budget> \"5\" .')\n",
-            "projects/x.md": "---\ntype: project\nid: x\n---\n"})
+            "projects/x.md": "---\ntype: project\nid: x\n---\n"}
+        c = chamber_with({"md": "conv.py"}, budget)
         mig.plan_and_apply(c, apply=True)
         check("a converter stating an extra predicate is not removed",
               (c / ".qlever" / "conv.py").exists(), True)
+        # Without rdflib that comparison cannot run: kept, not removed.
+        c = chamber_with({"md": "conv.py"}, budget)
+        had = sys.modules.get("rdflib")
+        sys.modules["rdflib"] = None  # makes `import rdflib` fail
+        try:
+            code = mig.plan_and_apply(c, apply=True)
+        finally:
+            if had is None:
+                del sys.modules["rdflib"]
+            else:
+                sys.modules["rdflib"] = had
+        check("without rdflib: exit 1 and the converter is kept",
+              (code, (c / ".qlever" / "conv.py").exists()), (1, True))
 
     if failures:
         print(f"\n{len(failures)} check(s) FAILED")
