@@ -179,6 +179,28 @@ def test_server():
                                    {"If-Modified-Since": hd["Last-Modified"]})
             assert st == 304 and body == b"", st
             st, _, body = _request(port, "GET", "/plazi/k3y/report.pdf",
+                                   {"Range": "bytes=1-3", "If-Range": hd["Last-Modified"]})
+            assert st == 206 and body == b"PDF", st
+            st, _, body = _request(port, "GET", "/plazi/k3y/report.pdf",
+                                   {"Range": "bytes=1-3", "If-Range": "Thu, 01 Jan 1970 00:00:00 GMT"})
+            assert st == 200 and body == b"%PDF-1", "a stale If-Range gets the whole file"
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/plazi/app/index.html",
+                         headers={"If-Modified-Since": "Fri, 01 Jan 2100 00:00:00 GMT"})
+            res = conn.getresponse(); res.read(); conn.close()
+            assert res.status == 304 and res.getheader("Content-Length") is None \
+                and res.getheader("Content-Type") is None, res.getheaders()
+            # A malformed request line is logged, not a traceback.
+            import contextlib  # noqa: PLC0415
+            import io  # noqa: PLC0415
+            import socket  # noqa: PLC0415
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                    sock.sendall(b"a b c d\r\n\r\n")
+                    reply = sock.recv(256)
+            assert b"400" in reply and "Traceback" not in err.getvalue(), (reply, err.getvalue())
+            st, _, body = _request(port, "GET", "/plazi/k3y/report.pdf",
                                    {"If-Modified-Since": "Thu, 01 Jan 1970 00:00:00 GMT"})
             assert st == 200 and body == b"%PDF-1", st
             st, _, body = _request(port, "GET", "/robots.txt")

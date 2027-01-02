@@ -73,7 +73,8 @@ relative links in a web app work). What it refuses, always with the same plain
 symlinks leading out), dotfiles, directories without an `index.html`, a file asked for with a trailing slash.
 Other methods get `405`. The redirect keeps the query string. Files carry
 `Last-Modified` (a matching `If-Modified-Since` gets `304`) and single byte
-ranges are served (`206`), so downloads resume and video plays in every
+ranges are served (`206`; an `If-Range` that no longer matches gets the
+whole file), so downloads resume and video plays in every
 browser; multiple ranges in one request are not supported (`416`). Every response carries `X-Content-Type-Options: nosniff`,
 `Referrer-Policy: no-referrer` and `X-Robots-Tag: noindex, nofollow`;
 `/robots.txt` disallows everything. No server-side code ever runs: a staged

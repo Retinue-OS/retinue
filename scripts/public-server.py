@@ -150,7 +150,11 @@ class Handler(BaseHTTPRequestHandler):
     timeout = TIMEOUT
 
     def log_message(self, fmt, *args):  # one line per request, no query strings
-        sys.stderr.write("[public] %s %s\n" % (self.command, self.path.split("?", 1)[0]))
+        # Also called before a request line was parsed (a timeout, a malformed
+        # line), when neither attribute exists yet.
+        command = getattr(self, "command", None) or "-"
+        path = (getattr(self, "path", None) or "-").split("?", 1)[0]
+        sys.stderr.write("[public] %s %s\n" % (command, path))
 
     def _headers(self, status: int, ctype: str, length: int, extra: dict | None = None):
         self.send_response(status)
@@ -199,11 +203,19 @@ class Handler(BaseHTTPRequestHandler):
             if since:
                 try:
                     if mtime <= int(email.utils.parsedate_to_datetime(since).timestamp()):
-                        return self._small(304, b"", extra=validators)
+                        # No Content-Type/Content-Length on a 304 (RFC 9110 §8.6).
+                        self.send_response(304)
+                        for k, v in {**SECURITY_HEADERS, **validators}.items():
+                            self.send_header(k, v)
+                        self.end_headers()
+                        return
                 except (TypeError, ValueError, OverflowError):
                     pass
             status, start, end = 200, 0, size - 1
             rng = self.headers.get("Range")
+            if_range = self.headers.get("If-Range")
+            if if_range is not None and if_range.strip() != validators["Last-Modified"]:
+                rng = None  # the file changed since the client's copy: send it whole
             if rng and size:
                 span = self._range(rng.strip(), size)
                 if span is None:
