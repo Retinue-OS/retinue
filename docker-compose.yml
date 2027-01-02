@@ -1373,6 +1373,12 @@ services:
       - MAIL_ARCHIVE_FOLDER
       - MAIL_TRASH_FOLDER
       - MAIL_JUNK_FOLDER
+      # The authserv-id of the provider's own Authentication-Results header
+      # (e.g. mx.zohomail.eu): a mail whose topmost such header says the From
+      # domain passed DMARC is verified (kb:gateVerified). Unset: none is, and
+      # document intake files nothing without the user's tap. A named account
+      # reads MAIL_AUTHSERV_ID_<NAME>.
+      - MAIL_AUTHSERV_ID
       - MAIL_SENT_GRACE_SECONDS
       - MAIL_POLL_SECONDS
       - MAIL_BACKFILL_DAYS

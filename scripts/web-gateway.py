@@ -512,6 +512,10 @@ Messenger chats (the deterministic chat mirror; see scripts/chat_state.py):
                                          while such a turn runs (409 otherwise);
                                          decides the held message's ring when
                                          the turn ends.
+  POST /internal/chats/<id>/intake    -> the user's chip on a mailed document that
+                                         waits: {mail, action} (scripts/doc-intake.py;
+                                         only from the turn that chip's tap started —
+                                         docs/doc-intake.md)
   POST /internal/chats/<id>/flags     -> an agent archives, mutes or stars a
                                          chat: {archived?, muted?, starred?}
                                          (token-gated like /draft; see
@@ -607,6 +611,7 @@ import chat_state as chat_state_mod
 import chat_rules
 import chat_sweep
 import chat_triage
+import doc_intake
 import contacts as contacts_mod
 import dictation_vocabulary
 import email_client as ec
@@ -625,6 +630,7 @@ import mail_threads
 import mail_trim
 import messenger_gateways
 import news_store
+import notices as notices_mod
 import push_notify
 import triage_policy
 import webdav_share
@@ -5847,7 +5853,8 @@ def _conv_worker(cid: str, session_key: str, *, arrival: str | None = None,
         # (the rule that decides who may type, `may_type`) — carries the proof
         # that a flags call of its sessions is on the user's word, for as
         # long as it runs and answers the user's own message.
-        user_turn = _user_turn_begin() if may_type and not arrival_turn else None
+        user_turn = (_user_turn_begin(cid, str((target or {}).get("text") or ""))
+                     if may_type and not arrival_turn else None)
         try:
             result = send_message(prompt, display_question=latest, session_key=session_key,
                                   model=chosen, restart_message=None,
@@ -10302,6 +10309,7 @@ _CONTACT_RE = re.compile(r"^/contacts/([^/]+)/?$")
 _INTERNAL_CHAT_DRAFT_RE = re.compile(r"^/internal/chats/([^/]+)/draft/?$")
 _INTERNAL_CHAT_VERDICT_RE = re.compile(r"^/internal/chats/([^/]+)/verdict/?$")
 _INTERNAL_CHAT_FLAGS_RE = re.compile(r"^/internal/chats/([^/]+)/flags/?$")
+_INTERNAL_CHAT_INTAKE_RE = re.compile(r"^/internal/chats/([^/]+)/intake/?$")
 # The user's rules (docs/chat-rules.md): /chats/rules[/preview] and one
 # rule's /delete and /restore — for the dashboard and, under /internal, for
 # scripts/chat-rules.py.
@@ -16650,30 +16658,43 @@ TURN_RUNNING = "a turn is running on this chat"
 # The proofs of the dashboard-thread turns running now: one unguessable token
 # per turn, handed to its sessions as RETINUE_USER_TURN (_conv_worker), valid
 # while the turn runs and never after.
-_USER_TURNS: set[str] = set()
+# Each proof maps to what the turn answers: its thread and the text of the
+# user's message — what a caller that needs more than "some user turn" (the
+# document intake's chip: _intake_user_action) checks it against.
+_USER_TURNS: dict[str, dict] = {}
 _user_turns_lock = threading.Lock()
 
 
-def _user_turn_begin() -> str:
-    """Mint the proof of a dashboard-thread turn about to run (_conv_worker)."""
+def _user_turn_begin(thread: str | None = None, text: str | None = None) -> str:
+    """Mint the proof of a dashboard-thread turn about to run (_conv_worker):
+    ``thread`` the conversation it runs in, ``text`` the user's message it
+    answers."""
     token = uuid.uuid4().hex
     with _user_turns_lock:
-        _USER_TURNS.add(token)
+        _USER_TURNS[token] = {"thread": thread, "text": text or ""}
     return token
 
 
 def _user_turn_end(token: str | None) -> None:
     """The turn is over: its proof proves nothing any more."""
     with _user_turns_lock:
-        _USER_TURNS.discard(token or "")
+        _USER_TURNS.pop(token or "", None)
+
+
+def _user_turn_info(token: str) -> dict | None:
+    """What the running turn ``token`` proves (``{thread, text}``), or None."""
+    if not token:
+        return None
+    with _user_turns_lock:
+        for held, info in _USER_TURNS.items():
+            if hmac.compare_digest(token, held):
+                return dict(info)
+    return None
 
 
 def _user_turn_valid(token: str) -> bool:
     """Whether ``token`` is the proof of a dashboard-thread turn running now."""
-    if not token:
-        return False
-    with _user_turns_lock:
-        return any(hmac.compare_digest(token, held) for held in _USER_TURNS)
+    return _user_turn_info(token) is not None
 
 
 def _mail_turn_running(chat_id: str) -> dict | None:
@@ -18411,11 +18432,447 @@ def _triage_followup(chat_id: str, entry: dict) -> str | None:
     return attention_store.markup_words(str(stored[-1] or "")) if stored else ""
 
 
+# ── Document intake (docs/doc-intake.md) ────────────────────────────────────
+# What follows from the sorting pass's document mark ("doc": notice | bill),
+# by fixed steps and no model: a portal notice goes on the notice board; a
+# mailed invoice or receipt the provider vouched for (kb:gateVerified) from
+# an address the user approved goes to the letterbox unless the IBAN check
+# holds it; anything else waits for the user's chip in the chat's companion.
+# The decisions, the IBAN check and the store are scripts/doc_intake.py's;
+# this is the I/O.
+DOC_INTAKE = os.environ.get("DOC_INTAKE", "1").strip().lower() not in ("0", "false", "no", "off")
+_INTAKE_STORE = doc_intake.IntakeStore(CHAT_STATE_DIR / "doc-intake.json")
+_intake_lock = threading.Lock()
+
+
+def _intake_scan(chat_id: str) -> tuple[list[dict], str | None]:
+    """The chat's inbound mails that carry attachments worth sniffing, newest
+    first, at most doc_intake.MAX_MAILS: ``{message_id, gate_sender,
+    verified, sender, ts, files: [{ref, name, type}]}``. Each is worked on
+    its own (by its Message-ID), so a second mail in the chat is never taken
+    for the first. Also the Message-ID of the chat's newest inbound mail,
+    attachments or not: what the chat's sorting entry is about
+    (_intake_entry)."""
+    out = []
+    newest = None
+    for _iri, ts, record in _mail_page_records(chat_id):
+        if _T_CHAT_OUTBOUND in record.get(_P_RDF_TYPE, []) or _record_value(record, _P_REMOVED_AT):
+            continue
+        message_id = _record_value(record, _P_MESSAGE_ID)
+        if newest is None:
+            newest = message_id or ""
+        refs = list(record.get(_P_ATTACHMENT, []))
+        if not message_id or not refs:
+            continue
+        meta = _chat_media_meta_lookup(refs)
+        files = [{"ref": r, "name": (meta.get(r) or {}).get("name") or "",
+                  "type": (meta.get(r) or {}).get("type") or ""} for r in refs]
+        files = [f for f in files if doc_intake.may_be_document(f["name"], f["type"])]
+        if not files:
+            continue
+        gate = (_record_value(record, inbound_store.P_GATE_SENDER) or "").strip().lower()
+        out.append({"message_id": message_id, "gate_sender": gate,
+                    "verified": bool(gate) and (
+                        _record_value(record, inbound_store.P_GATE_VERIFIED) or "") == "true",
+                    "sender": _record_value(record, _P_SENDER) or "",
+                    "ts": ts, "files": files[:doc_intake.MAX_FILES]})
+        if len(out) >= doc_intake.MAX_MAILS:
+            break
+    return out, newest or None
+
+
+class _IntakeUnreachable(Exception):
+    """No mail gateway could be asked for an attachment (unreachable, or it
+    answered with an error): worth asking again on the next sorting."""
+
+
+def _intake_fetch(chat_id: str, ref: str) -> bytes | None:
+    """One attachment's bytes from the mail gateway that holds it, the way
+    the media proxy asks (_handle_chat_media). None where it will never be
+    had — no media reference, empty, over MAX_BYTES, or every gateway asked
+    answered 404: asking again would give the same answer. Raises
+    _IntakeUnreachable where a gateway could not be asked (down, a 5xx):
+    that one may hold it, so the next sorting asks again."""
+    media_id, _legacy = _parse_media_reference(ref)
+    if not media_id:
+        return None
+    channel, account, _key = chat_state_mod.split_chat_ref(chat_id)
+    unreachable = None
+    for slug, gw in _media_gateways(channel, account, _CHAT_STATE.get(chat_id)):
+        try:
+            with _gateway_request(gw, f"/media/{media_id}", CHAT_SEND_TIMEOUT) as resp:
+                data = resp.read(doc_intake.MAX_BYTES + 1)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue
+            print(f"[web-gateway] doc intake: {slug} answered {exc.code} for an attachment",
+                  flush=True)
+            unreachable = f"{slug} answered {exc.code}"
+            continue
+        except Exception as exc:  # noqa: BLE001
+            print(f"[web-gateway] doc intake: {slug} unreachable ({exc})", flush=True)
+            unreachable = f"{slug} unreachable"
+            continue
+        if not data or len(data) > doc_intake.MAX_BYTES:
+            return None
+        return data
+    if unreachable:
+        raise _IntakeUnreachable(unreachable)
+    return None
+
+
+def _intake_documents(chat_id: str, files: list[dict],
+                      missing: list[str] | None = None) -> list[dict] | None:
+    """The mail's documents as the intake files them: each attachment
+    fetched and sniffed by its bytes (doc_intake.sniff) — ``[{name, kind,
+    blob}]``, anything that is no document left out. None when one could
+    not be fetched *for now* (_IntakeUnreachable): nothing is decided on
+    half a mail. One that will never be had (empty, too large, gone) is
+    named in ``missing`` — the caller asks the user rather than try again
+    forever. Of what the bytes say are documents, a mail's images count
+    only where it carries no PDF or XML (doc_intake.documents_of): a logo
+    beside an invoice is neither filed nor taken for a scan."""
+    got = []
+    for f in files:
+        try:
+            blob = _intake_fetch(chat_id, f["ref"])
+        except _IntakeUnreachable:
+            return None
+        if blob is None:
+            if missing is not None:
+                missing.append(f.get("name") or "attachment")
+            continue
+        got.append({"name": f.get("name") or "", "kind": doc_intake.sniff(blob), "blob": blob})
+    return [got[i] for i in doc_intake.documents_of([g["kind"] for g in got])]
+
+
+def _intake_text(blob: bytes, kind: str) -> tuple[str, int] | None:
+    """A document's text for the IBAN check alone, and its page count: a
+    PDF through pdftotext (a parser, no model, bounded in time), XML as
+    text. None where the text cannot be had — an image, a PDF that will not
+    parse: the check cannot see into it."""
+    if kind == "xml":
+        text = doc_intake.xml_text(blob[:doc_intake.MAX_BYTES])
+        return None if text is None else (text, 1)
+    if kind != "pdf":
+        return None
+    try:
+        done = subprocess.run(["pdftotext", "-q", "-", "-"], input=blob,
+                              capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode != 0:
+        return None
+    text = done.stdout.decode("utf-8", "replace")
+    return text, max(1, text.count("\f"))
+
+
+def _intake_check(docs: list[dict], known: list[str]) -> tuple[str | None, list[str], list[str]]:
+    """The IBAN check over a mail's documents: ``(hold reason or None, new
+    IBANs, every IBAN found)``. Held: ``iban`` where one names an IBAN this
+    sender's filed documents never did (their first one included),
+    ``scan`` where a document has no text to check (an image, a scanned
+    PDF), ``uncheckable`` where one would not parse. A document that names
+    no IBAN asks for no payment and is not held."""
+    found: list[str] = []
+    reason = None
+    for d in docs:
+        got = _intake_text(d["blob"], d["kind"])
+        if got is None:
+            reason = reason or ("scan" if d["kind"] in doc_intake.IMAGE_KINDS else "uncheckable")
+            continue
+        text, pages = got
+        if d["kind"] == "pdf" and doc_intake.text_less(text, pages):
+            reason = reason or "scan"
+        for iban in doc_intake.ibans_in(text):
+            if iban not in found:
+                found.append(iban)
+    new = doc_intake.iban_check(found, known)
+    if new:
+        return "iban", new, found
+    return reason, [], found
+
+
+def _intake_drop(mail: dict, docs: list[dict]) -> list[str]:
+    """Write the documents into the letterbox: each under its ``mail-…``
+    name with the extension of what its bytes are, written hidden and
+    renamed into place, so no watcher sees half a file. Returns the names."""
+    root = letterbox.LETTERBOX_DIR
+    root.mkdir(parents=True, exist_ok=True)
+    at = None
+    try:
+        at = datetime.fromisoformat(str(mail.get("ts") or "").replace("Z", "+00:00"))
+    except ValueError:
+        pass
+    # All or nothing: every file is written hidden first, and only then
+    # renamed into place; a failure on the way removes what it wrote, so a
+    # retry never files a mail's documents twice or half.
+    staged: list[tuple[Path, str]] = []
+    placed: list[Path] = []
+    try:
+        for d in docs:
+            tmp = root / f".intake-{uuid.uuid4().hex}"
+            staged.append((tmp, doc_intake.file_name(
+                d["name"], mail.get("gate_sender") or mail.get("sender"), d["kind"], at)))
+            tmp.write_bytes(d["blob"])
+        with _intake_lock:
+            for tmp, name in staged:
+                path = doc_intake.unique_path(root, name)
+                os.replace(tmp, path)
+                placed.append(path)
+    except BaseException:
+        for path in placed:
+            path.unlink(missing_ok=True)
+        for tmp, _name in staged:
+            tmp.unlink(missing_ok=True)
+        raise
+    return [p.name for p in placed]
+
+
+def _intake_person_name(address: str) -> str | None:
+    """The contact name an exact address is filed under — shown in the note,
+    never a reason to file (a domain match names no one here)."""
+    if not address:
+        return None
+    try:
+        person = _CONTACTS.find("email", address, exact=True)
+    except Exception:  # noqa: BLE001 - a broken address book names nobody
+        return None
+    return (person or {}).get("name") or None
+
+
+def _intake_ask(chat_id: str, reason: str, mail: dict, docs: list[dict],
+                new_ibans: list[str] | None = None,
+                ibans: list[str] | None = None) -> None:
+    """Ara's note with the chips, in the chat's companion (no model turn):
+    the user's tap starts the user turn that carries the choice out."""
+    cid, _created = _chat_companion(chat_id)
+    note = doc_intake.companion_note(
+        sender=mail.get("gate_sender") or None,
+        person=_intake_person_name(mail.get("gate_sender") or ""),
+        files=[d["name"] for d in docs], reason=reason,
+        message_id=mail["message_id"], new_ibans=new_ibans, ibans=ibans)
+    _conv_add_message(cid, "assistant", note, unread=True,
+                      context=doc_intake.companion_context(chat_id, mail["message_id"], reason))
+
+
+def _intake_on_doc(chat_id: str, entry: dict, chat: dict) -> dict | None:
+    """The sorting marked a chat as a portal notice or a bill: carry it out
+    (docs/doc-intake.md). Returns the fields that replace the sorting's
+    entry, or None to leave it as sorted. A notice is worked once per
+    message count; a bill once per mail, by its Message-ID."""
+    if not DOC_INTAKE:
+        return None
+    channel = (chat_state_mod.split_chat_id(chat_id) or ("", ""))[0]
+    if not _is_mail(channel):
+        return None
+    if entry.get("doc") == "notice":
+        return _intake_notice(chat_id, entry, chat.get("seq"))
+    if entry.get("doc") != "bill":
+        return None
+    mails, newest = _intake_scan(chat_id)
+    failed = False
+    for mail in reversed(mails):   # oldest first
+        if _INTAKE_STORE.claim(mail["message_id"], chat_id):
+            result = None
+            try:
+                result = _intake_mail(chat_id, mail)
+            finally:
+                # An exception, or attachments the mail gateway did not
+                # serve: "failed", which the next sorting claims again.
+                _INTAKE_STORE.set_mail(mail["message_id"], **(result or {"state": "failed"}))
+            failed = failed or not result or result.get("state") == "failed"
+    change = _intake_entry(_INTAKE_STORE.chat_mails(chat_id), newest)
+    if change is not None:
+        # The sorting's own word, kept: once no mail waits and the newest
+        # mail is none the intake acted on, it is the chat's entry again
+        # (_intake_resort) — as a sorting at that point would leave it.
+        change["intake"]["sorted"] = {"bucket": entry.get("bucket"), "note": entry.get("note")}
+    if failed:
+        # A mail could not be worked: the chat is left unsorted (it stays on
+        # the Desk; notes of mails that wait stay in the companion), so the
+        # next sorting — the sweep, Sort again — tries it again. A fresh
+        # "Needs you" entry would never be sorted again.
+        return {"retry": "an attachment could not be fetched from the mail gateway"}
+    return change
+
+
+def _intake_notice(chat_id: str, entry: dict, seq) -> dict | None:
+    key = f"notice:{chat_id}#{seq}"
+    if not _INTAKE_STORE.claim(key, chat_id):
+        return (_INTAKE_STORE.mail(key) or {}).get("entry")
+    result = None
+    state = "failed"   # an exception on the way: claimed again next time
+    try:
+        notice = doc_intake.clean_notice(entry.get("notice") or {})
+        if notice is not None:
+            rec, _created = notices_mod.add(notice["source"], notice["line"],
+                                            notice["account"], ref=f"{chat_id}#{seq}")
+            result = {"bucket": "delete", "note": f"On the notice board: {notice['line']}",
+                      "intake": {"state": "notice", "notice": rec.get("id"),
+                                 "group": rec.get("group")}}
+        state = "notice" if result else "left"
+    finally:
+        _INTAKE_STORE.set_mail(key, state=state, entry=result)
+    return result
+
+
+def _intake_mail(chat_id: str, mail: dict) -> dict:
+    """One mail of a chat marked ``bill``: filed, waiting (with the reason)
+    or left (no document on it, or its attachments could not be had)."""
+    missing: list[str] = []
+    docs = _intake_documents(chat_id, mail["files"], missing)
+    if docs is None:
+        return {"state": "failed"}
+    address = mail["gate_sender"]
+    if missing:
+        # An attachment the mail gateway will never serve (empty, over the
+        # size limit, gone): asking again gives the same answer, so the user
+        # is told, once, and nothing of this mail is filed — not half of it.
+        names = [doc_intake.shown_name(n) for n in missing]
+        _intake_ask(chat_id, "unfetchable", mail, [{"name": n} for n in missing])
+        return {"gate_sender": address, "verified": mail["verified"], "names": names,
+                "files": mail["files"], "ts": mail["ts"], "state": "waiting",
+                "reason": "unfetchable", "ibans": []}
+    if not docs:
+        return {"state": "left"}
+    names = [d["name"] or "document" for d in docs]
+    base = {"gate_sender": address, "verified": mail["verified"], "names": names,
+            "files": mail["files"], "ts": mail["ts"]}
+    if mail["verified"] and _INTAKE_STORE.approved(address):
+        reason, new, found = _intake_check(docs, _INTAKE_STORE.known_ibans(address))
+        if reason is None:
+            written = _intake_drop(mail, docs)
+            _INTAKE_STORE.learn_ibans(address, found)
+            return {**base, "state": "filed", "written": written}
+        _intake_ask(chat_id, reason, mail, docs, new)
+        return {**base, "state": "waiting", "reason": reason, "ibans": new}
+    reason = "unknown" if mail["verified"] else "nobody"
+    # The IBANs it names are shown: filing it teaches them (a verified
+    # sender's), so the user sees what they accept before they tap.
+    _why, _new, found = _intake_check(docs, [])
+    _intake_ask(chat_id, reason, mail, docs, ibans=found)
+    return {**base, "state": "waiting", "reason": reason, "ibans": found}
+
+
+def _intake_entry(mails: list[dict], newest: str | None) -> dict | None:
+    """The chat's sorting entry from what the intake did with its mails: it
+    needs the user while any mail waits. Otherwise it speaks for the chat
+    only when the chat's newest inbound mail (``newest``) is one it filed or
+    ignored — a later mail in the thread (a reminder, a question) is the
+    sorting's to judge, and an old filed bill never hides it. None: the
+    sorting's own entry stands."""
+    acted = [m for m in mails if m.get("state") in ("waiting", "filed", "ignored")]
+    if not acted:
+        return None
+    waiting = [m for m in acted if m["state"] == "waiting"]
+    if not waiting and not any(m.get("message_id") == newest for m in acted):
+        return None
+    intake = {"state": "waiting" if waiting else "filed",
+              "mails": {m["message_id"]: m["state"] for m in acted}}
+    if waiting:
+        names = ", ".join(doc_intake.shown_name(n) for m in waiting for n in m.get("names") or [])
+        reasons = {m.get("reason") for m in waiting}
+        why = ("New IBAN: check before filing" if "iban" in reasons
+               else "Attachment could not be fetched" if reasons == {"unfetchable"}
+               else "Invoice or receipt: file it?")
+        return {"bucket": "action", "note": f"{why} ({names}). See Ara.", "intake": intake}
+    filed = [n for m in acted if m.get("message_id") == newest for n in m.get("written") or []]
+    return {"bucket": "archive",
+            "note": ("Filed to the letterbox: " + ", ".join(filed)) if filed
+            else "Documents not filed, as you chose.", "intake": intake}
+
+
+def _intake_user_action(chat_id: str, message_id: str, action: str,
+                        turn: dict | None) -> tuple[int, dict]:
+    """The user's chip, carried out by the user turn it started
+    (POST /internal/chats/<id>/intake, scripts/doc-intake.py). ``turn`` is
+    what that turn's proof says (_user_turn_info): it must run in this
+    chat's companion and answer exactly the chip's text for this mail and
+    this action — so no other turn of the user's, and no message that
+    merely quotes a mail, can file or approve anything."""
+    if action not in doc_intake.ACTIONS:
+        return 400, {"error": "action is 'file', 'approve' or 'ignore'"}
+    rec = _INTAKE_STORE.mail(message_id)
+    if not rec or rec.get("chat") != chat_id:
+        return 404, {"error": "no document of this mail in this chat"}
+    if rec.get("state") != "waiting":
+        return 409, {"error": "this mail's documents wait for no decision",
+                     "state": rec.get("state")}
+    if action not in doc_intake.chip_actions(rec.get("reason") or ""):
+        return 400, {"error": "that choice is not offered for this document"}
+    companion = _CHAT_STATE.get(chat_id).get("companion")
+    if not turn or not companion or turn.get("thread") != str(companion):
+        return 403, {"error": "only a turn in this chat's companion can carry out its chip"}
+    if " ".join(str(turn.get("text") or "").split()) != doc_intake.chip_text(action, message_id):
+        return 403, {"error": "the user's message is not this chip's text: tap the chip"}
+    if action == "ignore":
+        if _INTAKE_STORE.take(message_id, "waiting", state="ignored") is None:
+            return 409, {"error": "already decided"}
+        _intake_resort(chat_id)
+        return 200, {"ok": True, "state": "ignored"}
+    address = rec.get("gate_sender") or ""
+    if action == "approve" and not (address and rec.get("verified")):
+        return 400, {"error": "this sender cannot be approved (the provider did not verify it)"}
+    if _INTAKE_STORE.take(message_id, "waiting", state="filing") is None:
+        return 409, {"error": "already decided"}
+    try:
+        missing: list[str] = []
+        docs = _intake_documents(chat_id, rec.get("files") or [], missing)
+        if not docs or missing:
+            _INTAKE_STORE.set_mail(message_id, state="waiting")
+            return 502, {"error": "the attachments could not be fetched from the mail gateway"}
+        written = _intake_drop({**rec, "message_id": message_id}, docs)
+    except Exception as exc:  # noqa: BLE001 - back to waiting: the tap may be repeated
+        _INTAKE_STORE.set_mail(message_id, state="waiting")
+        print(f"[web-gateway] doc intake: filing failed ({exc!r})", flush=True)
+        return 500, {"error": "filing failed; nothing was filed — tap the chip again"}
+    if address and rec.get("verified"):
+        # What the user just filed counts as this sender's: its IBANs too.
+        _reason, _new, found = _intake_check(docs, [])
+        _INTAKE_STORE.learn_ibans(address, found)
+    if action == "approve":
+        _INTAKE_STORE.approve(address)
+    _INTAKE_STORE.set_mail(message_id, state="filed", written=written)
+    _intake_resort(chat_id)
+    return 200, {"ok": True, "state": "filed", "files": written,
+                 "approved": action == "approve"}
+
+
+def _intake_resort(chat_id: str) -> None:
+    """The chat's sorting entry again, from its mails as they stand now.
+    Where the intake no longer speaks for the chat (nothing waits, and its
+    newest mail is a later one without documents), the sorting's own
+    entry, kept in ``intake.sorted``, comes back — never a stale *Needs
+    you* for a mail already decided."""
+    try:
+        _mails, newest = _intake_scan(chat_id)
+    except Exception:  # noqa: BLE001 - the store is down: judge by the mails the intake knows
+        newest = None
+    entry = _intake_entry(_INTAKE_STORE.chat_mails(chat_id), newest)
+    cur = _TRIAGE_STORE.entry(chat_id) or {}
+    cur_intake = cur.get("intake") if isinstance(cur.get("intake"), dict) else {}
+    sorted_ = cur_intake.get("sorted") if isinstance(cur_intake.get("sorted"), dict) else None
+    if entry is not None:
+        if sorted_ is not None:
+            entry["intake"]["sorted"] = sorted_
+        _TRIAGE_STORE.update(chat_id, **entry)
+        return
+    if not cur_intake:
+        return   # the entry there is the sorting's own already
+    bucket = (sorted_ or {}).get("bucket")
+    _TRIAGE_STORE.update(chat_id, intake=None,
+                         bucket=bucket if bucket in chat_triage.BUCKETS else "action",
+                         note=(sorted_ or {}).get("note")
+                         or "Documents decided; a later mail in this thread is still to read.")
+
+
 _TRIAGE_STORE = chat_triage.TriageStore(CHAT_STATE_DIR / "triage.json")
 _TRIAGE = chat_triage.TriageRunner(
     _TRIAGE_STORE, classify=lambda p: _triage_classify(p),
     digest=lambda c: _triage_digest(c),
-    followup=lambda c, e: _triage_followup(c, e), batch_size=CHAT_TRIAGE_BATCH,
+    followup=lambda c, e: _triage_followup(c, e),
+    on_doc=lambda c, e, chat: _intake_on_doc(c, e, chat), batch_size=CHAT_TRIAGE_BATCH,
     concurrency=CHAT_TRIAGE_CONCURRENCY,
     followup_concurrency=CHAT_TRIAGE_FOLLOWUP_CONCURRENCY,
     followup_max=CHAT_TRIAGE_FOLLOWUPS,
@@ -22555,6 +23012,10 @@ class Handler(BaseHTTPRequestHandler):
         if internal_chat_verdict_match:
             self._handle_internal_chat_verdict(internal_chat_verdict_match.group(1))
             return
+        internal_chat_intake_match = _INTERNAL_CHAT_INTAKE_RE.match(self.path)
+        if internal_chat_intake_match:
+            self._handle_internal_chat_intake(internal_chat_intake_match.group(1))
+            return
         internal_chat_flags_match = _INTERNAL_CHAT_FLAGS_RE.match(self.path)
         if internal_chat_flags_match:
             self._handle_internal_chat_flags(internal_chat_flags_match.group(1))
@@ -23622,6 +24083,33 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(403, {"error": "forbidden"})
             return
         self._send_json(200, _rules_listing())
+
+    def _handle_internal_chat_intake(self, raw_id: str) -> None:
+        """The user's word on a mailed document that waits
+        (docs/doc-intake.md): body ``{mail: <Message-ID>, action:
+        file|approve|ignore}`` from scripts/doc-intake.py. Token-gated, and
+        taken only with the proof of the dashboard turn the user started by
+        tapping that very chip (``X-User-Turn``; _intake_user_action checks
+        its thread and text) and no arrival turn's token."""
+        chat_id = _chat_id_from_path(raw_id)
+        if chat_id is None:
+            self._send_json(404, {"error": "not a chat id"})
+            return
+        payload = self._agent_conversation_payload()
+        if payload is None:
+            return
+        if self.headers.get(ARRIVAL_TURN_HEADER, "").strip():
+            self._send_json(403, {"error": "an arrival turn cannot file a document: "
+                                           "that is the user's word"})
+            return
+        turn = _user_turn_info(self.headers.get(USER_TURN_HEADER, "").strip())
+        if turn is None:
+            self._send_json(403, {"error": "a mailed document is filed only on the user's "
+                                           "word: from the turn their chip tap started "
+                                           "(RETINUE_USER_TURN)"})
+            return
+        self._send_json(*_intake_user_action(
+            chat_id, str(payload.get("mail") or ""), str(payload.get("action") or ""), turn))
 
     def _handle_internal_chat_flags(self, raw_id: str) -> None:
         """An agent sets a chat's flags (body {archived?, muted?, starred?,
