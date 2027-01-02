@@ -892,7 +892,9 @@ export function sectionActionText(label, shown, held) {
 // that set holds the chat, so one search may mix a name on the row with a
 // word deep in its history. A word the server did not search (one letter,
 // past its eighth: notSearched) is not required — requiring it could only
-// hide what the searched words found — and the list names it.
+// hide what the searched words found — and the list names it; but only
+// beside a word it did search: a search of skipped words alone matches on
+// the row, as Titles does, rather than matching everything.
 export function matchesQuery(chat, query, found = null) {
   const words = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return true;
@@ -901,9 +903,10 @@ export function matchesQuery(chat, query, found = null) {
   const hay = [c.name, participantsText(c), p.name, p.address, c.account, c.key,
     (c.last || {}).text, (c.last || {}).sender_name, c.draft && c.draft.text]
     .filter((x) => typeof x === 'string').join('\n').toLowerCase();
-  const searched = (w) => !!(found && found[w] instanceof Set);
-  const deep = (w) => searched(w) && found[w].has(c.id);
-  return words.every((w) => hay.includes(w) || deep(w) || (!!found && !searched(w)));
+  const searched = (w) => !!(found && found[serverWord(w)] instanceof Set);
+  const deep = (w) => searched(w) && found[serverWord(w)].has(c.id);
+  const excused = words.some(searched);
+  return words.every((w) => hay.includes(w) || deep(w) || (excused && !searched(w)));
 }
 
 // What the search looks at, on this device (SEARCH_MODE_KEY): `titles` —
@@ -916,11 +919,17 @@ const FULLTEXT_URL = '/chats/search';
 // Typing pauses this long before the server is asked.
 const FULLTEXT_DEBOUNCE_MS = 300;
 
-// The words of a search the server's answer does not cover, in order.
+// A word as the server keys it in its answer: cut where the server cuts.
+const SERVER_WORD_MAX = 100;
+const serverWord = (w) => w.slice(0, SERVER_WORD_MAX);
+
+// The words of a search the server's answer does not cover, in order —
+// none when it covers no word at all (the search is then the row's alone).
 export function notSearched(query, found) {
   if (!found) return [];
   const words = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
-  return [...new Set(words.filter((w) => !(found[w] instanceof Set)))];
+  const missing = words.filter((w) => !(found[serverWord(w)] instanceof Set));
+  return missing.length === words.length ? [] : [...new Set(missing)];
 }
 
 // The server's answer as the matcher reads it: `{word: Set(ids)}`, or null

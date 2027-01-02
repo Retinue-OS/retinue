@@ -478,6 +478,15 @@ await ok('matchesQuery with the server\'s answer: a word counts on the row or in
   assert.ok(matchesQuery(m, eight.join(' ') + ' w9', first8), 'a ninth word does not hide the match');
   assert.deepEqual(C.notSearched(eight.join(' ') + ' w9', first8), ['w9']);
   assert.deepEqual(C.notSearched('plan', null), [], 'no answer: nothing to name');
+  // Skipped words alone: the row decides, as in Titles — never everything.
+  assert.ok(!matchesQuery(m, 'b', C.foundSets({ words: [], hits: {} })), 'one letter does not match every chat');
+  assert.ok(matchesQuery(m, 'd', C.foundSets({ words: [], hits: {} })), '"d" is on the row (Du hast recht)');
+  assert.deepEqual(C.notSearched('b', C.foundSets({ words: [], hits: {} })), []);
+  // A long word is keyed as the server cut it.
+  const long = 'x'.repeat(120);
+  const cut = C.foundSets({ hits: { [long.slice(0, 100)]: ['ara:' + ARA] } });
+  assert.ok(matchesQuery(m, long, cut), 'found under its first 100 characters');
+  assert.deepEqual(C.notSearched(long, cut), []);
 });
 
 await ok('search mode: Titles or Full text, remembered; Full text asks the server and shows what it found', async () => {
