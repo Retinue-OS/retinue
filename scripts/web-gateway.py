@@ -12525,11 +12525,12 @@ def _chat_search_words(query: str) -> list[str]:
     return words
 
 
-def _chat_search_store(word: str) -> set[str]:
+def _chat_search_store(word: str, deadline: float | None = None) -> set[str]:
     """The ids of the messenger and mail chats holding `word`. Raises on a
-    store error, like every query the page's list rests on."""
+    store error, and (_budget_left) once `deadline` has passed."""
     ids: set[str] = set()
-    for b in _sparql_bindings(_CHAT_SEARCH_SPARQL % {"word": _sparql_str(word)}):
+    for b in _sparql_bindings(_CHAT_SEARCH_SPARQL % {"word": _sparql_str(word)},
+                              timeout=_budget_left(deadline)):
         key, channel = _bval(b, "chat"), _bval(b, "channel")
         if not key or not channel:
             continue
@@ -12553,20 +12554,52 @@ def _ara_thread_haystack(conv: dict) -> str:
     return "\n".join(parts).lower()
 
 
+# Each thread's haystack, keyed by thread id and valid for the file's
+# (mtime_ns, size): a search re-reads only the threads written since the
+# last one, not every thread file on every pause in the typing. None stands
+# for a thread the page does not list (another kind, unreadable).
+_chat_search_hay: dict[str, tuple[tuple[int, int], str | None]] = {}
+_chat_search_hay_lock = threading.Lock()
+
+
+def _ara_thread_hay_cached(path: Path) -> str | None:
+    cid = path.stem
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    stamp = (st.st_mtime_ns, st.st_size)
+    with _chat_search_hay_lock:
+        cached = _chat_search_hay.get(cid)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    conv = _load_conv(cid)
+    hay = (None if conv is None or (conv.get("kind") or "chat") != "chat"
+           else _ara_thread_haystack(conv))
+    with _chat_search_hay_lock:
+        _chat_search_hay[cid] = (stamp, hay)
+    return hay
+
+
 def _chat_search_threads(words: list[str]) -> dict[str, set[str]]:
     """Per word, the "ara:<id>" chat ids of the visible threads (kind `chat`,
     the ones the Chats page lists) that hold it."""
     hits: dict[str, set[str]] = {w: set() for w in words}
+    present: set[str] = set()
     for path in CONVERSATIONS_DIR.glob("*.json"):
         if not _CONV_ID_RE.match(path.stem):
             continue
-        conv = _load_conv(path.stem)
-        if conv is None or (conv.get("kind") or "chat") != "chat":
+        present.add(path.stem)
+        hay = _ara_thread_hay_cached(path)
+        if hay is None:
             continue
-        hay = _ara_thread_haystack(conv)
         for w in words:
             if w in hay:
                 hits[w].add(_ara_chat_id(path.stem))
+    # A deleted thread's entry goes with it.
+    with _chat_search_hay_lock:
+        for cid in [c for c in _chat_search_hay if c not in present]:
+            _chat_search_hay.pop(cid, None)
     return hits
 
 
@@ -12578,12 +12611,17 @@ def _chat_search_payload(query: str) -> dict:
     words = _chat_search_words(query)
     hits = _chat_search_threads(words) if words else {}
     partial = False
+    # The store's part of one search shares one QLEVER_TIMEOUT, and the first
+    # failure ends it: a store that is down or hangs costs a search one
+    # timeout, not one per word.
+    deadline = time.time() + QLEVER_TIMEOUT
     for w in words:
         try:
-            hits[w] |= _chat_search_store(w)
+            hits[w] |= _chat_search_store(w, deadline)
         except Exception as exc:  # noqa: BLE001 — threads still answer
-            print(f"[web-gateway] chat search: store not asked for a word ({exc})", flush=True)
+            print(f"[web-gateway] chat search: store not asked ({exc})", flush=True)
             partial = True
+            break
     return {"words": words, "hits": {w: sorted(ids) for w, ids in hits.items()},
             "partial": partial}
 

@@ -3258,12 +3258,33 @@ def test_full_text_search(base, wg):
         _http(base, "GET", "/chats/search?q=" + urllib.parse.quote('a"b'))
         assert '"a\\"b"' in asked[-1], asked[-1]
 
+        down_calls = []
+
         def down(query, timeout=None):
+            down_calls.append(timeout)
             raise OSError("store down")
         wg._sparql_bindings = down
-        status, body = _http(base, "GET", "/chats/search?q=mp3")
+        status, body = _http(base, "GET", "/chats/search?q=" + urllib.parse.quote("mp3 chapter epub"))
         assert status == 200 and body["partial"] is True, body
         assert body["hits"]["mp3"] == ["ara:" + tid], "the threads still answer"
+        assert body["hits"]["epub"] == ["ara:" + tid], "every word still gets the threads"
+        assert len(down_calls) == 1, "the first failure ends the store's part, not one timeout per word"
+        assert down_calls[0] is not None and down_calls[0] <= wg.QLEVER_TIMEOUT, down_calls
+        # The haystack cache: a thread is read again only once its file changed.
+        loads = []
+        real_load = wg._load_conv
+        wg._load_conv = lambda cid: (loads.append(cid), real_load(cid))[1]
+        try:
+            wg._chat_search_threads(["mp3"])
+            assert tid not in loads, "unchanged since the last search: not read again"
+            conv = real_load(tid)
+            conv["messages"].append({"role": "user", "text": "Now as podcast feed xyzzy.",
+                                     "ts": "2026-12-28T11:00:00Z", "id": "m-new"})
+            (wg.CONVERSATIONS_DIR / f"{tid}.json").write_text(json.dumps(conv))
+            assert wg._chat_search_threads(["xyzzy"])["xyzzy"] == {"ara:" + tid}, "a new message is found"
+            assert tid in loads, "a changed file is read again"
+        finally:
+            wg._load_conv = real_load
         status, body = _http(base, "GET", "/chats/search?q=")
         assert body == {"words": [], "hits": {}, "partial": False}, body
     finally:

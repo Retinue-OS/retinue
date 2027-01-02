@@ -1359,11 +1359,14 @@ and the **Bin** (thrown out, shredded after `CHAT_BIN_DAYS`;
     in the typing). The answer is, per word, the ids of the chats holding
     it: `{words, hits: {word: [chat id…]}, partial}`. For messenger and
     mail chats that means any message text, mail subject or attachment file
-    name in the life store, one `CONTAINS(LCASE(…))` query per word. For
-    conversations with Ara it means the title, every message and every
-    attachment file name in the thread file. A row matches when every word
+    name in the life store, one `CONTAINS(LCASE(…))` query per word, all
+    words of one search within one `QLEVER_TIMEOUT`, and the first failure
+    ending the store's part. For conversations with Ara it means the title,
+    every message and every attachment file name in the thread file,
+    kept per thread in memory and re-read only when the file changed. A row matches when every word
     is on the row or in that word's set, so one search can mix a name with
-    a word deep in the history. Words are lower-cased substrings, at least
+    a word deep in the history. Only the newest question's answer counts:
+    a slower one for an earlier search is dropped. Words are lower-cased substrings, at least
     two characters, at most eight per search. While the answer is out, the
     count line says *searching messages…*. With no answer it falls back to
     the rows alone and says so; if the store could not be asked

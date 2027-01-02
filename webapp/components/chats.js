@@ -1195,7 +1195,11 @@ class RetinueChats extends RetinueCard {
   }
 
   disconnectedCallback() {
-    clearTimeout(this._foundTimer);
+    // A question not asked yet, or out, is dropped with the element. A
+    // reconnection starts with no search; a page restored with one asks
+    // again where its view is adopted (_adoptView).
+    if (this._foundBusy) this._dropFound();
+    else { clearTimeout(this._foundTimer); this._foundSeq += 1; }
     if (this._onLeave) window.removeEventListener('pagehide', this._onLeave);
     window.removeEventListener('popstate', this._onPop);
     document.removeEventListener('keydown', this._onKey);
@@ -2002,8 +2006,14 @@ class RetinueChats extends RetinueCard {
     clearTimeout(this._foundTimer);
     const q = this._query.trim();
     if (!q) { this._dropFound(); return; }
-    if (q === this._foundQuery && this._found) return;
+    // Every call supersedes what is out: a slower answer for an earlier
+    // search (a longer word the user has since backspaced) is dropped.
     const seq = ++this._foundSeq;
+    if (q === this._foundQuery && this._found) {
+      // Back to the search already answered: nothing to ask, nothing pending.
+      this._foundBusy = false;
+      return;
+    }
     this._foundBusy = true;
     this._foundTimer = setTimeout(async () => {
       let body = null;

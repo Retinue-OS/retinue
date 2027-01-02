@@ -497,7 +497,37 @@ await ok('search mode: Titles or Full text, remembered; Full text asks the serve
   take((w) => w.url === '/chats/search?q=mp3', 'the second ask').answer({ error: 'down' }, 502);
   await settle(); await settle();
   assert.ok(html(el).includes('message search unavailable, titles only'), html(el));
-  el._setQuery('');
+  // Backspacing to the search already answered: nothing pending, and a
+  // slower answer for the longer search is dropped when it comes.
+  el._setQuery('mp3');
+  el._foundFailed = false;
+  el._found = C.foundSets({ hits: { mp3: ['deep'] } });
+  el._foundQuery = 'mp3';
+  el._setQuery('mp34');
+  await new Promise((r) => setTimeout(r, 320));  // past the typing pause
+  const longer = take((w) => w.url === '/chats/search?q=mp34', 'GET /chats/search?q=mp34');
+  el._setQuery('mp3');
+  assert.equal(el._foundBusy, false, 'back to an answered search: not searching');
+  longer.answer({ words: ['mp34'], hits: { mp34: [] }, partial: false });
+  await settle(); await settle();
+  assert.equal(el._foundQuery, 'mp3', 'the late answer for mp34 is dropped');
+  assert.deepEqual(allRowIds(html(el)), ['deep'], 'the deep hit stays');
+  assert.ok(!html(el).includes('searching messages'), html(el));
+  // Leaving mid-pause: nothing left pending; coming back asks again.
+  el._dropFound();
+  el._setQuery('feed');
+  assert.equal(el._foundBusy, true);
+  el.disconnectedCallback();
+  assert.equal(el._foundBusy, false, 'a detached list is not searching');
+  await new Promise((r) => setTimeout(r, 320));
+  assert.ok(!wire.some((w) => w.url.startsWith('/chats/search?q=feed')), 'the cleared pause asks nothing');
+  // A page restored with a Full text search asks for it at once.
+  el._adoptView({ scope: 'desk', query: 'feed', searchBin: false });
+  await new Promise((r) => setTimeout(r, 5));
+  take((w) => w.url === '/chats/search?q=feed', 'asked again on restore').answer({ words: ['feed'], hits: { feed: [] } });
+  await settle();
+  el._dropFound();
+  el._query = '';
   stored.delete('retinue.chats.search.mode');
 });
 
