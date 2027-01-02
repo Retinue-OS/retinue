@@ -223,6 +223,13 @@ services:
       # with `forge`). Defaults to COMPOSE_PROFILES; a deployment that enables
       # profiles with `--profile` flags instead sets RETINUE_PROFILES in .env.
       - RETINUE_PROFILES=${RETINUE_PROFILES:-${COMPOSE_PROFILES:-}}
+      # Where the chamber public folders are served (the `public` profile),
+      # for the links scripts/public_folders.py prints: RETINUE_PUBLIC_HOST,
+      # else public.<RETINUE_DOMAIN>; RETINUE_PUBLIC_BASE_URL overrides both
+      # (a host's own proxy, another scheme or port).
+      - RETINUE_DOMAIN=${RETINUE_DOMAIN:-}
+      - RETINUE_PUBLIC_HOST=${RETINUE_PUBLIC_HOST:-}
+      - RETINUE_PUBLIC_BASE_URL=${RETINUE_PUBLIC_BASE_URL:-}
       # Ask-Ara MCP connector (scripts/ara-mcp-server.py): lets an outside
       # Claude client consult Ara instead of interrupting the user. Off unless
       # ARA_MCP_ENABLED is set, since it is a new external surface; route a host
@@ -1741,6 +1748,9 @@ services:
       # Which routes to render (render.sh); as on the retinue service.
       - RETINUE_PROFILES=${RETINUE_PROFILES:-${COMPOSE_PROFILES:-}}
       - ARA_MCP_ENABLED=${ARA_MCP_ENABLED:-}
+      # The chamber public folders' host (the `public` profile); empty means
+      # public.<RETINUE_DOMAIN>.
+      - RETINUE_PUBLIC_HOST=${RETINUE_PUBLIC_HOST:-}
     ports:
       - "${RETINUE_EDGE_HTTP_PORT:-80}:80"
       - "${RETINUE_EDGE_HTTPS_PORT:-443}:443"
@@ -1759,6 +1769,46 @@ services:
     networks:
       - agents
       - forge
+      - public
+
+  # ── Chamber public folders (the `public` profile) ─────────────────────────
+  # A plain static server for the folders chambers declare public in
+  # chambers.json ("public", optional "public_name"; docs/public-folders.md),
+  # at https://<RETINUE_PUBLIC_HOST>/<public_name>/… (default host
+  # public.<RETINUE_DOMAIN>), with NO sign-in: a link is for whoever has it.
+  # Read-only, GET/HEAD only, no listings, no code, no uploads. It reads the
+  # chambers volume read-only and the list of published folders the retinue
+  # entrypoint writes into it (_generated/public/publications.json).
+  #
+  # On the `public` network only, whose one other member is the shipped
+  # Traefik: an anonymous request can reach this server and nothing behind it.
+  # A chamber linked from a `path` or bind-mounted in the override is not in
+  # the chambers volume: mount it here too (as /chambers/<name>:ro), as for
+  # qlever-life.
+  public:
+    image: python:3.12-slim
+    profiles: ["public"]
+    command: ["python3", "-I", "/app/scripts/public-server.py"]
+    user: "65534:65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      - PUBLIC_CHAMBERS_DIR=/chambers
+      - PUBLIC_PORT=8080
+    volumes:
+      - ./scripts/public-server.py:/app/scripts/public-server.py:ro
+      - ./scripts/public_folders.py:/app/scripts/public_folders.py:ro
+      - chambers:/chambers:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/robots.txt', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    networks:
+      # This network only; see above.
+      - public
 
   # ── Forgejo: the chambers' own Git host (the `forge` profile) ─────────────
   # Every chamber without a remote gets a private repository here
@@ -1920,4 +1970,8 @@ networks:
   # forgejo-git (see the forgejo service). All three are behind profiles, so
   # Compose creates it only when they run.
   forge:
+    driver: bridge
+  # The public static server's network: it and the shipped Traefik, nothing
+  # else (see the public service).
+  public:
     driver: bridge

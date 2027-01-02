@@ -17,6 +17,7 @@ New installs run Traefik as part of the stack (`COMPOSE_PROFILES=edge,…` in
   | `ara.yml` | `ARA_MCP_ENABLED` is set | `ara.` |
   | `forgejo.yml` | `RETINUE_PROFILES` contains `forge` | `git.` |
   | `sms.yml` | `RETINUE_PROFILES` contains `sms` | `sms.` |
+  | `public.yml` | `RETINUE_PROFILES` contains `public` | `public.` (or `RETINUE_PUBLIC_HOST`), **no sign-in** — chamber public folders, `docs/public-folders.md` |
 
 - **Certificates** come from Let's Encrypt through the TLS-ALPN challenge,
   which runs over port 443 only. Port 80 only redirects to HTTPS.
