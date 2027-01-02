@@ -173,6 +173,8 @@ def test_server():
             assert st == 416 and hd["Content-Range"] == "bytes */6", (st, hd)
             st, hd, _ = _request(port, "GET", "/plazi/k3y/report.pdf", {"Range": "bytes=0-1,3-4"})
             assert st == 416, st
+            st, hd, _ = _request(port, "GET", "/plazi/k3y/report.pdf", {"Range": "bytes=" + "9" * 5000 + "-"})
+            assert st == 416, st
             st, hd, _ = _request(port, "GET", "/plazi/k3y/report.pdf")
             assert hd["Accept-Ranges"] == "bytes" and "Last-Modified" in hd, hd
             st, _, body = _request(port, "GET", "/plazi/k3y/report.pdf",

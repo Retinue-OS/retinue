@@ -48,7 +48,7 @@ CHUNK = 256 * 1024
 # Seconds a connection may sit idle: a slow or silent client must not hold a
 # thread for ever.
 TIMEOUT = 30
-RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+RANGE_RE = re.compile(r"^bytes=(\d{0,18})-(\d{0,18})$")
 
 ROBOTS = b"User-agent: *\nDisallow: /\n"
 NOT_FOUND = b"Not found\n"
@@ -228,9 +228,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             fh.seek(start)
             left = length
-            while left > 0 and (chunk := fh.read(min(CHUNK, left))):
-                self.wfile.write(chunk)
-                left -= len(chunk)
+            try:
+                while left > 0 and (chunk := fh.read(min(CHUNK, left))):
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+            except (ConnectionError, TimeoutError):
+                # The visitor cancelled or seeked (routine for video): no traceback.
+                self.close_connection = True
 
     @staticmethod
     def _range(header: str, size: int) -> tuple[int, int] | None:
