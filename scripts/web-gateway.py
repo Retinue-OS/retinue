@@ -12480,6 +12480,114 @@ def _chats_page_payload() -> dict:
             "waiting": int(body.get("waiting") or 0) + sum(1 for r in rows if r["waiting"])}
 
 
+# ── Full-text search (GET /chats/search) ─────────────────────────────────────
+# The Chats page filters its rows in the browser by what a row carries — its
+# name, participants, account and the preview of its last message. In *Full
+# text* mode it also asks here which conversations hold each word anywhere:
+# a messenger message's or a mail's text, a mail's subject, an attachment's
+# file name, and in a conversation with Ara every message and attachment
+# name. The answer is, per word, the ids of the chats that hold it; the page
+# matches a row when each word is in the row or in that word's set, so a
+# search may mix a name on the row with a word deep in the history.
+#
+# Words are matched as the page matches them — lower-cased substrings — and
+# the store is asked one query per word (at most CHAT_SEARCH_MAX_WORDS),
+# each a FILTER over the ledger's literals: fine at the ledger's size, where
+# the query answers in tens of milliseconds, and no index to keep.
+CHAT_SEARCH_MAX_WORDS = 8
+CHAT_SEARCH_MIN_LEN = 2
+CHAT_SEARCH_MAX_LEN = 100
+
+_CHAT_SEARCH_SPARQL = """
+PREFIX k: <%s>
+SELECT DISTINCT ?chat ?account ?channel WHERE {
+  ?m k:chat ?chat ; k:channel ?channel .
+  { ?m k:text ?hay } UNION { ?m k:subject ?hay }
+  UNION { ?m k:attachment ?att . ?att k:fileName ?hay }
+  FILTER(CONTAINS(LCASE(STR(?hay)), %%(word)s))
+  OPTIONAL { ?m k:account ?acc0 }
+  BIND(COALESCE(?acc0, "") AS ?account)
+}
+""" % _KB
+
+
+def _chat_search_words(query: str) -> list[str]:
+    """The words of a search as the page splits them: whitespace, lower case,
+    each at least CHAT_SEARCH_MIN_LEN and cut to CHAT_SEARCH_MAX_LEN, the
+    first CHAT_SEARCH_MAX_WORDS distinct ones."""
+    words: list[str] = []
+    for w in (query or "").lower().split():
+        w = w[:CHAT_SEARCH_MAX_LEN]
+        if len(w) >= CHAT_SEARCH_MIN_LEN and w not in words:
+            words.append(w)
+        if len(words) >= CHAT_SEARCH_MAX_WORDS:
+            break
+    return words
+
+
+def _chat_search_store(word: str) -> set[str]:
+    """The ids of the messenger and mail chats holding `word`. Raises on a
+    store error, like every query the page's list rests on."""
+    ids: set[str] = set()
+    for b in _sparql_bindings(_CHAT_SEARCH_SPARQL % {"word": _sparql_str(word)}):
+        key, channel = _bval(b, "chat"), _bval(b, "channel")
+        if not key or not channel:
+            continue
+        chat_id = chat_state_mod.make_chat_id(channel, key, _bval(b, "account") or None)
+        if not _chat_record_erased(chat_id):
+            ids.add(chat_id)
+    return ids
+
+
+def _ara_thread_haystack(conv: dict) -> str:
+    """Everything a conversation with Ara says, lower-cased: its title, each
+    message's text and each attachment's file name."""
+    parts = [str(conv.get("title") or "")]
+    for m in conv.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        parts.append(str(m.get("text") or ""))
+        for att in m.get("attachments") or []:
+            if isinstance(att, dict):
+                parts.append(str(att.get("filename") or ""))
+    return "\n".join(parts).lower()
+
+
+def _chat_search_threads(words: list[str]) -> dict[str, set[str]]:
+    """Per word, the "ara:<id>" chat ids of the visible threads (kind `chat`,
+    the ones the Chats page lists) that hold it."""
+    hits: dict[str, set[str]] = {w: set() for w in words}
+    for path in CONVERSATIONS_DIR.glob("*.json"):
+        if not _CONV_ID_RE.match(path.stem):
+            continue
+        conv = _load_conv(path.stem)
+        if conv is None or (conv.get("kind") or "chat") != "chat":
+            continue
+        hay = _ara_thread_haystack(conv)
+        for w in words:
+            if w in hay:
+                hits[w].add(_ara_chat_id(path.stem))
+    return hits
+
+
+def _chat_search_payload(query: str) -> dict:
+    """The GET /chats/search body: ``{"words": [...], "hits": {word: [chat
+    id, …]}, "partial": bool}``. A word the store could not be asked about
+    still carries the threads that hold it, and `partial` says the answer
+    is short of the messengers' part."""
+    words = _chat_search_words(query)
+    hits = _chat_search_threads(words) if words else {}
+    partial = False
+    for w in words:
+        try:
+            hits[w] |= _chat_search_store(w)
+        except Exception as exc:  # noqa: BLE001 — threads still answer
+            print(f"[web-gateway] chat search: store not asked for a word ({exc})", flush=True)
+            partial = True
+    return {"words": words, "hits": {w: sorted(ids) for w, ids in hits.items()},
+            "partial": partial}
+
+
 def _ara_chat_rewrite(path: str) -> tuple[str, str | None]:
     """``(path, thread id)``: a write to /chats/ara:<id>/(flags|read|delete)
     as the thread's own /conversations/<id>/… ; any other path unchanged."""
@@ -27790,6 +27898,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if conv_path in ("/chats", "/chats/"):
             self._handle_chats_list()
+            return
+        if conv_path in ("/chats/search", "/chats/search/"):
+            q = (urllib.parse.parse_qs(conv_query).get("q") or [""])[0]
+            self._send_json(200, _chat_search_payload(q))
             return
         if conv_path in ("/chats/compose", "/chats/compose/"):
             self._handle_chats_compose_options()

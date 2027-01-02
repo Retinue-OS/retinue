@@ -3213,6 +3213,64 @@ def test_accounts_do_not_merge(base, wg):
     print("PASS test_accounts_do_not_merge")
 
 
+def test_full_text_search(base, wg):
+    """GET /chats/search: per word, the chats whose messages hold it — a
+    thread's later messages and attachment names, not only its title and
+    last message, and the store's messenger and mail chats (text, subject,
+    attachment file name, asked one word at a time). A word the store could
+    not be asked about still carries the threads, with `partial` set."""
+    conv = wg._new_conv("user", "web", "Text to speech in the browser", "user", "read the book aloud")
+    tid = conv["id"]
+    conv = wg._load_conv(tid)
+    conv["messages"].append({"role": "assistant", "text": "Chapter one is ready as MP3.",
+                             "ts": "2026-12-28T10:00:00Z", "id": "m-late"})
+    conv["messages"].append({"role": "assistant", "text": "Here it is.", "ts": "2026-12-28T10:01:00Z",
+                             "id": "m-att", "attachments": [{"id": "a1", "filename": "Chapter-02.mp3"}]})
+    conv["messages"].append({"role": "user", "text": "Thanks, the epub was long.",
+                             "ts": "2026-12-28T10:02:00Z", "id": "m-last"})
+    (wg.CONVERSATIONS_DIR / f"{tid}.json").write_text(json.dumps(conv))
+    asked = []
+
+    def fake(query, timeout=None):
+        asked.append(query)
+        if '"mp3"' in query:
+            return [{"chat": {"value": "+41790000000"}, "channel": {"value": "signal"},
+                     "account": {"value": "+41780000000"}},
+                    {"chat": {"value": "root@mail.example"}, "channel": {"value": "email"},
+                     "account": {"value": ""}}]
+        return []
+
+    real = wg._sparql_bindings
+    wg._sparql_bindings = fake
+    try:
+        status, body = _http(base, "GET", "/chats/search?q=" + urllib.parse.quote("MP3 chapter x"))
+        assert status == 200, (status, body)
+        assert body["words"] == ["mp3", "chapter"], "lower-cased, one-letter words dropped"
+        assert body["partial"] is False, body
+        mp3 = set(body["hits"]["mp3"])
+        assert "ara:" + tid in mp3, "a later message and an attachment name are searched"
+        assert wg.chat_state_mod.make_chat_id("signal", "+41790000000", "+41780000000") in mp3, mp3
+        assert "email:root@mail.example" in mp3, mp3
+        assert body["hits"]["chapter"] == ["ara:" + tid], body
+        assert len(asked) == 2 and all("CONTAINS(LCASE" in q for q in asked), asked
+        assert any("k:fileName" in q and "k:subject" in q for q in asked), "subjects and file names too"
+        # A quote in a word cannot break out of the literal.
+        _http(base, "GET", "/chats/search?q=" + urllib.parse.quote('a"b'))
+        assert '"a\\"b"' in asked[-1], asked[-1]
+
+        def down(query, timeout=None):
+            raise OSError("store down")
+        wg._sparql_bindings = down
+        status, body = _http(base, "GET", "/chats/search?q=mp3")
+        assert status == 200 and body["partial"] is True, body
+        assert body["hits"]["mp3"] == ["ara:" + tid], "the threads still answer"
+        status, body = _http(base, "GET", "/chats/search?q=")
+        assert body == {"words": [], "hits": {}, "partial": False}, body
+    finally:
+        wg._sparql_bindings = real
+    print("PASS test_full_text_search")
+
+
 def main():
     sparql = _serve(_MockSparql)
     gw = _serve(_MockGateway)
@@ -3271,6 +3329,7 @@ def main():
         test_the_bin(base, wg)
         test_whose_turn(base, wg)
         test_threads_are_chats_with_ara(base, wg)
+        test_full_text_search(base, wg)
         test_delete_chat(base, wg)
         test_store_down_serves_recent_list(base, wg)
         test_write_during_rebuild_is_not_lost(base, wg)

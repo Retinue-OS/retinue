@@ -1349,7 +1349,25 @@ and the **Bin** (thrown out, shredded after `CHAT_BIN_DAYS`;
 - **Search** (the field under the head, which takes dictation) covers the
   Desk and the Shelf alike whatever the checkbox, and the Bin only with
   *Search the Bin*; results are one list, newest first, shelved and binned
-  rows subdued.
+  rows subdued. A switch beside it picks what it looks at, remembered per
+  device:
+  - **Titles** (the default) matches in the browser against what a row
+    carries: its name, participants, peer, account and the preview of its
+    last message. Instant, but blind to everything earlier in a
+    conversation.
+  - **Full text** also asks `GET /chats/search?q=…` (after a 300 ms pause
+    in the typing). The answer is, per word, the ids of the chats holding
+    it: `{words, hits: {word: [chat id…]}, partial}`. For messenger and
+    mail chats that means any message text, mail subject or attachment file
+    name in the life store, one `CONTAINS(LCASE(…))` query per word. For
+    conversations with Ara it means the title, every message and every
+    attachment file name in the thread file. A row matches when every word
+    is on the row or in that word's set, so one search can mix a name with
+    a word deep in the history. Words are lower-cased substrings, at least
+    two characters, at most eight per search. While the answer is out, the
+    count line says *searching messages…*. With no answer it falls back to
+    the rows alone and says so; if the store could not be asked
+    (`partial`), it says only conversations with Ara were searched.
 - **The Desk is always sorted**, by the stored sorting (`GET /chats/triage`,
   asked with every refresh; opening the page starts nothing), into sections:
 

@@ -26,6 +26,10 @@ tests/test_webapp_chat_list.py. Pins:
     while something in it is new;
   * search covers the Desk and the Shelf whatever the checkbox, the Bin
     only with "Search the Bin"; the search field takes dictation;
+  * the search looks at Titles (the row alone) or at the Full text — the
+    server's GET /chats/search, per word the chats that hold it — chosen
+    per device, with the list saying while it searches and when the
+    server could not answer;
   * Rules mounts <retinue-chat-rules> from a dynamic import, and says
     "Rules are not available" when the import fails.
 
@@ -451,6 +455,50 @@ await ok('search: the Desk and the Shelf alike, the Bin only when asked; a field
   assert.deepEqual(trayOf(h, 'bn'), ['unbin', 'delete'], 'a binned row offers what the Bin does');
   el._setQuery('');
   assert.ok(html(el).includes('tri-sec delete'), 'back to the sections');
+});
+
+await ok('matchesQuery with the server\'s answer: a word counts on the row or in its set', async () => {
+  const m = chat('ara:' + ARA, { channel: 'ara', name: 'Text-to-Speech', last: { ts: T(0), direction: 'in', text: 'Du hast recht' } });
+  assert.ok(!matchesQuery(m, 'mp3'), 'titles: the row alone');
+  const found = C.foundSets({ hits: { mp3: ['ara:' + ARA], speech: [] } });
+  assert.ok(matchesQuery(m, 'MP3', found), 'a word deep in the history');
+  assert.ok(matchesQuery(m, 'speech mp3', found), 'one word on the row, one in the set');
+  assert.ok(!matchesQuery(m, 'mp3 invoice', found), 'every word still has to be somewhere');
+  assert.equal(C.foundSets(null), null);
+  assert.equal(C.foundSets({ error: 'x' }), null);
+  assert.deepEqual(C.SEARCH_MODES, ['titles', 'full']);
+});
+
+await ok('search mode: Titles or Full text, remembered; Full text asks the server and shows what it found', async () => {
+  stored.delete('retinue.chats.search.mode');
+  const list = [...BASE, chat('deep', at(0, { name: 'Text-to-Speech', list_group: 'archived', archived: true }))];
+  const el = await mount(payload(list), SORTED);
+  let h = html(el);
+  assert.ok(h.includes('data-search-mode="titles" aria-checked="true"'), h.slice(0, 4000));
+  assert.ok(h.includes('data-search-mode="full" aria-checked="false"'));
+  el._setQuery('mp3');
+  assert.ok(html(el).includes('Nothing found'), 'titles: not on the row');
+  assert.ok(!wire.some((w) => w.url.startsWith('/chats/search')), 'titles never ask the server');
+  el._setSearchMode('full');
+  assert.equal(stored.get('retinue.chats.search.mode'), 'full', 'remembered on this device');
+  assert.ok(html(el).includes('searching messages'), html(el));
+  await new Promise((r) => setTimeout(r, 5));
+  const ask = take((w) => w.url === '/chats/search?q=mp3', 'GET /chats/search?q=mp3');
+  ask.answer({ words: ['mp3'], hits: { mp3: ['deep'] }, partial: false });
+  await settle(); await settle();
+  h = html(el);
+  assert.deepEqual(allRowIds(h), ['deep'], h);
+  assert.ok(h.includes('<p class="found" role="status">1 found</p>'), h);
+  el._setSearchMode('titles');
+  assert.ok(html(el).includes('Nothing found'), 'back to the rows alone');
+  // A server that cannot answer: the rows alone, and the list says so.
+  el._setSearchMode('full');
+  await new Promise((r) => setTimeout(r, 5));
+  take((w) => w.url === '/chats/search?q=mp3', 'the second ask').answer({ error: 'down' }, 502);
+  await settle(); await settle();
+  assert.ok(html(el).includes('message search unavailable, titles only'), html(el));
+  el._setQuery('');
+  stored.delete('retinue.chats.search.mode');
 });
 
 await ok('Rules: the entry opens a panel; the page stands without the component', async () => {

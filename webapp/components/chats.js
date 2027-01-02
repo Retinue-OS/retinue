@@ -885,7 +885,13 @@ export function sectionActionText(label, shown, held) {
 // whatever the checkbox; the Bin only when asked. Words, case-insensitive,
 // every word somewhere in the chat's name, participants, peer, account or
 // preview.
-export function matchesQuery(chat, query) {
+//
+// In *Full text* mode (SEARCH_MODES) `found` is the server's answer
+// (GET /chats/search: per word, the ids of the chats whose messages, mail
+// subjects or attachment names hold it): a word then also counts where
+// that set holds the chat, so one search may mix a name on the row with a
+// word deep in its history.
+export function matchesQuery(chat, query, found = null) {
   const words = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return true;
   const c = chat || {};
@@ -893,7 +899,30 @@ export function matchesQuery(chat, query) {
   const hay = [c.name, participantsText(c), p.name, p.address, c.account, c.key,
     (c.last || {}).text, (c.last || {}).sender_name, c.draft && c.draft.text]
     .filter((x) => typeof x === 'string').join('\n').toLowerCase();
-  return words.every((w) => hay.includes(w));
+  const deep = (w) => !!(found && found[w] instanceof Set && found[w].has(c.id));
+  return words.every((w) => hay.includes(w) || deep(w));
+}
+
+// What the search looks at, on this device (SEARCH_MODE_KEY): `titles` —
+// the row alone (name, people, account, the last message's preview), in the
+// browser — or `full`, which also asks the server for every message, mail
+// subject and attachment name (FULLTEXT_URL).
+export const SEARCH_MODES = ['titles', 'full'];
+const SEARCH_MODE_KEY = 'retinue.chats.search.mode';
+const FULLTEXT_URL = '/chats/search';
+// Typing pauses this long before the server is asked.
+const FULLTEXT_DEBOUNCE_MS = 300;
+
+// The server's answer as the matcher reads it: `{word: Set(ids)}`, or null
+// for an answer that is no answer.
+export function foundSets(body) {
+  const hits = body && typeof body === 'object' && body.hits && typeof body.hits === 'object' ? body.hits : null;
+  if (!hits) return null;
+  const out = {};
+  for (const [w, ids] of Object.entries(hits)) {
+    if (Array.isArray(ids)) out[w] = new Set(ids.filter((x) => typeof x === 'string'));
+  }
+  return out;
 }
 
 // The sweep's word (GET /chats/triage `sweep`, read defensively — a gateway
@@ -1038,6 +1067,17 @@ class RetinueChats extends RetinueCard {
     this._filter = CHAT_FILTERS.includes(kept) ? kept : 'all';
     this._query = '';
     this._searchBin = false;
+    const mode = stored(SEARCH_MODE_KEY);
+    this._searchMode = SEARCH_MODES.includes(mode) ? mode : 'titles';
+    // Full text: the server's answer for `_foundQuery` (null: none yet),
+    // whether one is being asked for, and whether it came back short.
+    this._found = null;
+    this._foundQuery = '';
+    this._foundBusy = false;
+    this._foundPartial = false;
+    this._foundFailed = false;
+    this._foundTimer = null;
+    this._foundSeq = 0;
     this._rulesOpen = false;
     // The back gesture leaves selection mode (a history entry).
     this._onPop = () => {
@@ -1155,6 +1195,7 @@ class RetinueChats extends RetinueCard {
   }
 
   disconnectedCallback() {
+    clearTimeout(this._foundTimer);
     if (this._onLeave) window.removeEventListener('pagehide', this._onLeave);
     window.removeEventListener('popstate', this._onPop);
     document.removeEventListener('keydown', this._onKey);
@@ -1269,6 +1310,7 @@ class RetinueChats extends RetinueCard {
     if (VIEWS.includes(at.scope)) this._scope = at.scope;
     if (typeof at.query === 'string') this._query = at.query.slice(0, 500);
     this._searchBin = !!at.searchBin;
+    if (this._searchMode === 'full' && this._query.trim()) this._askFound(0);
   }
 
   _applyScroll(at) {
@@ -1335,6 +1377,8 @@ class RetinueChats extends RetinueCard {
     if (search) search.addEventListener('input', () => this._setQuery(search.value));
     const sb = this.shadowRoot.querySelector('[data-search-bin]');
     if (sb) sb.addEventListener('change', () => this._setSearchBin(sb.checked));
+    this.shadowRoot.querySelectorAll('[data-search-mode]').forEach((el) =>
+      el.addEventListener('click', () => this._setSearchMode(el.getAttribute('data-search-mode'))));
     const shelfBox = this.shadowRoot.querySelector('[data-shelf-box]');
     if (shelfBox) shelfBox.addEventListener('change', () => this._setShelf(shelfBox.checked));
     this.shadowRoot.querySelectorAll('[data-chat-filter]').forEach((el) => {
@@ -1909,6 +1953,7 @@ class RetinueChats extends RetinueCard {
   _setQuery(q) {
     const was = !!this._query.trim();
     this._query = String(q || '');
+    if (this._searchMode === 'full') this._askFound();
     // Into or out of a search, the head changes (the Sorting disclosure is
     // the Desk's) and a selection ends: a whole render. Within one, only
     // the list, so the field keeps its focus and caret.
@@ -1927,6 +1972,54 @@ class RetinueChats extends RetinueCard {
     if (!f || typeof f.focus !== 'function') return;
     f.focus();
     try { f.setSelectionRange(f.value.length, f.value.length); } catch (_e) { /* not a text field here */ }
+  }
+
+  // Titles or Full text, remembered on this device. Into Full text with a
+  // search typed, the server is asked at once.
+  _setSearchMode(mode) {
+    if (!SEARCH_MODES.includes(mode) || mode === this._searchMode) return;
+    this._searchMode = mode;
+    store(SEARCH_MODE_KEY, mode);
+    if (mode === 'full') this._askFound(0);
+    else this._dropFound();
+    this._rerender();
+  }
+
+  _dropFound() {
+    clearTimeout(this._foundTimer);
+    this._foundSeq += 1;
+    this._found = null;
+    this._foundQuery = '';
+    this._foundBusy = false;
+    this._foundPartial = false;
+    this._foundFailed = false;
+  }
+
+  // Ask the server which chats hold each word of the search, after a pause
+  // in the typing. Only the newest question's answer is kept; until it is
+  // in, the list shows what the rows alone match (and says it is looking).
+  _askFound(delay = FULLTEXT_DEBOUNCE_MS) {
+    clearTimeout(this._foundTimer);
+    const q = this._query.trim();
+    if (!q) { this._dropFound(); return; }
+    if (q === this._foundQuery && this._found) return;
+    const seq = ++this._foundSeq;
+    this._foundBusy = true;
+    this._foundTimer = setTimeout(async () => {
+      let body = null;
+      try {
+        const res = await fetch(`${FULLTEXT_URL}?q=${encodeURIComponent(q)}`, { cache: 'no-store' });
+        if (res.ok) body = await res.json();
+      } catch (_e) { /* offline: the rows alone */ }
+      if (seq !== this._foundSeq) return;
+      const sets = foundSets(body);
+      this._foundBusy = false;
+      this._foundFailed = !sets;
+      this._found = sets;
+      this._foundQuery = sets ? q : '';
+      this._foundPartial = !!(body && body.partial);
+      if (this._query.trim()) this._renderPanel();
+    }, delay);
   }
 
   _setSearchBin(on) {
@@ -2275,7 +2368,9 @@ class RetinueChats extends RetinueCard {
   // Search results: every match on the Desk and the Shelf, with the Bin's
   // when asked — one list, newest first, shelved and binned rows subdued.
   _searchHtml(all) {
-    const hits = all.filter((c) => !this._pending.has(c.id) && matchesQuery(c, this._query)
+    const full = this._searchMode === 'full';
+    const found = full && this._foundQuery === this._query.trim() ? this._found : null;
+    const hits = all.filter((c) => !this._pending.has(c.id) && matchesQuery(c, this._query, found)
       && (this._searchBin || tabOf(c) !== 'bin')).sort(byActivity);
     const accountsOf = accountsByName(hits);
     this._onScreen = hits;
@@ -2287,10 +2382,18 @@ class RetinueChats extends RetinueCard {
       const here = new Set(this._shownIds);
       for (const id of [...this._selected]) if (!here.has(id)) this._selected.delete(id);
     }
-    if (!hits.length) return `<p class="muted">Nothing found${this._searchBin ? '' : ' on the Desk or the Shelf'}.</p>`;
+    // In Full text, what the count stands on: the server still looking, or
+    // its answer short of a part (the rows alone then, or threads only).
+    const note = !full ? ''
+      : this._foundBusy ? ' · searching messages…'
+        : this._foundFailed ? ' · message search unavailable, titles only'
+          : this._foundPartial ? ' · chats not searched, only conversations with Ara' : '';
+    if (!hits.length) {
+      return `<p class="muted">Nothing found${this._searchBin ? '' : ' on the Desk or the Shelf'}${esc(note)}.</p>`;
+    }
     const rows = hits.map((c) => this._rowHtml(c, tabOf(c) === 'bin' ? 'bin' : listGroup(c), accountsOf,
       { shelved: tabOf(c) !== 'desk' })).join('');
-    return `<p class="found" role="status">${hits.length} found</p><ul class="list">${rows}</ul>`;
+    return `<p class="found" role="status">${hits.length} found${esc(note)}</p><ul class="list">${rows}</ul>`;
   }
 
   _toggleTriageSection(id) {
@@ -3010,6 +3113,11 @@ class RetinueChats extends RetinueCard {
                             border: 1px solid var(--line, rgba(231, 235, 242, .12)); background: var(--card-2, #1c2230);
                             color: var(--fg, #e7ebf2); font: inherit; font-size: .88rem; }
       .search-bin { font-size: .78rem; color: var(--muted, #8b93a3); display: inline-flex; gap: 4px; align-items: center; }
+      .search-mode { display: inline-flex; border: 1px solid var(--line, rgba(231, 235, 242, .12)); border-radius: 8px; overflow: hidden; }
+      .search-mode button { background: none; border: 0; color: var(--muted, #8b93a3); font: inherit; font-size: .78rem;
+                            padding: 4px 9px; cursor: pointer; }
+      .search-mode button.on { background: var(--card-2, #1c2230); color: var(--fg, #e7ebf2); }
+      .search-mode button:focus-visible { outline: 2px solid var(--fg, #e7ebf2); outline-offset: -2px; }
       .found { margin: 0 2px 6px; font-size: .78rem; color: var(--muted, #8b93a3); }
       /* The Sorting disclosure: the run's line, Sort again, feedback. */
       .sorting { margin: 0 0 10px; font-size: .8rem; }
@@ -3090,6 +3198,11 @@ class RetinueChats extends RetinueCard {
       `<input type="search" data-chat-search data-dictate-field="chats-search" value="${esc(this._query)}" ` +
       `placeholder="Search conversations" aria-label="Search conversations" autocomplete="off">` +
       `${dictateButtonHtml('chats-search', 'Dictate a search')}</div>` +
+      `<div class="search-mode" role="radiogroup" aria-label="What the search looks at">${
+        [['titles', 'Titles', 'Names, people and the last message'],
+          ['full', 'Full text', 'Every message, mail subject and attachment name']].map(([id, label, title]) =>
+          `<button type="button" role="radio" data-search-mode="${id}" aria-checked="${this._searchMode === id}"` +
+          ` class="${this._searchMode === id ? 'on' : ''}" title="${title}">${label}</button>`).join('')}</div>` +
       `<label class="search-bin"><input type="checkbox" data-search-bin${this._searchBin ? ' checked' : ''}> ` +
       'Search the Bin</label></div>';
     return `<div class="list-head">${places}${tri}${rules}${this._newHtml()}</div>` +
