@@ -102,9 +102,9 @@ def _load_server(chambers: Path):
     return mod
 
 
-def _request(port: int, method: str, path: str):
+def _request(port: int, method: str, path: str, headers: dict | None = None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-    conn.request(method, path)
+    conn.request(method, path, headers=headers or {})
     res = conn.getresponse()
     body = res.read()
     conn.close()
@@ -158,8 +158,29 @@ def test_server():
             assert st == 200 and body == b"%PDF-1", "a symlink inside the folder is served"
             st, hd, _ = _request(port, "GET", "/plazi/app")
             assert st == 301 and hd["Location"] == "/plazi/app/", (st, hd)
+            st, hd, _ = _request(port, "GET", "/plazi/app?x=1&y=2")
+            assert st == 301 and hd["Location"] == "/plazi/app/?x=1&y=2", (st, hd)
             st, _, body = _request(port, "GET", "/plazi/app/")
             assert st == 200 and body == b"<h1>app</h1>"
+            # Ranges and validators.
+            st, hd, body = _request(port, "GET", "/plazi/k3y/report.pdf", {"Range": "bytes=1-3"})
+            assert st == 206 and body == b"PDF" and hd["Content-Range"] == "bytes 1-3/6", (st, hd, body)
+            st, hd, body = _request(port, "GET", "/plazi/k3y/report.pdf", {"Range": "bytes=-2"})
+            assert st == 206 and body == b"-1", (st, body)
+            st, hd, body = _request(port, "GET", "/plazi/k3y/report.pdf", {"Range": "bytes=4-"})
+            assert st == 206 and body == b"-1", (st, body)
+            st, hd, _ = _request(port, "GET", "/plazi/k3y/report.pdf", {"Range": "bytes=9-"})
+            assert st == 416 and hd["Content-Range"] == "bytes */6", (st, hd)
+            st, hd, _ = _request(port, "GET", "/plazi/k3y/report.pdf", {"Range": "bytes=0-1,3-4"})
+            assert st == 416, st
+            st, hd, _ = _request(port, "GET", "/plazi/k3y/report.pdf")
+            assert hd["Accept-Ranges"] == "bytes" and "Last-Modified" in hd, hd
+            st, _, body = _request(port, "GET", "/plazi/k3y/report.pdf",
+                                   {"If-Modified-Since": hd["Last-Modified"]})
+            assert st == 304 and body == b"", st
+            st, _, body = _request(port, "GET", "/plazi/k3y/report.pdf",
+                                   {"If-Modified-Since": "Thu, 01 Jan 1970 00:00:00 GMT"})
+            assert st == 200 and body == b"%PDF-1", st
             st, _, body = _request(port, "GET", "/robots.txt")
             assert st == 200 and body == b"User-agent: *\nDisallow: /\n"
             misses = ["/", "/plazi", "/plazi/", "/plazi/bare", "/plazi/bare/", "/plazi/k3y/", "/plazi/.env",
@@ -167,7 +188,8 @@ def test_server():
                       "/plazi/%2e%2e/private.txt", "/plazi/k3y/..%2f..%2fprivate.txt",
                       "/plazi/..%5cprivate.txt", "/plazi/nope", "/other/secret.txt",
                       "/undeclared/public/f.txt", "/evil/secret.txt", "/root/secret.txt",
-                      "/_generated/public/publications.json", "/plazi/k3y/report.pdf%00"]
+                      "/_generated/public/publications.json", "/plazi/k3y/report.pdf%00",
+                      "/plazi/k3y/report.pdf/"]
             for path in misses:
                 st, _, body = _request(port, "GET", path)
                 assert st == 404 and body == b"Not found\n", (path, st, body)
@@ -191,7 +213,7 @@ def test_edge_route():
     doc = yaml.safe_load((EDGE / "public.yml").read_text())["http"]
     router = doc["routers"]["public"]
     assert "middlewares" not in router, "the public host has no sign-in"
-    assert "@PUBLIC_HOST@" in router["rule"] and "Method(`GET`)" in router["rule"], router
+    assert router["rule"] == "Host(`@PUBLIC_HOST@`)", router  # 405s come from the server
     assert doc["services"]["public"]["loadBalancer"]["servers"] == [{"url": "http://public:8080"}]
     sh = shutil.which("sh")
     if not sh:

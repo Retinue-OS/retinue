@@ -4,14 +4,14 @@
 # Deliberately WITHOUT the dashboard's sign-in or client-certificate option:
 # whatever a chamber puts in the folder it declares public (chambers.json
 # "public") is for anyone who has the link. The server behind it
-# (scripts/public-server.py) is read-only and static — GET and HEAD only, no
-# listings, no code — and sits on a network of its own with this Traefik, so
+# (scripts/public-server.py) is read-only and static — GET and HEAD only (it
+# answers any other method with 405 itself), no listings, no code — and sits on a network of its own with this Traefik, so
 # a request arriving here can reach nothing else. Its own host keeps what it
 # serves off the dashboard's origin. See docs/public-folders.md.
 http:
   routers:
     public:
-      rule: "Host(`@PUBLIC_HOST@`) && (Method(`GET`) || Method(`HEAD`))"
+      rule: "Host(`@PUBLIC_HOST@`)"
       entryPoints: [websecure]
       service: public
       tls:

@@ -119,8 +119,8 @@ imports at the end — so they are already in your context. Mount mechanics,
 plugin cache and sync loop: `docs/chambers.md`.
 
 **Public folders.** A chamber may declare one folder public in
-`chambers.json` (`"public": "public/"`, optional `"public_name"`, default the
-chamber's name); with the `public` profile its files are served without
+`chambers.json` (`"public": "public/"`, optional `"public_name"`; the
+chamber's name only when none is set); with the `public` profile its files are served without
 sign-in at `https://public.<domain>/<public_name>/…` — downloads, or a static
 web app. **Publishing is outward-facing**: write there only on the user's
 word (chambers declare it Tier 2), put a long random segment in the path of

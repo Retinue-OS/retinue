@@ -7,7 +7,8 @@ A chamber opts in through its entry in ``chambers.json``::
     {"name": "studio", "path": "...", "public": "out/site", "public_name": "demo"}
 
 ``public`` is a directory relative to the chamber root; ``public_name`` the
-URL segment it is served under, defaulting to the chamber's name. The static
+URL segment it is served under. The chamber's name is used if and only if
+no ``public_name`` is set: a chamber is reachable under exactly one name. The static
 server (scripts/public-server.py, the `public` compose profile) serves
 ``https://<RETINUE_PUBLIC_HOST>/<public_name>/<path>`` from that folder. A
 chamber without ``public`` publishes nothing, whatever its folders are called.
@@ -212,7 +213,18 @@ def main(argv: list[str]) -> int:
         if not enabled():
             print("warning: the `public` profile is not in RETINUE_PROFILES; "
                   "nothing is served yet", file=sys.stderr)
-        print(url_for(pub, argv[2] if len(argv) == 3 else ""))
+        rel = argv[2] if len(argv) == 3 else ""
+        link = url_for(pub, rel)
+        chambers_dir = Path(os.environ.get("CHAMBERS_DIR", "/workspace/chambers"))
+        folder = chambers_dir / pub.chamber / pub.folder
+        stripped = rel.strip().lstrip("/")
+        if stripped.startswith(pub.folder + "/"):
+            stripped = stripped[len(pub.folder) + 1:]
+        target = folder / stripped if stripped else folder
+        if not (target.is_file() or (target / "index.html").is_file()):
+            print(f"warning: {target} does not exist (or is a directory without "
+                  "index.html); the link would answer 404", file=sys.stderr)
+        print(link)
         return 0
     print("usage: public_folders.py list | url <chamber> [<path>]", file=sys.stderr)
     return 2

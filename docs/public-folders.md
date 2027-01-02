@@ -26,7 +26,9 @@ In the chamber's entry in `chambers.json`:
 - `public` — the folder, relative to the chamber root. It must stay inside the
   chamber, may not be the root itself, and no segment may start with a dot
   (`.git`, `.retinue`).
-- `public_name` — optional, the URL segment; defaults to the chamber's name.
+- `public_name` — optional, the URL segment. The chamber's name is used if and
+  only if no `public_name` is set: a chamber is reachable under exactly one
+  name.
   Letters, digits, `-`, `_`, `.`, starting with a letter or digit;
   `robots.txt`, `favicon.ico` and `.well-known` are reserved. A name two
   chambers claim is served for neither.
@@ -55,13 +57,24 @@ logged at start (`[public] …`) and not served.
 - **Its own host** keeps what it serves off the dashboard's origin: a staged
   page cannot read the dashboard's cookies or storage, or register a service
   worker over it.
+- **All published folders share that one origin with each other.** Apps
+  staged by two chambers (or two apps in one chamber) share `localStorage`,
+  IndexedDB and cookies, can read each other's pages, and one may register a
+  service worker over the whole host. Stage only what you would be content to
+  see mixed; anything that needs isolation belongs on a host of its own. A page here can
+  also set cookies for the parent domain, which the sibling hosts (Forgejo at
+  `git.`) receive; the dashboard uses no cookies and refuses same-site
+  requests on its acting endpoints, but never stage a page you have not read.
 
 What the server does: `GET`/`HEAD` of a file in a declared folder; a directory
 only through its `index.html` (after a redirect to the trailing-slash form, so
 relative links in a web app work). What it refuses, always with the same plain
 `404`: unknown names, anything outside the folder (`..`, encoded or not, and
-symlinks leading out), dotfiles, directories without an `index.html`. Other
-methods get `405`. Every response carries `X-Content-Type-Options: nosniff`,
+symlinks leading out), dotfiles, directories without an `index.html`, a file asked for with a trailing slash.
+Other methods get `405`. The redirect keeps the query string. Files carry
+`Last-Modified` (a matching `If-Modified-Since` gets `304`) and single byte
+ranges are served (`206`), so downloads resume and video plays in every
+browser; multiple ranges in one request are not supported (`416`). Every response carries `X-Content-Type-Options: nosniff`,
 `Referrer-Policy: no-referrer` and `X-Robots-Tag: noindex, nofollow`;
 `/robots.txt` disallows everything. No server-side code ever runs: a staged
 "web application" is HTML, CSS and JavaScript executed in the visitor's

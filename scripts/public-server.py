@@ -27,8 +27,10 @@ Stdlib only.
 """
 from __future__ import annotations
 
+import email.utils
 import json
 import mimetypes
+import re
 import os
 import sys
 import urllib.parse
@@ -43,6 +45,10 @@ PUBLICATIONS = Path(os.environ.get("PUBLIC_PUBLICATIONS")
                     or CHAMBERS_DIR / "_generated" / "public" / "publications.json")
 PORT = int(os.environ.get("PUBLIC_PORT") or "8080")
 CHUNK = 256 * 1024
+# Seconds a connection may sit idle: a slow or silent client must not hold a
+# thread for ever.
+TIMEOUT = 30
+RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 
 ROBOTS = b"User-agent: *\nDisallow: /\n"
 NOT_FOUND = b"Not found\n"
@@ -133,14 +139,15 @@ def resolve(url_path: str) -> tuple[str, Path | None]:
         if not rest or rest[-1] != "":
             return "redirect", None
         return "file", real_index
-    if not real.is_file():
-        return "missing", None
+    if not real.is_file() or (rest and rest[-1] == ""):
+        return "missing", None  # a file asked for as a directory is a miss too
     return "file", real
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "retinue-public"
     sys_version = ""
+    timeout = TIMEOUT
 
     def log_message(self, fmt, *args):  # one line per request, no query strings
         sys.stderr.write("[public] %s %s\n" % (self.command, self.path.split("?", 1)[0]))
@@ -162,13 +169,16 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _serve(self):
-        raw_path = urllib.parse.urlsplit(self.path).path
+        split = urllib.parse.urlsplit(self.path)
+        raw_path = split.path
         path = urllib.parse.unquote(raw_path)
         if path == "/robots.txt":
             return self._small(200, ROBOTS)
         kind, file = resolve(path)
         if kind == "redirect":
-            return self._small(301, b"", extra={"Location": raw_path + "/"})
+            # Keep the query: a staged app may take parameters.
+            location = raw_path + "/" + (f"?{split.query}" if split.query else "")
+            return self._small(301, b"", extra={"Location": location})
         if kind != "file" or file is None:
             return self._small(404, NOT_FOUND)
         ctype = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
@@ -180,12 +190,50 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             return self._small(404, NOT_FOUND)
         with fh:
-            size = os.fstat(fh.fileno()).st_size
-            self._headers(200, ctype, size, {"Cache-Control": "no-cache"})
+            st = os.fstat(fh.fileno())
+            size, mtime = st.st_size, int(st.st_mtime)
+            validators = {"Cache-Control": "no-cache",
+                          "Last-Modified": email.utils.formatdate(mtime, usegmt=True),
+                          "Accept-Ranges": "bytes"}
+            since = self.headers.get("If-Modified-Since")
+            if since:
+                try:
+                    if mtime <= int(email.utils.parsedate_to_datetime(since).timestamp()):
+                        return self._small(304, b"", extra=validators)
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            status, start, end = 200, 0, size - 1
+            rng = self.headers.get("Range")
+            if rng and size:
+                span = self._range(rng.strip(), size)
+                if span is None:
+                    return self._small(416, b"", extra={"Content-Range": f"bytes */{size}"})
+                status, (start, end) = 206, span
+                validators["Content-Range"] = f"bytes {start}-{end}/{size}"
+            length = max(end - start + 1, 0)
+            self._headers(status, ctype, length, validators)
             if self.command == "HEAD":
                 return
-            while chunk := fh.read(CHUNK):
+            fh.seek(start)
+            left = length
+            while left > 0 and (chunk := fh.read(min(CHUNK, left))):
                 self.wfile.write(chunk)
+                left -= len(chunk)
+
+    @staticmethod
+    def _range(header: str, size: int) -> tuple[int, int] | None:
+        """One byte range (``bytes=a-b``, ``a-``, ``-n``) as ``(start, end)``
+        inclusive, or None when unsatisfiable or malformed. Multiple ranges
+        are not supported and answered as unsatisfiable."""
+        m = RANGE_RE.match(header)
+        if not m or not (m.group(1) or m.group(2)):
+            return None
+        if not m.group(1):  # the last n bytes
+            n = int(m.group(2))
+            return (max(size - n, 0), size - 1) if n else None
+        start = int(m.group(1))
+        end = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+        return (start, end) if start <= end and start < size else None
 
     def do_GET(self):  # noqa: N802
         self._serve()
