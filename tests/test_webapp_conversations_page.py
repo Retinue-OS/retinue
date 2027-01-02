@@ -565,6 +565,28 @@ await ok('search mode: Titles or Full text, remembered; Full text asks the serve
   await settle(); await settle();
   assert.deepEqual(allRowIds(html(el)), ['deep'], html(el));
   assert.ok(html(el).includes('not searched in messages: “x”'), html(el));
+  // An answer landing mid-swipe waits for the hands.
+  el._setQuery('deepword');
+  await new Promise((r) => setTimeout(r, 320));
+  const mid = take((w) => w.url === '/chats/search?q=deepword', 'ask deepword');
+  el._newOpen = true;  // the ＋ menu open: hands busy, as mid-swipe
+  mid.answer({ words: ['deepword'], hits: { deepword: ['deep'] }, partial: false });
+  await settle(); await settle();
+  assert.ok(!allRowIds(html(el)).includes('deep'), 'not drawn under the hands');
+  el._newOpen = false;
+  await new Promise((r) => setTimeout(r, 300));
+  assert.deepEqual(allRowIds(html(el)), ['deep'], 'drawn once the hands are free');
+  // A superseded question is aborted.
+  const signals = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (url, init = {}) => { if (init.signal) signals.push(init.signal); return realFetch(url, init); };
+  el._setQuery('abc');
+  await new Promise((r) => setTimeout(r, 320));
+  el._setQuery('abcd');
+  assert.equal(signals.length, 1);
+  assert.equal(signals[0].aborted, true, 'the older fetch is aborted');
+  globalThis.fetch = realFetch;
+  wire.length = 0;
   el._dropFound();
   el._query = '';
   stored.delete('retinue.chats.search.mode');

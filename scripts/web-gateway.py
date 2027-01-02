@@ -12500,7 +12500,7 @@ CHAT_SEARCH_MAX_LEN = 100
 
 _CHAT_SEARCH_SPARQL = """
 PREFIX k: <%s>
-SELECT DISTINCT ?m ?chat ?account ?channel WHERE {
+SELECT DISTINCT ?chat ?account ?channel WHERE {
   ?m k:chat ?chat ; k:channel ?channel .
   { ?m k:text ?hay } UNION { ?m k:subject ?hay }
   UNION { ?m k:attachment ?att . ?att k:fileName ?hay }
@@ -12509,6 +12509,29 @@ SELECT DISTINCT ?m ?chat ?account ?channel WHERE {
   BIND(COALESCE(?acc0, "") AS ?account)
 }
 """ % _KB
+
+# The same search's matching records in one chat — asked only for a chat a
+# delete left a tombstone on (_chat_record_erased), to tell its erased
+# records from a message it got since. One row per chat otherwise: a short
+# word is in most messages, and the list needs the chats, not the messages.
+_CHAT_SEARCH_RECORDS_SPARQL = """
+PREFIX k: <%s>
+SELECT DISTINCT ?m WHERE {
+  ?m k:chat %%(chat)s ; k:channel %%(channel)s .
+  { ?m k:text ?hay } UNION { ?m k:subject ?hay }
+  UNION { ?m k:attachment ?att . ?att k:fileName ?hay }
+  FILTER(CONTAINS(LCASE(STR(?hay)), %%(word)s))
+  OPTIONAL { ?m k:account ?acc0 }
+  FILTER(COALESCE(?acc0, "") = %%(account)s)
+}
+""" % _KB
+
+
+def _chat_tombstoned(chat_id: str) -> bool:
+    """Whether a delete's tombstone for this chat is still standing."""
+    with _chat_tombstones_lock:
+        stone = _chat_tombstones.get(chat_id)
+        return stone is not None and time.time() <= stone[0]
 
 
 def _chat_search_words(query: str) -> list[str]:
@@ -12534,11 +12557,18 @@ def _chat_search_store(word: str, deadline: float | None = None) -> set[str]:
         key, channel = _bval(b, "chat"), _bval(b, "channel")
         if not key or not channel:
             continue
-        chat_id = chat_state_mod.make_chat_id(channel, key, _bval(b, "account") or None)
-        # A deleted chat's records the store has not reindexed away yet
-        # match nothing; a message it got since still does.
-        if chat_id not in ids and not _chat_record_erased(chat_id, _bval(b, "m")):
-            ids.add(chat_id)
+        account = _bval(b, "account") or ""
+        chat_id = chat_state_mod.make_chat_id(channel, key, account or None)
+        if _chat_tombstoned(chat_id):
+            # A deleted chat's records the store has not reindexed away yet
+            # match nothing; a message it got since still does.
+            query = _CHAT_SEARCH_RECORDS_SPARQL % {
+                "chat": _sparql_str(key), "channel": _sparql_str(channel),
+                "account": _sparql_str(account), "word": _sparql_str(word)}
+            if not any(not _chat_record_erased(chat_id, _bval(r, "m"))
+                       for r in _sparql_bindings(query, timeout=_budget_left(deadline))):
+                continue
+        ids.add(chat_id)
     return ids
 
 
@@ -12546,11 +12576,13 @@ def _ara_thread_haystack(conv: dict) -> str:
     """Everything a conversation with Ara says, lower-cased: its title, each
     message's text and each attachment's file name."""
     parts = [str(conv.get("title") or "")]
-    for m in conv.get("messages") or []:
+    messages = conv.get("messages")
+    for m in messages if isinstance(messages, list) else []:
         if not isinstance(m, dict):
             continue
         parts.append(str(m.get("text") or ""))
-        for att in m.get("attachments") or []:
+        atts = m.get("attachments")
+        for att in atts if isinstance(atts, list) else []:
             if isinstance(att, dict):
                 parts.append(str(att.get("filename") or ""))
     return "\n".join(parts).lower()
@@ -12575,9 +12607,13 @@ def _ara_thread_hay_cached(path: Path) -> str | None:
         cached = _chat_search_hay.get(cid)
     if cached is not None and cached[0] == stamp:
         return cached[1]
-    conv = _load_conv(cid)
-    hay = (None if conv is None or (conv.get("kind") or "chat") != "chat"
-           else _ara_thread_haystack(conv))
+    try:
+        conv = _load_conv(cid)
+        hay = (None if conv is None or (conv.get("kind") or "chat") != "chat"
+               else _ara_thread_haystack(conv))
+    except Exception as exc:  # noqa: BLE001 — one bad file must not cost the search
+        print(f"[web-gateway] chat search: thread {cid} not searched ({exc})", flush=True)
+        hay = None
     with _chat_search_hay_lock:
         _chat_search_hay[cid] = (stamp, hay)
     return hay
@@ -27941,7 +27977,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if conv_path in ("/chats/search", "/chats/search/"):
             q = (urllib.parse.parse_qs(conv_query).get("q") or [""])[0]
-            self._send_json(200, _chat_search_payload(q))
+            try:
+                self._send_json(200, _chat_search_payload(q))
+            except Exception as exc:  # noqa: BLE001 — answer JSON, never a dropped connection
+                print(f"[web-gateway] chat search failed ({exc})", flush=True)
+                self._send_json(500, {"error": "search failed"})
             return
         if conv_path in ("/chats/compose", "/chats/compose/"):
             self._handle_chats_compose_options()

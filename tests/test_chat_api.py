@@ -3253,21 +3253,39 @@ def test_full_text_search(base, wg):
         assert "email:root@mail.example" in mp3, mp3
         assert body["hits"]["chapter"] == ["ara:" + tid], body
         assert len(asked) == 2 and all("CONTAINS(LCASE" in q for q in asked), asked
-        assert all("?m ?chat" in q for q in asked), "the record is selected for the erased check"
-        # A deleted chat's records not reindexed away yet match nothing.
+        assert all("SELECT DISTINCT ?chat ?account ?channel" in q for q in asked), \
+            "one row per chat, not per message"
+        # A deleted chat's records not reindexed away yet match nothing: its
+        # matching records are asked for (only for a tombstoned chat) and
+        # passed to the erased check as the subject.
         erased_id = wg.chat_state_mod.make_chat_id("signal", "+41790000000", "+41780000000")
-        real_erased = wg._chat_record_erased
+        real_erased, real_stoned = wg._chat_record_erased, wg._chat_tombstoned
+        wg._chat_tombstoned = lambda cid: cid == erased_id
         wg._chat_record_erased = lambda cid, subject=None, message_id=None: (
             cid == erased_id and subject == "urn:msg:old")
-        row = lambda m: {"m": {"value": m}, "chat": {"value": "+41790000000"},
-                         "channel": {"value": "signal"}, "account": {"value": "+41780000000"}}
+        chat_row = {"chat": {"value": "+41790000000"}, "channel": {"value": "signal"},
+                    "account": {"value": "+41780000000"}}
+        records = []
+
+        def store(msgs):
+            def answer(query, timeout=None):
+                if "SELECT DISTINCT ?m " in query:
+                    records.append(query)
+                    return [{"m": {"value": m}} for m in msgs]
+                return [chat_row]
+            return answer
         try:
-            wg._sparql_bindings = lambda query, timeout=None: [row("urn:msg:old")]
+            wg._sparql_bindings = store(["urn:msg:old"])
             assert wg._chat_search_store("mp3") == set(), "the erased record is passed as the subject"
-            wg._sparql_bindings = lambda query, timeout=None: [row("urn:msg:old"), row("urn:msg:new")]
+            assert records and '"+41780000000"' in records[-1], "asked for that chat and account"
+            wg._sparql_bindings = store(["urn:msg:old", "urn:msg:new"])
             assert wg._chat_search_store("mp3") == {erased_id}, "a message since still matches"
+            wg._chat_tombstoned = lambda cid: False
+            records.clear()
+            assert wg._chat_search_store("mp3") == {erased_id}
+            assert not records, "no tombstone: no per-message query"
         finally:
-            wg._chat_record_erased = real_erased
+            wg._chat_record_erased, wg._chat_tombstoned = real_erased, real_stoned
             wg._sparql_bindings = fake
         assert any("k:fileName" in q and "k:subject" in q for q in asked), "subjects and file names too"
         # A quote in a word cannot break out of the literal.
@@ -3303,6 +3321,24 @@ def test_full_text_search(base, wg):
             wg._load_conv = real_load
         status, body = _http(base, "GET", "/chats/search?q=")
         assert body == {"words": [], "hits": {}, "partial": False}, body
+        # One bad thread file does not cost the search.
+        wg._sparql_bindings = lambda query, timeout=None: []
+        bad = "f" * 32
+        (wg.CONVERSATIONS_DIR / f"{bad}.json").write_bytes(b'{"kind": "chat", "messages": 5}')
+        odd = "e" * 32
+        (wg.CONVERSATIONS_DIR / f"{odd}.json").write_bytes(b"\xff\xfe not utf-8")
+        status, body = _http(base, "GET", "/chats/search?q=mp3")
+        assert status == 200 and "ara:" + tid in body["hits"]["mp3"], (status, body)
+        (wg.CONVERSATIONS_DIR / f"{bad}.json").unlink()
+        (wg.CONVERSATIONS_DIR / f"{odd}.json").unlink()
+        # And anything else failing answers JSON, not a dropped connection.
+        real_payload = wg._chat_search_payload
+        wg._chat_search_payload = lambda q: 1 / 0
+        try:
+            status, body = _http(base, "GET", "/chats/search?q=mp3")
+            assert status == 500 and body == {"error": "search failed"}, (status, body)
+        finally:
+            wg._chat_search_payload = real_payload
     finally:
         wg._sparql_bindings = real
     print("PASS test_full_text_search")

@@ -1097,6 +1097,7 @@ class RetinueChats extends RetinueCard {
     this._foundFailed = false;
     this._foundTimer = null;
     this._foundSeq = 0;
+    this._foundAbort = null;
     this._rulesOpen = false;
     // The back gesture leaves selection mode (a history entry).
     this._onPop = () => {
@@ -2010,6 +2011,7 @@ class RetinueChats extends RetinueCard {
 
   _dropFound() {
     clearTimeout(this._foundTimer);
+    this._abortFound();
     this._foundSeq += 1;
     this._found = null;
     this._foundQuery = '';
@@ -2028,6 +2030,7 @@ class RetinueChats extends RetinueCard {
     // Every call supersedes what is out: a slower answer for an earlier
     // search (a longer word the user has since backspaced) is dropped.
     const seq = ++this._foundSeq;
+    this._abortFound();
     if (q === this._foundQuery && this._found && !this._foundPartial) {
       // Back to the search already answered: nothing to ask, nothing pending.
       this._foundBusy = false;
@@ -2036,10 +2039,14 @@ class RetinueChats extends RetinueCard {
     this._foundBusy = true;
     this._foundTimer = setTimeout(async () => {
       let body = null;
+      const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+      this._foundAbort = ctl;
       try {
-        const res = await fetch(`${FULLTEXT_URL}?q=${encodeURIComponent(q)}`, { cache: 'no-store' });
+        const res = await fetch(`${FULLTEXT_URL}?q=${encodeURIComponent(q)}`,
+          { cache: 'no-store', ...(ctl ? { signal: ctl.signal } : {}) });
         if (res.ok) body = await res.json();
-      } catch (_e) { /* offline: the rows alone */ }
+      } catch (_e) { /* offline or superseded: the rows alone */ }
+      if (this._foundAbort === ctl) this._foundAbort = null;
       if (seq !== this._foundSeq) return;
       const sets = foundSets(body);
       this._foundBusy = false;
@@ -2047,8 +2054,28 @@ class RetinueChats extends RetinueCard {
       this._found = sets;
       this._foundQuery = sets ? q : '';
       this._foundPartial = !!(body && body.partial);
-      if (this._query.trim()) this._renderPanel();
+      this._showFound(seq);
     }, delay);
+  }
+
+  // A superseded question is cancelled, not merely ignored: the server
+  // stops spending on it once the connection goes.
+  _abortFound() {
+    const ctl = this._foundAbort;
+    this._foundAbort = null;
+    if (ctl) { try { ctl.abort(); } catch (_e) { /* already over */ } }
+  }
+
+  // Draw an answer, never under the user's hands (a swipe, the open ＋
+  // menu): then again shortly, as long as it is still the newest answer.
+  _showFound(seq) {
+    if (seq !== this._foundSeq || !this._query.trim()) return;
+    if (this._swipe.dragging || this._newOpen) {
+      clearTimeout(this._foundTimer);
+      this._foundTimer = setTimeout(() => this._showFound(seq), 250);
+      return;
+    }
+    this._renderPanel();
   }
 
   _setSearchBin(on) {
